@@ -183,7 +183,8 @@ fun ImageScreen(
 
     fun poster() {
         val srcBytes = upBytes ?: lastBytes ?: return
-        val src = ImageEngine.decode(srcBytes)
+        // PosterEngine 走 Canvas，要 android.graphics.Bitmap，不是 Compose ImageBitmap。
+        val src = android.graphics.BitmapFactory.decodeByteArray(srcBytes, 0, srcBytes.size)
         if (src == null) {
             err = "排版失败：底图解不出来"
             return

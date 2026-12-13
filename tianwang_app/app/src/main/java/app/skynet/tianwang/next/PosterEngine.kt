@@ -91,7 +91,7 @@ object PosterLogic {
 
     /** pixels 为 ARGB IntArray；返回强调色 ARGB。太灰返回不透明白。 */
     fun accent(pixels: IntArray): Int {
-        var best = intArrayOf(255, 255, 255)
+        var best = doubleArrayOf(1.0, 1.0, 1.0)
         var bestScore = -1.0
         for (argb in pixels) {
             val r = ((argb shr 16) and 0xFF) / 255.0
