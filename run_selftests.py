@@ -708,9 +708,14 @@ def _git_changed(base=None):
     """当前工作区改动的 .py/.json 文件（含未跟踪），可选加上与 base 的差异。"""
     files = set()
     try:
-        out = subprocess.run(["git", "status", "--porcelain"], cwd=HERE,
-                             capture_output=True, text=True,
-                             encoding="utf-8", errors="replace").stdout
+        r = subprocess.run(["git", "status", "--porcelain"], cwd=HERE,
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        # git 在但目录不是仓库（zip 解压、浅克隆异常）时返回码非 0、stdout 为空。
+        # 不判返回码就会把「取不到」当成「零改动」，静默跳过全部门禁（假绿）。
+        if r.returncode != 0:
+            return None
+        out = r.stdout
         for line in out.splitlines():
             if len(line) < 4:
                 continue
@@ -719,10 +724,12 @@ def _git_changed(base=None):
                 p = p.split(" -> ", 1)[1]
             files.add(p.replace("\\", "/"))
         if base:
-            out = subprocess.run(["git", "diff", "--name-only", base], cwd=HERE,
-                                 capture_output=True, text=True,
-                                 encoding="utf-8", errors="replace").stdout
-            files |= {x.replace("\\", "/") for x in out.splitlines() if x.strip()}
+            r = subprocess.run(["git", "diff", "--name-only", base], cwd=HERE,
+                               capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            if r.returncode != 0:
+                return None
+            files |= {x.replace("\\", "/") for x in r.stdout.splitlines() if x.strip()}
     except OSError:
         return None
     return {f for f in files if f.endswith((".py", ".json", ".yml", ".yaml"))}
