@@ -134,6 +134,62 @@ class ImageEngineLogicTest {
     }
 
     @Test
+    fun 九种引擎类型与服务端对齐() {
+        assertEquals(
+            listOf("sd15cpu", "sd15npu", "sdxl", "sdxlmnn", "anima"),
+            ImageEngineLogic.SD_TYPES)
+        assertEquals(
+            listOf("zimage", "klein", "qwen21", "krea2turbo"),
+            ImageEngineLogic.DIT_TYPES)
+        assertEquals(9, ImageEngineLogic.ALL_TYPES.size)
+        assertEquals(9, ImageEngineLogic.ALL_TYPES.toSet().size) // 无重复
+    }
+
+    @Test
+    fun DiT系选引擎二进制_SD系选另一个() {
+        ImageEngineLogic.DIT_TYPES.forEach {
+            assertEquals("libdit_engine.so", ImageEngineLogic.execFor(it), it)
+            assertEquals("libdit_engine.so", ImageEngineLogic.execFor(it.uppercase()), it)
+        }
+        ImageEngineLogic.SD_TYPES.forEach {
+            assertEquals("libstable_diffusion_core.so", ImageEngineLogic.execFor(it), it)
+        }
+        assertEquals("libstable_diffusion_core.so", ImageEngineLogic.execFor("未知类型"))
+    }
+
+    @Test
+    fun 已知类型大小写与空白容错() {
+        assertTrue(ImageEngineLogic.isKnownType("  SD15NPU  "))
+        assertTrue(ImageEngineLogic.isKnownType("zimage"))
+        assertFalse(ImageEngineLogic.isKnownType("sd15turbo"))
+        assertFalse(ImageEngineLogic.isKnownType(""))
+    }
+
+    @Test
+    fun 模型目录判定_SD认unet_DiT认任意bin_排除放大器() {
+        val d = Files.createTempDirectory("tw-img-type").toFile()
+        try {
+            val sd = File(d, "sdmodel").apply { mkdirs() }
+            File(sd, "unet.bin").writeText("x")
+            assertTrue(ImageEngineLogic.isModelDir(sd))
+
+            val dit = File(d, "zimage").apply { mkdirs() }
+            File(dit, "some_dit_weight.bin").writeText("x")
+            assertTrue(ImageEngineLogic.isModelDir(dit))
+
+            val up = File(d, "upscaler_anime").apply { mkdirs() }
+            File(up, "upscaler.bin").writeText("x")
+            assertFalse(ImageEngineLogic.isModelDir(up)) // 放大器不是底模
+
+            val empty = File(d, "empty").apply { mkdirs() }
+            assertFalse(ImageEngineLogic.isModelDir(empty))
+            assertFalse(ImageEngineLogic.isModelDir(File(d, "notexist")))
+        } finally {
+            d.deleteRecursively()
+        }
+    }
+
+    @Test
     fun 成片版式表对齐服务端() {
         assertEquals(6, PosterLogic.LAYOUTS.size)
         assertEquals(1080 to 1440, PosterLogic.LAYOUTS["card"]!!.let { it.w to it.h })

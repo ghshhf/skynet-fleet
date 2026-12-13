@@ -83,7 +83,7 @@ fun ImageScreen(
     var showCfg by remember { mutableStateOf(false) }
     var rootText by remember { mutableStateOf("") }
     var portText by remember { mutableStateOf("") }
-    var npu by remember { mutableStateOf(true) }
+    var engineType by remember { mutableStateOf("sd15npu") }
 
     fun scan() {
         models = ImageEngine.scan(ctx)
@@ -94,13 +94,13 @@ fun ImageScreen(
         if (size !in sizes) size = sizes.first()
         rootText = ImageEngine.root(ctx).absolutePath
         portText = ImageEngine.port(ctx).toString()
-        npu = ImageEngine.type(ctx) != "sd15cpu"
+        engineType = ImageEngine.type(ctx)
     }
 
     fun generate(checkOnly: Boolean, promptOverride: String? = null) {
         if (busy) return
         if (models.isEmpty()) {
-            err = "本机还没找到出图模型。确认引擎资源目录里有 models/<名字>/unet.bin。"
+            err = "本机还没找到出图模型。确认引擎资源目录里有 models/<名字>/（SD 要 unet.bin，DiT 要 *.bin）。"
             android.util.Log.i("TianwangImage", "自检失败：本机模型 0 个 · ${ImageEngine.root(ctx)}")
             return
         }
@@ -339,7 +339,7 @@ fun ImageScreen(
 
         if (showCfg) {
             HorizontalDivider()
-            Text("资源目录 / 端口 / 算力类型（可改，改完重新自检）",
+            Text("资源目录 / 端口 / 引擎类型（可改，改完重新自检）",
                 fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedTextField(rootText, { rootText = it }, Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text("引擎资源目录") })
@@ -347,17 +347,35 @@ fun ImageScreen(
                 OutlinedTextField(portText, { portText = it }, Modifier.weight(1f), singleLine = true,
                     label = { Text("端口") })
                 Spacer(Modifier.width(8.dp))
-                TextButton(onClick = { npu = !npu }) {
-                    Text(if (npu) "NPU" else "CPU", fontSize = 12.sp)
-                }
-                Spacer(Modifier.width(8.dp))
                 Button(onClick = {
                     ImageEngine.setRoot(ctx, rootText)
                     portText.toIntOrNull()?.let { ImageEngine.setPort(ctx, it) }
-                    ImageEngine.setType(ctx, if (npu) "sd15npu" else "sd15cpu")
+                    ImageEngine.setType(ctx, engineType)
                     scan()
-                    status = "已保存，点「引擎自检」确认"
+                    status = "已保存 · ${ImageEngineLogic.execFor(engineType)} · 点「引擎自检」确认"
                 }) { Text("保存", fontSize = 12.sp) }
+            }
+            // SD 系 5 种 + DiT 系 4 种，与服务端 engine.py 的九种 type 对齐。
+            Text("SD 引擎", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                ImageEngineLogic.SD_TYPES.forEach { t ->
+                    TextButton(onClick = { engineType = t }, enabled = !busy) {
+                        Text(t, fontSize = 11.sp,
+                            color = if (t == engineType) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            Text("DiT 引擎（需对应模型）", fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                ImageEngineLogic.DIT_TYPES.forEach { t ->
+                    TextButton(onClick = { engineType = t }, enabled = !busy) {
+                        Text(t, fontSize = 11.sp,
+                            color = if (t == engineType) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
             Text("当前：${ImageEngine.status(ctx)}", fontSize = 10.5.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)

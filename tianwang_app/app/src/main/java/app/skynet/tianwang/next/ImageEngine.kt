@@ -34,7 +34,6 @@ object ImageEngine {
     const val DEFAULT_PORT = 8083
     /** 放大服务独立端口，与生成口并存（真机实测 --upscaler_mode 不占 QNN/HTP 独占）。 */
     const val DEFAULT_UPSCALE_PORT = 8084
-    private const val EXEC_SD = "libstable_diffusion_core.so"
     private const val PREF = "tianwang_image"
 
     /** 一台手机上同一时刻只能有一个 diffusion 进程（HTP 独占）。 */
@@ -83,17 +82,22 @@ object ImageEngine {
     fun type(ctx: Context): String = sp(ctx).getString("type", "sd15npu") ?: "sd15npu"
 
     fun setType(ctx: Context, t: String) {
-        sp(ctx).edit().putString("type", t).apply()
+        val v = t.trim().lowercase()
+        if (!ImageEngineLogic.isKnownType(v)) return
+        sp(ctx).edit().putString("type", v).apply()
         stop()
     }
 
     // ---------- 扫描本机模型 ----------
 
-    /** 只认真正带 unet.bin 的目录；upscaler_* 不是底模，不混进来。 */
+    /**
+     * 只认真带权重的目录；upscaler_* 不是底模，不混进来。
+     * SD 系认 unet.bin；DiT 系权重文件名不同，认目录里任意 *.bin（交给引擎判定）。
+     */
     fun scan(ctx: Context): List<ImageModel> = runCatching {
         val md = File(root(ctx), "models")
         if (!md.isDirectory) return emptyList()
-        md.listFiles { f -> f.isDirectory && File(f, "unet.bin").isFile }
+        md.listFiles { f -> f.isDirectory && ImageEngineLogic.isModelDir(f) }
             ?.sortedBy { it.name }
             ?.map { d ->
                 val sizes = mutableListOf(512 to 512)
@@ -161,16 +165,19 @@ object ImageEngine {
 
         val rt = root(ctx)
         val modelDir = File(rt, "models/$model")
-        if (!File(modelDir, "unet.bin").isFile) {
-            return@withContext Result.failure(IllegalStateException("模型目录里没有 unet.bin：${modelDir.absolutePath}"))
+        if (!ImageEngineLogic.isModelDir(modelDir)) {
+            return@withContext Result.failure(IllegalStateException(
+                "模型目录里没有权重（SD 要 unet.bin / DiT 要 *.bin）：${modelDir.absolutePath}"))
         }
         val lib = ctx.applicationInfo.nativeLibraryDir
         // QNN 库随 APK 解包到 nativeLibraryDir（/sdcard 是 noexec，dlopen 会失败）；
         // 用户改了资源目录、自己放了另一套 QNN 时，退回那份。
         val qnn = qnnDir(ctx)
-        val exe = File(lib, EXEC_SD)
+        // DiT 系（zimage/klein/qwen21/krea2turbo）是另一个二进制 libdit_engine.so；
+        // 与服务端 fleet/engine.py::exec_for 同一规则，别在这里分叉。
+        val exe = File(lib, ImageEngineLogic.execFor(t))
         if (!exe.isFile) {
-            return@withContext Result.failure(IllegalStateException("APK 里没有出图引擎 ${exe.name}"))
+            return@withContext Result.failure(IllegalStateException("APK 里没有出图引擎 ${exe.name}（type=$t）"))
         }
 
         val cmd = mutableListOf(
@@ -333,7 +340,7 @@ object ImageEngine {
         val weight = upscalers(ctx).firstOrNull()
             ?: return Result.failure(IllegalStateException(
                 "没找到放大权重 models/upscaler_*/upscaler.bin（约 24MB，需先下载）"))
-        val exe = File(ctx.applicationInfo.nativeLibraryDir, EXEC_SD)
+        val exe = File(ctx.applicationInfo.nativeLibraryDir, ImageEngineLogic.EXEC_SD)
         if (!exe.isFile) return Result.failure(IllegalStateException("APK 里没有出图引擎 ${exe.name}"))
         val qnn = qnnDir(ctx)
         val cmd = mutableListOf(
@@ -440,6 +447,31 @@ object ImageEngine {
 
 /** 纯逻辑：patch 规则、请求体、SSE 行解析、风格预设，全部可 JVM 单测。 */
 object ImageEngineLogic {
+
+    const val EXEC_SD = "libstable_diffusion_core.so"
+    const val EXEC_DIT = "libdit_engine.so"
+
+    /** 与服务端 fleet/engine.py 的 SD_TYPES / DIT_TYPES 逐字对齐，两端不许分叉。 */
+    val SD_TYPES = listOf("sd15cpu", "sd15npu", "sdxl", "sdxlmnn", "anima")
+    val DIT_TYPES = listOf("zimage", "klein", "qwen21", "krea2turbo")
+    val ALL_TYPES: List<String> = SD_TYPES + DIT_TYPES
+
+    /** DiT 系用 libdit_engine.so，SD 系用 libstable_diffusion_core.so。 */
+    fun execFor(type: String): String =
+        if (type.trim().lowercase() in DIT_TYPES) EXEC_DIT else EXEC_SD
+
+    fun isKnownType(type: String): Boolean = type.trim().lowercase() in ALL_TYPES
+
+    /**
+     * 模型目录判定：SD 系必须有 unet.bin；DiT 系权重名未知，认任意 *.bin。
+     * upscaler_* 排除（那是放大权重，不是底模）。
+     */
+    fun isModelDir(dir: File): Boolean {
+        if (!dir.isDirectory || isUpscalerDir(dir.name)) return false
+        if (File(dir, "unet.bin").isFile) return true
+        return dir.listFiles { f -> f.isFile && f.name.endsWith(".bin", ignoreCase = true) }
+            ?.isNotEmpty() == true
+    }
 
     /**
      * 风格预设：只加风格词，不改用户语义；空风格原样透传。
