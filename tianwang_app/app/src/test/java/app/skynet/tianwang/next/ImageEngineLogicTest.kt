@@ -57,6 +57,60 @@ class ImageEngineLogicTest {
     }
 
     @Test
+    fun 风格空值原样透传() {
+        assertEquals("a cat" to "blurry", ImageEngineLogic.applyStyle("a cat", "blurry", null))
+        assertEquals("a cat" to "blurry", ImageEngineLogic.applyStyle("a cat", "blurry", ""))
+        assertEquals("a cat" to "blurry", ImageEngineLogic.applyStyle("a cat", "blurry", "  "))
+    }
+
+    @Test
+    fun 风格正向追加负向去重() {
+        val (p, n) = ImageEngineLogic.applyStyle("a cat", "", "photo")
+        assertTrue(p.startsWith("a cat, ") && p.contains("photorealistic"))
+        assertTrue(n.contains("cartoon") && n.contains("anime"))
+        // 用户已有负向词（大小写不同）不重复追加
+        val (_, n2) = ImageEngineLogic.applyStyle("a cat", "Cartoon, watermark", "photo")
+        assertEquals(1, n2.split(',').count { it.trim().lowercase() == "cartoon" })
+        assertTrue(n2.contains("watermark"))
+        // 正向已含风格词不重复
+        val (p3, _) = ImageEngineLogic.applyStyle(
+            "a cat, photorealistic, sharp focus, natural lighting, high detail", "", "photo")
+        assertEquals(1, p3.lowercase().split("photorealistic").size - 1)
+    }
+
+    @Test
+    fun 五种风格都在且未知风格报错列可选项() {
+        assertEquals(setOf("photo", "anime", "ink", "render3d", "flat"), ImageEngineLogic.STYLES.keys)
+        val (p, n) = ImageEngineLogic.applyStyle("a cat", "", "INK")
+        assertTrue(p.contains("chinese ink painting") && n.contains("anime"))
+        val e = runCatching { ImageEngineLogic.applyStyle("a cat", "", "nope") }.exceptionOrNull()
+        assertTrue(e is IllegalArgumentException)
+        assertTrue(e!!.message!!.contains("photo") && e.message!!.contains("anime"))
+    }
+
+    @Test
+    fun 放大端口与权重目录规则() {
+        assertEquals(8084, ImageEngineLogic.upscalePortFor(8083))
+        assertEquals(1025, ImageEngineLogic.upscalePortFor(1024))
+        assertTrue(ImageEngineLogic.isUpscalerDir("upscaler_realistic"))
+        assertTrue(ImageEngineLogic.isUpscalerDir("upscaler_anime"))
+        assertFalse(ImageEngineLogic.isUpscalerDir("absolutereality"))
+        assertFalse(ImageEngineLogic.isUpscalerDir("anythingv5"))
+    }
+
+    @Test
+    fun 放大请求header与尺寸兜底() {
+        val hdr = ImageEngineLogic.upscaleHeaders(512, 768, "/data/upscaler.bin")
+        assertEquals("512", hdr["X-Image-Width"])
+        assertEquals("768", hdr["X-Image-Height"])
+        assertEquals("/data/upscaler.bin", hdr["X-Upscaler-Path"])
+        assertEquals("application/octet-stream", hdr["Content-Type"])
+        // 服务端没回 header → 4× 兜底；回了就用权威值
+        assertEquals(2048 to 3072, ImageEngineLogic.upscaledSize(512, 768, null, null))
+        assertEquals(1900 to 2800, ImageEngineLogic.upscaledSize(512, 768, "1900", "2800"))
+    }
+
+    @Test
     fun SSE_complete与error能分辨() {
         var ev = ""
         val r1 = ImageEngineLogic.sseLine("event: complete", ev)

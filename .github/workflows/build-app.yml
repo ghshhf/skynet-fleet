@@ -83,11 +83,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           APK=tianwang_app/app/build/outputs/apk/debug/app-debug.apk
+          # 版本号 = 版本的身份证：从唯一真源读出来，写进 Release 标题与说明，
+          # 手机打开 apk-latest 页就能一眼看清当前是哪个版本。
+          VER=$(grep -E '^VERSION_NAME=' tianwang_app/version.properties | cut -d= -f2 | tr -d ' \r')
+          CODE=$(grep -E '^VERSION_CODE=' tianwang_app/version.properties | cut -d= -f2 | tr -d ' \r')
+          TITLE="天网 APK $VER ($CODE)"
+          NOTES="版本 $VER · code $CODE · 提交 ${GITHUB_SHA}。由 build-app 自动更新，手机可直接下载安装。"
           if gh release view apk-latest >/dev/null 2>&1; then
             gh release upload apk-latest "$APK" --clobber
-            gh release edit apk-latest --prerelease=false
+            gh release edit apk-latest --title "$TITLE" --notes "$NOTES" --prerelease=false
           else
             gh release create apk-latest "$APK" \
-              --title "天网 APK（最新）" \
-              --notes "由 build-app 自动更新；提交 ${GITHUB_SHA}。手机可直接下载安装。"
+              --title "$TITLE" \
+              --notes "$NOTES"
           fi

@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit
 object ImageEngine {
 
     const val DEFAULT_PORT = 8083
+    /** 放大服务独立端口，与生成口并存（真机实测 --upscaler_mode 不占 QNN/HTP 独占）。 */
+    const val DEFAULT_UPSCALE_PORT = 8084
     private const val EXEC_SD = "libstable_diffusion_core.so"
     private const val PREF = "tianwang_image"
 
@@ -40,6 +42,10 @@ object ImageEngine {
     @Volatile private var started: StartKey? = null
     private val logLines = ArrayDeque<String>()
     @Volatile private var lastErr = ""
+
+    /** 放大服务是独立进程（--upscaler_mode），与生成引擎分开管理，互不误杀。 */
+    @Volatile private var upProcess: Process? = null
+    private val upLogLines = ArrayDeque<String>()
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -228,9 +234,11 @@ object ImageEngine {
         steps: Int,
         cfg: Float,
         seed: Long,
+        style: String? = null,
         onProgress: (String) -> Unit = {},
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
-        val body = ImageEngineLogic.payload(prompt, negative, w, h, steps, cfg, seed)
+        val (p, n) = ImageEngineLogic.applyStyle(prompt, negative, style)
+        val body = ImageEngineLogic.payload(p, n, w, h, steps, cfg, seed)
         val req = Request.Builder()
             .url("http://127.0.0.1:${port(ctx)}/generate")
             .post(body.toRequestBody("application/json".toMediaType()))
@@ -274,6 +282,139 @@ object ImageEngine {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
     }.getOrNull()
 
+    /** 把编码图片解成裸 RGB（长度 w*h*3），喂给 native /upscale。 */
+    internal fun rgbBytes(bytes: ByteArray): ByteArray? = runCatching {
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val w = bmp.width; val h = bmp.height
+        val argb = IntArray(w * h)
+        bmp.getPixels(argb, 0, w, 0, 0, w, h)
+        val rgb = ByteArray(w * h * 3)
+        var i = 0
+        for (px in argb) {
+            rgb[i++] = (px shr 16 and 0xFF).toByte()
+            rgb[i++] = (px shr 8 and 0xFF).toByte()
+            rgb[i++] = (px and 0xFF).toByte()
+        }
+        rgb
+    }.getOrNull()
+
+    // ---------- 4× 放大（独立 upscaler_mode 服务） ----------
+
+    fun upscalePort(ctx: Context): Int =
+        if (sp(ctx).contains("upscale_port")) sp(ctx).getInt("upscale_port", DEFAULT_UPSCALE_PORT)
+        else ImageEngineLogic.upscalePortFor(port(ctx))
+
+    /** 本机已装的放大权重：root/models/upscaler_*/upscaler.bin。 */
+    fun upscalers(ctx: Context): List<File> = runCatching {
+        val md = File(root(ctx), "models")
+        md.listFiles { f -> f.isDirectory && ImageEngineLogic.isUpscalerDir(f.name) }
+            ?.mapNotNull { d -> File(d, "upscaler.bin").takeIf { it.isFile } }
+            ?.sortedBy { it.parentFile?.name } ?: emptyList()
+    }.getOrDefault(emptyList())
+
+    private fun upNote(line: String) {
+        synchronized(upLogLines) {
+            upLogLines.addLast(line.take(300))
+            while (upLogLines.size > 60) upLogLines.removeFirst()
+        }
+    }
+
+    private fun upHealth(p: Int): Boolean = runCatching {
+        client.newCall(Request.Builder().url("http://127.0.0.1:$p/health").get().build())
+            .execute().use { it.isSuccessful }
+    }.getOrDefault(false)
+
+    /** 放大服务没在跑就拉起；已在跑就复用（热复用不重启，实测 4s 放大）。 */
+    private fun ensureUpscaler(ctx: Context): Result<Int> {
+        val p = upscalePort(ctx)
+        if (upProcess?.isAlive == true && upHealth(p)) return Result.success(p)
+        runCatching { upProcess?.destroyForcibly() }
+        upProcess = null
+        val weight = upscalers(ctx).firstOrNull()
+            ?: return Result.failure(IllegalStateException(
+                "没找到放大权重 models/upscaler_*/upscaler.bin（约 24MB，需先下载）"))
+        val exe = File(ctx.applicationInfo.nativeLibraryDir, EXEC_SD)
+        if (!exe.isFile) return Result.failure(IllegalStateException("APK 里没有出图引擎 ${exe.name}"))
+        val qnn = qnnDir(ctx)
+        val cmd = mutableListOf(
+            exe.absolutePath, "--upscaler_mode",
+            "--lib_dir", qnn,
+            "--port", p.toString(), "--listen_all",
+        )
+        synchronized(upLogLines) { upLogLines.clear() }
+        val proc = runCatching {
+            val pb = ProcessBuilder(cmd)
+            pb.environment()["LD_LIBRARY_PATH"] =
+                listOf(ctx.applicationInfo.nativeLibraryDir, qnn, "/vendor/lib64", "/system/lib64").joinToString(":")
+            pb.environment()["ADSP_LIBRARY_PATH"] =
+                "$qnn;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;"
+            pb.environment()["DSP_LIBRARY_PATH"] = "$qnn;/vendor/dsp/cdsp"
+            pb.redirectErrorStream(true)
+            pb.start()
+        }.getOrElse { return Result.failure(IllegalStateException("拉不起放大服务：${it.message}")) }
+        upProcess = proc
+        Thread {
+            runCatching {
+                proc.inputStream.bufferedReader().use { r ->
+                    while (true) upNote(r.readLine() ?: break)
+                }
+            }
+        }.apply { isDaemon = true; name = "tw-img-upscale-log" }.start()
+        val deadline = System.currentTimeMillis() + 30_000
+        while (System.currentTimeMillis() < deadline) {
+            if (!proc.isAlive) return Result.failure(IllegalStateException(
+                "放大服务进程退出 · ${upLogLines.takeLast(5).joinToString(" / ")}"))
+            if (upHealth(p)) return Result.success(p)
+            Thread.sleep(500)
+        }
+        return Result.failure(IllegalStateException("放大服务 30s 内没就绪"))
+    }
+
+    /**
+     * 手机 NPU 4× 放大。body 是裸 RGB 字节（长度 = w*h*3），
+     * 尺寸与权重路径走 header，回 image/jpeg。不传 prompt，不吃 HTP。
+     */
+    suspend fun upscale(
+        ctx: Context,
+        bytes: ByteArray,
+        w: Int, h: Int,
+        onProgress: (String) -> Unit = {},
+    ): Result<Pair<ByteArray, Pair<Int, Int>>> = withContext(Dispatchers.IO) {
+        val started = ensureUpscaler(ctx)
+        if (started.isFailure) return@withContext Result.failure(
+            started.exceptionOrNull() ?: IllegalStateException("放大服务没起来"))
+        val p = started.getOrThrow()
+        val weight = upscalers(ctx).firstOrNull()
+            ?: return@withContext Result.failure(IllegalStateException("没有放大权重"))
+        val rgb = rgbBytes(bytes)
+            ?: return@withContext Result.failure(IllegalStateException("解码原图失败，无法取 RGB"))
+        if (rgb.size != w * h * 3) return@withContext Result.failure(IllegalStateException(
+            "RGB 字节数 ${rgb.size} ≠ ${w}×${h}×3"))
+        onProgress("放大中 · NPU 4× …")
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$p/upscale")
+            .post(rgb.toRequestBody("application/octet-stream".toMediaType()))
+            .header("X-Image-Width", w.toString())
+            .header("X-Image-Height", h.toString())
+            .header("X-Upscaler-Path", weight.absolutePath)
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("放大 HTTP ${resp.code} · ${resp.body?.string()?.take(200).orEmpty()}")
+                val out = resp.body?.bytes() ?: error("放大返回空 body")
+                if (out.size < 1024) error("放大图异常（${out.size} 字节）")
+                val (ow, oh) = ImageEngineLogic.upscaledSize(w, h,
+                    resp.header("X-Output-Width"), resp.header("X-Output-Height"))
+                out to (ow to oh)
+            }
+        }
+    }
+
+    fun stopUpscaler() {
+        runCatching { upProcess?.destroyForcibly() }
+        upProcess = null
+    }
+
     /** 保存到系统相册；失败就退回 App 私有 Pictures 目录，不让图丢。 */
     fun save(ctx: Context, bytes: ByteArray): Result<String> = runCatching {
         val name = "tianwang_${System.currentTimeMillis()}.png"
@@ -297,8 +438,73 @@ object ImageEngine {
     }
 }
 
-/** 纯逻辑：patch 规则、请求体、SSE 行解析，全部可 JVM 单测。 */
+/** 纯逻辑：patch 规则、请求体、SSE 行解析、风格预设，全部可 JVM 单测。 */
 object ImageEngineLogic {
+
+    /**
+     * 风格预设：只加风格词，不改用户语义；空风格原样透传。
+     * 与电脑端 image_gen_runner.py 的 STYLES 逐字对齐——两端出同一个风格。
+     * pos 追加到正向词（已含则不重复），neg 逗号切分、忽略大小写去重合并。
+     */
+    data class Style(val pos: String, val neg: String, val doc: String)
+
+    val STYLES: Map<String, Style> = linkedMapOf(
+        "photo" to Style(
+            "photorealistic, sharp focus, natural lighting, high detail",
+            "cartoon, anime, painting, illustration, 3d render",
+            "写实摄影：自然光、锐利细节"),
+        "anime" to Style(
+            "anime style, clean lineart, vibrant colors, cel shading",
+            "photorealistic, photo, 3d render, realistic",
+            "动漫赛璐璐：干净线稿、鲜明配色"),
+        "ink" to Style(
+            "chinese ink painting, sumi-e, brush strokes, rice paper texture, minimalist",
+            "photorealistic, 3d render, vibrant colors, anime",
+            "水墨国风：笔触、宣纸质感、留白"),
+        "render3d" to Style(
+            "3d render, octane render, soft studio lighting, high detail",
+            "2d, sketch, flat, photo, painting",
+            "3D 渲染：棚拍柔光、立体质感"),
+        "flat" to Style(
+            "flat illustration, vector art, simple shapes, bold colors, clean background",
+            "photorealistic, 3d render, gradient, texture, photo",
+            "扁平插画：矢量色块、简洁背景"),
+    )
+
+    /** 把风格词拼进提示词，返回 (prompt, negative)。未知风格抛异常，不静默忽略。 */
+    fun applyStyle(prompt: String, negative: String, style: String?): Pair<String, String> {
+        if (style.isNullOrBlank()) return prompt to negative
+        val s = STYLES[style.trim().lowercase()]
+            ?: throw IllegalArgumentException("未知风格 $style，可选：${STYLES.keys.sorted().joinToString(", ")}")
+        var p = prompt.trim()
+        if (s.pos.isNotBlank() && !p.contains(s.pos, ignoreCase = true)) {
+            p = if (p.isEmpty()) s.pos else "$p, ${s.pos}"
+        }
+        val have = negative.split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        val add = s.neg.split(',').map { it.trim() }
+            .filter { it.isNotEmpty() && !have.contains(it.lowercase()) }
+        var n = negative.trim()
+        if (add.isNotEmpty()) n = if (n.isEmpty()) add.joinToString(", ") else "$n, ${add.joinToString(", ")}"
+        return p to n
+    }
+
+    /** 放大服务端口：生成口 +1，且夹在合法范围（避免与生成口撞、避免越界）。 */
+    fun upscalePortFor(genPort: Int): Int = (genPort + 1).coerceIn(1024, 65535)
+
+    /** upscaler 请求的 header（纯拼装，裸 RGB 协议）。权重路径与尺寸由调用方给。 */
+    fun upscaleHeaders(w: Int, h: Int, weightPath: String): Map<String, String> = mapOf(
+        "Content-Type" to "application/octet-stream",
+        "X-Image-Width" to w.toString(),
+        "X-Image-Height" to h.toString(),
+        "X-Upscaler-Path" to weightPath,
+    )
+
+    /** 服务端没回 header 时的兜底尺寸：4×。 */
+    fun upscaledSize(w: Int, h: Int, headerW: String?, headerH: String?): Pair<Int, Int> =
+        (headerW?.toIntOrNull() ?: w * 4) to (headerH?.toIntOrNull() ?: h * 4)
+
+    /** 判断一个模型目录是不是放大权重目录（upscaler_* 前缀，不混进底模）。 */
+    fun isUpscalerDir(name: String): Boolean = name.startsWith("upscaler")
 
     /** "768" → 768×768；"512x768" → 512×768；别的返回 null。 */
     fun parsePatchName(stem: String): Pair<Int, Int>? {

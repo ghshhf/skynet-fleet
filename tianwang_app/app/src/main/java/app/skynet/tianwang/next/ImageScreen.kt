@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -66,6 +67,11 @@ fun ImageScreen(
     var saved by remember { mutableStateOf("") }
     var bitmap by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
     var lastBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var style by remember { mutableStateOf("") }
+    var upBitmap by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    var upBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var upSize by remember { mutableStateOf("") }
+    var upBusy by remember { mutableStateOf(false) }
     var showCfg by remember { mutableStateOf(false) }
     var rootText by remember { mutableStateOf("") }
     var portText by remember { mutableStateOf("") }
@@ -98,6 +104,9 @@ fun ImageScreen(
         busy = true
         err = ""
         saved = ""
+        upBitmap = null
+        upBytes = null
+        upSize = ""
         status = "正在启动本机引擎（首次要加载约 1.2G 权重，20~30 秒）…"
         scope.launch {
             val started = ImageEngine.ensureStarted(ctx, model, size.first, size.second)
@@ -123,6 +132,7 @@ fun ImageScreen(
                 steps = steps.toIntOrNull() ?: 20,
                 cfg = cfg.toFloatOrNull() ?: 7f,
                 seed = seed.toLongOrNull() ?: -1,
+                style = style.ifBlank { null },
             ) { status = it }
             r.onSuccess { bytes ->
                 lastBytes = bytes
@@ -136,6 +146,30 @@ fun ImageScreen(
                 status = ""
             }
             busy = false
+        }
+    }
+
+    fun upscale() {
+        val src = lastBytes ?: return
+        if (upBusy) return
+        upBusy = true
+        err = ""
+        status = "正在拉起 NPU 放大服务…"
+        scope.launch {
+            ImageEngine.upscale(ctx, src, size.first, size.second) { status = it }
+                .onSuccess { (bytes, dims) ->
+                    upBytes = bytes
+                    upBitmap = ImageEngine.decode(bytes)
+                    upSize = "${dims.first}×${dims.second}"
+                    status = "放大好了 · ${dims.first}×${dims.second} · ${bytes.size / 1024} KB"
+                    android.util.Log.i("TianwangImage", "放大成功 ${dims.first}×${dims.second} ${bytes.size} 字节")
+                }
+                .onFailure { e ->
+                    err = "放大失败：${e.message}"
+                    status = ""
+                    android.util.Log.i("TianwangImage", "放大失败 ${err.take(300)}")
+                }
+            upBusy = false
         }
     }
 
@@ -176,6 +210,25 @@ fun ImageScreen(
             label = { Text("不想要什么（可留空）") },
             placeholder = { Text("blurry, lowres, watermark") },
         )
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("风格", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(8.dp))
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
+                val choices = listOf("" to "原图") + ImageEngineLogic.STYLES.toList().map { it.key to it.value.doc }
+                choices.forEach { (key, label) ->
+                    TextButton(
+                        onClick = { style = key },
+                        enabled = !busy,
+                        modifier = Modifier.padding(horizontal = 1.dp),
+                    ) {
+                        Text(label, fontSize = 10.5.sp,
+                            color = if (key == style) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
 
         if (models.isNotEmpty()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -288,10 +341,35 @@ fun ImageScreen(
                             .onFailure { err = "保存失败：${it.message}" }
                     }
                 }) { Text("保存到相册", fontSize = 12.sp) }
-                TextButton(onClick = { bitmap = null; lastBytes = null; saved = "" }) {
-                    Text("清掉", fontSize = 12.sp)
+                TextButton(onClick = { upscale() }, enabled = !upBusy && !busy &&
+                    ImageEngine.upscalers(ctx).isNotEmpty()) {
+                    Text(if (upBusy) "放大中…" else "4× 放大", fontSize = 12.sp)
                 }
+                TextButton(onClick = {
+                    bitmap = null; lastBytes = null; saved = ""
+                    upBitmap = null; upBytes = null; upSize = ""
+                    ImageEngine.stopUpscaler()
+                }) { Text("清掉", fontSize = 12.sp) }
             }
+            if (ImageEngine.upscalers(ctx).isEmpty()) {
+                Text("没装放大权重，4× 放大不可用（models/upscaler_*/upscaler.bin）",
+                    fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        upBitmap?.let { bmp ->
+            Text(if (upSize.isNotBlank()) "放大结果 · $upSize" else "放大结果",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Image(
+                bmp, "放大后的图片",
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)),
+                contentScale = ContentScale.Fit,
+            )
+            TextButton(onClick = {
+                upBytes?.let { bytes ->
+                    ImageEngine.save(ctx, bytes).onSuccess { saved = "放大图已保存到 $it" }
+                        .onFailure { err = "保存失败：${it.message}" }
+                }
+            }) { Text("保存放大图", fontSize = 12.sp) }
         }
         if (saved.isNotBlank()) Text(saved, fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
