@@ -12,7 +12,7 @@
 设计：
   - 纯标准库、只读、零副作用；懒加载 + mtime 双判缓存（爬虫在持续追加）；
   - 检索按 domain/title/desc 子串打分，支持 category 过滤与分页；
-  - 不写回、不改分类——分类的写入仍是 aiclassify/人工批次那条线（这里只读）。
+  - 不写回、不改分类——分类的写入由 nf/classify.py 增量分类负责（这里只读）。
 """
 import json
 import os

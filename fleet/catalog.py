@@ -475,15 +475,11 @@ CAPABILITIES = [
                        Param("dest", "str", doc="download=True 时落盘路径")),
                note="免 Cookie、免签名：走 api.amemv.com/aweme/v1/aweme/detail/ 详情接口（公开作品无需登录），"
                     "分享页 _ROUTER_DATA 抠 JSON 兜底；playwm→play 去水印（公开方法，非破解）。仅需联网"),
-    Capability("parse.resolve", "通用分享链接解析入口：自动识别平台（douyin/tiktok/bilibili/direct）→ 路由到对应解析器",
+    Capability("parse.resolve", "通用分享链接解析入口：自动识别平台（douyin/bilibili/direct）→ 路由到对应解析器",
                params=(Param("share", "str", True, "任意平台分享链接/口令"),
                        Param("platform", "str", doc="强制指定平台，跳过自动识别"),
                        Param("download", "bool", doc="解析后直接下载，默认 False")),
-               note="direct 类型（已是直链）直接 passthrough；tiktok/bilibili 仅登记端点待深读，未编造 API"),
-    Capability("parse.tiktok", "TikTok 分享链接解析（端点已登记，待深读 Douyin_TikTok_Download_API 的 tiktok 分支）",
-               params=(Param("share", "str", True, "TikTok 分享链接"),
-                       Param("download", "bool", doc="解析后下载，默认 False")),
-               note="pending：当前仅登记能力，不返回伪造数据"),
+               note="direct 类型（已是直链）直接 passthrough；bilibili 等未支持平台如实报不支持，不编造 API"),
     # ---- 代码转化层（把「人工照抄参考码」换成「LLM 机器转 + 语法/编译机器验」）----
     Capability("code.convert", "任意语言参考码 → 目标语言（默认 Python）：复用 llmgw.chat 转译，再跑语法/编译校验",
                params=(Param("code", "str", True, "源代码文本"),

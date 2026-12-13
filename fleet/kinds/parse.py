@@ -755,7 +755,7 @@ class Parse(BaseDevice):
         return True, ""
 
     def caps(self):
-        return ("parse.douyin", "parse.resolve", "parse.tiktok")
+        return ("parse.douyin", "parse.resolve")
 
     def _douyin(self, args):
         share = args.get("share") or args.get("url") or args.get("share_url")
@@ -776,8 +776,6 @@ class Parse(BaseDevice):
             r = self._douyin(args)
             if r.get("ok"):
                 r["platform"] = "douyin"
-        elif plat == "tiktok":
-            return {"ok": False, "err": "tiktok 解析待内化（端点已登记）"}
         else:
             return {"ok": False, "err": "未支持平台: %s" % plat}
         # 可选：解析后直接交给下载引擎
@@ -801,8 +799,6 @@ class Parse(BaseDevice):
                 m = self._douyin(args)
             elif op == "resolve":
                 m = self._resolve(args)
-            elif op == "tiktok":
-                m = {"ok": False, "err": "tiktok 解析待内化（端点已登记）"}
             else:
                 return R.unavailable(cap, "未知解析子操作: %s" % op, device=self.name, via=self.via)
         except Exception as e:

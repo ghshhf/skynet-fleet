@@ -231,13 +231,6 @@ def main():
         check("fsync=False" in src or "fsync=False)" in src,
               "爬虫热路径应显式 fsync=False（每 20 条刷一次，不值得等 fsync）")
 
-        cls = read_src("github_runner", "nf", "aiclassify.py")
-        check(cls.count("store.atomic_write_json(CLS") == 2,
-              "aiclassify 的两处 classified.json 写入没都走 store（或文件不在）")
-        manual = read_src("github_runner", "nf", "ai_batch_parse.py")
-        check("store.atomic_write_json(MANUAL_JSON" in manual,
-              "人工判断表写入没走 store")
-
         # ---------------------------------------------------------------- 七
         sec("七、并发：六路写同一文件 → 结果必是某一个完整 payload")
         p3 = os.path.join(tmp, "racing", "x.json")
