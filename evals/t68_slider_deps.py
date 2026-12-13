@@ -128,7 +128,8 @@ def main():
     # ---------------- 3/4/5. 反面：拦住依赖，能力表不许跟着死
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     p = subprocess.run([sys.executable, "-c", PROBE], cwd=ROOT, env=env,
-                       capture_output=True, text=True, timeout=120)
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=120)
     if p.returncode != 0:
         check(False, "缺依赖对照脚本自身跑挂了：%s" % (p.stderr or "")[-400:])
     else:

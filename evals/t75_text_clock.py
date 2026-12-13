@@ -115,7 +115,10 @@ def a2_run():
     gbk_code = ("import sys;"
                 "sys.stdout.buffer.write('中文'.encode('gbk'));"
                 "sys.stderr.buffer.write('错误'.encode('gbk'))")
-    native = subprocess.run([py, "-c", gbk_code], capture_output=True, text=True)
+    # 对照组钉死 utf-8 解码：CI（UTF-8 locale）上天然如此，但 GBK 系统 locale 的
+    # 机器会把 GBK 字节「解成功」，对照组前提随环境塌掉。显式指定后前提与环境无关。
+    native = subprocess.run([py, "-c", gbk_code], capture_output=True,
+                            text=True, encoding="utf-8")
     check(native.stdout is None,
           "对照组失效：原生 text=True 解 GBK 竟然没变 None（环境变了，请复核本门禁前提）")
     check(native.returncode == 0,

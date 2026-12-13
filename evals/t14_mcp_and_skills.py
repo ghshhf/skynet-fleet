@@ -220,7 +220,8 @@ check(resp is None, "通知（没有 id）不回复")
 # stdio：脏行回 -32700 但不退出
 inp = "这不是 JSON\n" + json.dumps({"jsonrpc": "2.0", "id": 14, "method": "tools/list"}) + "\n"
 r = subprocess.run([sys.executable, "-m", "fleet.mcp.server"], input=inp,
-                   capture_output=True, text=True, cwd=ROOT, timeout=120)
+                   capture_output=True, text=True, encoding="utf-8",
+                   errors="replace", cwd=ROOT, timeout=120)
 lines = [l for l in r.stdout.strip().splitlines() if l.strip()]
 check(len(lines) >= 2, "脏行之后还能继续处理后续请求（一条坏数据不该让 server 死）")
 if lines:
