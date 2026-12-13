@@ -226,9 +226,9 @@ class ImageEngineLogicTest {
         for ((r, g, b) in samples) {
             val hls = PosterLogic.rgbToHls(r, g, b)
             val rgb = PosterLogic.hlsToRgb(hls[0], hls[1], hls[2])
-            assertEquals((r * 255).toInt(), rgb[0], 2)
-            assertEquals((g * 255).toInt(), rgb[1], 2)
-            assertEquals((b * 255).toInt(), rgb[2], 2)
+            assertEquals(r * 255, rgb[0].toDouble(), 2.0)
+            assertEquals(g * 255, rgb[1].toDouble(), 2.0)
+            assertEquals(b * 255, rgb[2].toDouble(), 2.0)
         }
     }
 }
