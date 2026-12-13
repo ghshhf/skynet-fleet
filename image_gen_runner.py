@@ -14,6 +14,62 @@ import shutil
 import subprocess
 
 
+# 风格预设：pos 追加到正向提示词，neg 与用户负向提示词去重合并。
+# 只加风格词，不改用户语义；style=None/"" 时原样透传。
+STYLES = {
+    "photo": {
+        "pos": "photorealistic, sharp focus, natural lighting, high detail",
+        "neg": "cartoon, anime, painting, illustration, 3d render",
+        "doc": "写实摄影：自然光、锐利细节，压掉绘画/渲染感",
+    },
+    "anime": {
+        "pos": "anime style, clean lineart, vibrant colors, cel shading",
+        "neg": "photorealistic, photo, 3d render, realistic",
+        "doc": "动漫赛璐璐：干净线稿、鲜明配色",
+    },
+    "ink": {
+        "pos": "chinese ink painting, sumi-e, brush strokes, rice paper texture, minimalist",
+        "neg": "photorealistic, 3d render, vibrant colors, anime",
+        "doc": "水墨国风：笔触、宣纸质感、留白",
+    },
+    "render3d": {
+        "pos": "3d render, octane render, soft studio lighting, high detail",
+        "neg": "2d, sketch, flat, photo, painting",
+        "doc": "3D 渲染：棚拍柔光、立体质感",
+    },
+    "flat": {
+        "pos": "flat illustration, vector art, simple shapes, bold colors, clean background",
+        "neg": "photorealistic, 3d render, gradient, texture, photo",
+        "doc": "扁平插画：矢量色块、简洁背景，适合海报配图",
+    },
+}
+
+
+def apply_style(prompt, neg, style):
+    """把风格预设拼进提示词，返回 (prompt, neg)。
+
+    style 为空时原样返回；未知风格抛 ValueError（列出可选项），不静默忽略。
+    负向词按逗号切分、忽略大小写去重——用户已写的词不重复追加。
+    """
+    if not style:
+        return prompt, neg
+    key = str(style).strip().lower()
+    if key not in STYLES:
+        raise ValueError("未知风格 %r，可选：%s" % (style, ", ".join(sorted(STYLES))))
+    s = STYLES[key]
+    p = (prompt or "").strip()
+    pos = s["pos"]
+    if pos and pos.lower() not in p.lower():
+        p = (p + ", " + pos) if p else pos
+    have = {t.strip().lower() for t in (neg or "").split(",") if t.strip()}
+    add = [t.strip() for t in s["neg"].split(",")
+           if t.strip() and t.strip().lower() not in have]
+    n = (neg or "").strip()
+    if add:
+        n = (n + ", " if n else "") + ", ".join(add)
+    return p, n
+
+
 # 默认后端：连手机 SdBridge。没配环境变量就视为「这个节点没接手机出图能力」。
 # 调用方（node_agent / commander）应据此在注册/派发时**不声明/不派发** image.gen，
 # 而不是声明了又交空。
@@ -611,12 +667,13 @@ def run_upscale(image_path, upscaler="realistic", out_dir=None, backend=None):
 
 
 def run(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.0, model=None,
-        backend=None, upload=False, bed=None):
+        backend=None, upload=False, bed=None, style=None):
     """出一张图，可选经 PicGo 上传到图床。
 
     返回 {"ok": bool, "path": str, "url": str, "err": str}。
 
     backend: 可注入（测试用）；默认 _default_backend（需 android_bridge）。
+    style: STYLES 里的风格预设名，见 apply_style；未知风格 ok=False。
     upload=True 时，生成成功后经 PicGo CLI 上传，把外链填入 url；
     PicGo 未安装或上传失败，err 带原因，url 为空——不静默交空。
     任何异常都不外抛。
@@ -624,6 +681,10 @@ def run(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.0, model=None,
     prompt = (prompt or "").strip()
     if not prompt:
         return {"ok": False, "path": "", "url": "", "err": "prompt 不能为空"}
+    try:
+        prompt, neg = apply_style(prompt, neg, style)
+    except ValueError as e:
+        return {"ok": False, "path": "", "url": "", "err": str(e)}
     try:
         fn = backend or _default_backend
         path = fn(prompt, neg, size, steps, seed, cfg, model)
@@ -952,6 +1013,38 @@ def _selftest():
             else:
                 os.environ[k] = v
 
+    # ---- 9. 风格预设（纯函数 + run 注入后端，不依赖上面的假服务）
+    section("风格预设")
+    p, n = apply_style("a cat", "", None)
+    check((p, n) == ("a cat", ""), "style=None 原样透传")
+    p, n = apply_style("a cat", "", "photo")
+    check(p.startswith("a cat, ") and "photorealistic" in p, "photo 正向词已追加")
+    check("cartoon" in n, "photo 负向词已合并")
+    p2, n2 = apply_style("a cat", "Cartoon, watermark", "photo")
+    check(n2.lower().count("cartoon") == 1, "负向词忽略大小写去重")
+    check("watermark" in n2, "用户负向词保留")
+    p3, _ = apply_style("a cat, " + STYLES["photo"]["pos"], "", "photo")
+    check(p3.lower().count("photorealistic") == 1, "正向词已含风格时不重复追加")
+    try:
+        apply_style("a cat", "", "nope")
+        check(False, "未知风格没抛 ValueError")
+    except ValueError as e:
+        check("anime" in str(e), "未知风格报错并列出可选项")
+
+    seen = {}
+
+    def _spy_backend(prompt, neg, size, steps, seed, cfg, model):
+        seen["prompt"], seen["neg"] = prompt, neg
+        return "X.png"
+
+    r = run("a cat", style="anime", backend=_spy_backend)
+    check(r["ok"] and "anime style" in seen["prompt"], "run(style=) 把风格拼进正向词")
+    check("photorealistic" in seen["neg"], "run(style=) 把风格拼进负向词")
+    r = run("a cat", style="nope", backend=_spy_backend)
+    check(not r["ok"] and "未知风格" in r["err"], "run 未知风格 ok=False 且 err 说清")
+    r = run("a cat", backend=_spy_backend)
+    check(r["ok"] and seen["prompt"] == "a cat", "run 不带 style 行为不变")
+
     print()
     if bad:
         print("FAILED %d 项：" % len(bad))
@@ -966,4 +1059,8 @@ if __name__ == "__main__":
     import sys as _sys
     if "--selftest" in _sys.argv:
         _sys.exit(_selftest())
+    if "--styles" in _sys.argv:
+        for k in sorted(STYLES):
+            print("%-10s %s" % (k, STYLES[k]["doc"]))
+        _sys.exit(0)
     print(__doc__)

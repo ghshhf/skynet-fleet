@@ -1231,7 +1231,8 @@ CAPABILITIES = [
                        Param("steps", "int", doc="1~100，默认 20"),
                        Param("seed", "int", doc="固定种子可复现，-1=随机，默认 -1"),
                        Param("cfg", "float", doc="0~20，默认 7.0"),
-                       Param("model", "str", doc="模型名，留给桥接层")),
+                       Param("model", "str", doc="模型名，留给桥接层"),
+                       Param("style", "str", doc="风格预设：photo/anime/ink/render3d/flat")),
                side_effect=True,
                note="出图落手机 Pictures/fleet/；参数随 .json 台账落盘便于复现；"
                     "本节点没接 android_bridge 时如实报 unavailable"),

@@ -174,13 +174,18 @@ class AI(BaseDevice):
         seed = (int(time.time() * 1000) % SEED_MAX) if seed_raw < 0 else seed_raw
         neg = str(args.get("neg") or DEFAULT_NEG)
         model = str(args.get("model") or "").strip()
+        style = str(args.get("style") or "").strip().lower()
         try:
             import image_gen_runner as IG
         except Exception as e:
             return R.unavailable("image.gen", "出图后端未配置：%s" % e,
                                  device=self.name, via=self.via)
+        if style and style not in IG.STYLES:
+            return R.error("image.gen", "未知风格 %r，可选：%s"
+                           % (style, ", ".join(sorted(IG.STYLES))),
+                           device=self.name, via=self.via)
         res = IG.run(prompt, neg=neg, size=size, steps=steps, seed=seed,
-                     cfg=cfg, model=model or None)
+                     cfg=cfg, model=model or None, style=style or None)
         if not isinstance(res, dict) or not res.get("ok"):
             return R.unavailable("image.gen",
                                  (res or {}).get("err") or "出图失败",
@@ -188,7 +193,7 @@ class AI(BaseDevice):
         path = res.get("path") or ""
         payload = {"cap": "image.gen", "prompt": prompt, "negative": neg,
                    "size": size, "steps": steps, "cfg": cfg, "seed": seed,
-                   "model": model, "backend": "android_bridge",
+                   "model": model, "style": style, "backend": "android_bridge",
                    "generated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
         manifest = ""
         if path and os.path.isfile(path):
@@ -197,7 +202,8 @@ class AI(BaseDevice):
         return R.success("image.gen", self.name, side_effect=True, via=self.via,
                          data={"path": path, "backend": "android_bridge",
                                "seed": seed, "size": size, "steps": steps,
-                               "cfg": cfg, "model": model, "manifest": manifest})
+                               "cfg": cfg, "model": model, "style": style,
+                               "manifest": manifest})
 
     # ---------------- 只读 ----------------
 
@@ -533,10 +539,12 @@ def _selftest():
         def fake_run(prompt, neg="", size="512x512", steps=20, seed=-1,
                      cfg=7.0, model=None, **kw):
             captured.update({"prompt": prompt, "neg": neg, "size": size,
-                             "steps": steps, "seed": seed, "cfg": cfg})
+                             "steps": steps, "seed": seed, "cfg": cfg,
+                             "style": kw.get("style")})
             return {"ok": False, "err": "打桩：没接手机"}
 
         fake_module.run = fake_run
+        fake_module.STYLES = {"photo": {}, "anime": {}}
         sys.modules["image_gen_runner"] = fake_module
         r = dev.invoke("image.gen", {"prompt": ""})
         check(not r.ok, "gen：空 prompt 被拒")
@@ -552,6 +560,13 @@ def _selftest():
         check(not r.ok and r.code == "unavailable", "gen：后端未配置诚实降级")
         check(captured.get("seed") == 7 and captured.get("size") == "512x512"
               and captured.get("steps") == 12, "gen：参数被规整后传给后端")
+        r = dev.invoke("image.gen", {"prompt": "一只猫", "style": "Photo"})
+        check(captured.get("style") == "photo", "gen：style 规整小写后透传")
+        r = dev.invoke("image.gen", {"prompt": "一只猫", "style": "nope"})
+        check(not r.ok and r.code == "error" and "未知风格" in (r.err or ""),
+              "gen：未知风格明确报错并列出可选项")
+        r = dev.invoke("image.gen", {"prompt": "一只猫"})
+        check(captured.get("style") is None, "gen：不带 style 行为不变")
         check("blurry" in captured.get("neg", ""), "gen：带默认负向提示词")
 
         # image.free：打桩网络，真落文件 + 台账
