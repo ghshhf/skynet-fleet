@@ -93,7 +93,8 @@ def _systemctl(*argv):
     """systemctl 调用；容器/无 systemd(PID1) 环境会失败，调用方自行容忍。"""
     if not shutil.which("systemctl"):
         return -1, "", "本机无 systemctl"
-    r = subprocess.run(["systemctl", *argv], capture_output=True, text=True)
+    r = subprocess.run(["systemctl", *argv], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 

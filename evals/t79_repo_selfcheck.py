@@ -239,7 +239,8 @@ def main():
     print("t79 · 仓库自检（HEAD 导出来的东西能不能跑）")
 
     r = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=ROOT,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     if r.returncode != 0:
         print("  - 不是 git 仓库，跳过")
         return

@@ -23,13 +23,15 @@ def deploy(serial, host, port, name, password,
         if not os.path.isfile(f):
             return {"ok": False, "err": f"本地缺 {f}"}
         r = subprocess.run(["adb", "-s", serial, "push", f, f"{dest}/{os.path.basename(f)}"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
         if r.returncode != 0:
             return {"ok": False, "err": f"push {f} 失败: {r.stderr}"}
     py = "su -c python" if root else "python"
     cmd = (f"{py} {dest}/{os.path.basename(node_agent)} --host {host} --port {port} "
            f"--name {name} --password {password} --platform android")
-    r = subprocess.run(["adb", "-s", serial, "shell", cmd], capture_output=True, text=True)
+    r = subprocess.run(["adb", "-s", serial, "shell", cmd], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
     return {"ok": True, "out": r.stdout, "err": r.stderr}
 
 

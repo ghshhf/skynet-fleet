@@ -11,7 +11,8 @@ import sys
 def is_openwrt(host, user, key=None):
     opt = ["-i", key] if key else []
     r = subprocess.run(["ssh", *opt, f"{user}@{host}", "cat /etc/openwrt_release"],
-                       capture_output=True, text=True, timeout=10)
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=10)
     return r.returncode == 0 and "OpenWrt" in r.stdout
 
 

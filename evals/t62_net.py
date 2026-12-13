@@ -180,7 +180,8 @@ def main():
         ) % (target, target)
         env = dict(os.environ)
         p = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                           text=True, timeout=90, cwd=ROOT, env=env)
+                           text=True, encoding="utf-8", errors="replace",
+                           timeout=90, cwd=ROOT, env=env)
         out = (p.stdout or "") + (p.stderr or "")
         check("BEFORE_FAIL" in out, "子进程造毒失败（导入 fleet 前就通了）：%s" % out[-200:])
         check("AFTER_OK 200" in out, "import fleet 的全局兜底没生效：%s" % out[-200:])

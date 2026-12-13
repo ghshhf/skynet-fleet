@@ -83,7 +83,8 @@ def main():
         try:
             p = subprocess.run(
                 [sys.executable, "-m", f"fleet.kinds.{m}", "--selftest"],
-                cwd=ROOT, capture_output=True, text=True, timeout=PER_MODULE_S)
+                cwd=ROOT, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=PER_MODULE_S)
         except subprocess.TimeoutExpired:
             return m, None, time.time() - s, f"自测超时（>{PER_MODULE_S:.0f}s）"
         tail = [ln for ln in (p.stdout or "").strip().splitlines() if "selftest:" in ln]

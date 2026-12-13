@@ -53,6 +53,7 @@ def run(argv, timeout=60, cwd=None, env=None):
     """跑一个进程，异常一律转成结构化失败，不往外抛。"""
     try:
         p = subprocess.run(argv, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
                            timeout=timeout, cwd=cwd, env=env)
         return {"rc": p.returncode, "out": p.stdout[-16000:], "err": p.stderr[-4000:]}
     except subprocess.TimeoutExpired:

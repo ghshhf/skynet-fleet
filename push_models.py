@@ -27,7 +27,8 @@ MODEL_EXTS = (".gguf", ".safetensors", ".bin", ".ckpt", ".pt", ".pth")
 def _adb(adb_bin, *args, timeout=120):
     cmd = [adb_bin, *args]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
     except Exception as e:
         raise RuntimeError(f"adb 执行失败：{type(e).__name__}: {e}")
     if r.returncode != 0:

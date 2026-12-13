@@ -114,7 +114,8 @@ def _encode_mp4(frame_dir, total, fps, out_path):
            "-i", os.path.join(frame_dir, "f_%04d.png"),
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
            "-movflags", "+faststart", out_path]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=600)
     if proc.returncode != 0 or not os.path.isfile(out_path):
         tail = (proc.stderr or "").strip().splitlines()[-2:]
         raise RuntimeError(f"ffmpeg 编码失败（rc={proc.returncode}）：{tail}")

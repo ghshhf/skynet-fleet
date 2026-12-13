@@ -182,7 +182,8 @@ def picgo_upload(local_path, bed=None):
     if bed:
         cmd += ["-b", bed]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=60)
     except Exception as e:
         raise RuntimeError(f"PicGo 执行失败：{type(e).__name__}: {e}")
     if out.returncode != 0:
@@ -229,7 +230,8 @@ def pc_sd_backend(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.0, mo
     if seed is not None and int(seed) >= 0:
         cmd += ["--seed", str(seed)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
     except Exception as e:
         raise RuntimeError(f"sd-cli 执行失败：{type(e).__name__}: {e}")
     if proc.returncode != 0 or not os.path.isfile(out_path):

@@ -11,7 +11,8 @@ def macos_available(host, user, key=None):
     """探测 macOS 节点是否可达且可 SSH。"""
     opt = ["-i", key] if key else []
     r = subprocess.run(["ssh", *opt, f"{user}@{host}", "echo ok"],
-                       capture_output=True, text=True, timeout=10)
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=10)
     return r.returncode == 0
 
 
