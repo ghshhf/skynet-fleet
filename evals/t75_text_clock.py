@@ -335,7 +335,9 @@ def a5_script():
 # ======================================================================
 
 SUBPROC_APIS = {"run", "call", "check_call", "check_output", "Popen"}
-SKIP_DIRS = {"__pycache__", ".git", "sandbox", "node_modules", "_inbox"}
+# sandbox_* 是实验沙箱、vendor 是第三方、tmp/var 是落盘杂物——都不归本门禁管
+SKIP_DIRS = {"__pycache__", ".git", "node_modules", "_inbox", "tianwang_app",
+             "vendor", "tmp", "var"}
 SKIP_FILES = {"fleet" + os.sep + "text.py"}     # 本层自己的 docstring 会提到
 
 
@@ -343,46 +345,43 @@ def b_wiring():
     sec("B · 全仓接线（AST 扫裸 text=True）")
     offenders = []
     scanned = 0
-    for base in ("fleet", "github_runner", "tools"):
-        root_dir = os.path.join(ROOT, base)
-        if not os.path.isdir(root_dir):
-            continue
-        for dp, dn, fn in os.walk(root_dir):
-            dn[:] = [d for d in dn if d not in SKIP_DIRS]
-            for f in fn:
-                if not f.endswith(".py"):
+    for dp, dn, fn in os.walk(ROOT):
+        dn[:] = [d for d in dn
+                 if d not in SKIP_DIRS and not d.startswith("sandbox")]
+        for f in fn:
+            if not f.endswith(".py"):
+                continue
+            p = os.path.join(dp, f)
+            rel = os.path.relpath(p, ROOT)
+            if rel in SKIP_FILES:
+                continue
+            scanned += 1
+            try:
+                src = io.open(p, encoding="utf-8").read()
+                tree = ast.parse(src)
+            except Exception:
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
                     continue
-                p = os.path.join(dp, f)
-                rel = os.path.relpath(p, ROOT)
-                if rel in SKIP_FILES:
+                fn_node = node.func
+                # 匹配 subprocess.run / subprocess.Popen / ...
+                if not (isinstance(fn_node, ast.Attribute) and fn_node.attr in SUBPROC_APIS):
                     continue
-                scanned += 1
-                try:
-                    src = io.open(p, encoding="utf-8").read()
-                    tree = ast.parse(src)
-                except Exception:
+                owner = fn_node.value
+                if not (isinstance(owner, ast.Name) and owner.id == "subprocess"):
                     continue
-                for node in ast.walk(tree):
-                    if not isinstance(node, ast.Call):
-                        continue
-                    fn_node = node.func
-                    # 匹配 subprocess.run / subprocess.Popen / ...
-                    if not (isinstance(fn_node, ast.Attribute) and fn_node.attr in SUBPROC_APIS):
-                        continue
-                    owner = fn_node.value
-                    if not (isinstance(owner, ast.Name) and owner.id == "subprocess"):
-                        continue
-                    kw = {k.arg: k.value for k in node.keywords if k.arg}
-                    is_text = False
-                    for key in ("text", "universal_newlines"):
-                        v = kw.get(key)
-                        if isinstance(v, ast.Constant) and v.value is True:
-                            is_text = True
-                    if is_text and "encoding" not in kw:
-                        offenders.append("%s:%d subprocess.%s(text=True) 没有 encoding"
-                                         % (rel, node.lineno, fn_node.attr))
+                kw = {k.arg: k.value for k in node.keywords if k.arg}
+                is_text = False
+                for key in ("text", "universal_newlines"):
+                    v = kw.get(key)
+                    if isinstance(v, ast.Constant) and v.value is True:
+                        is_text = True
+                if is_text and "encoding" not in kw:
+                    offenders.append("%s:%d subprocess.%s(text=True) 没有 encoding"
+                                     % (rel, node.lineno, fn_node.attr))
 
-    check(scanned > 50, "只扫到 %d 个文件，扫描路径可能不对" % scanned)
+    check(scanned > 300, "只扫到 %d 个文件，扫描路径可能不对" % scanned)
     check(not offenders,
           "还有 %d 处裸 text=True（解错时 stdout 会变 None，不报错）：\n      %s"
           % (len(offenders), "\n      ".join(offenders[:12])))
