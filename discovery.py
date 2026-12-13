@@ -551,11 +551,16 @@ def oui_vendor(mac):
 _GW_WIN = re.compile(
     r"(?:默认网关|Default Gateway)[^\n:：]*[:：]\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})")
 _GW_LIN = re.compile(r"default\s+via\s+([0-9]{1,3}(?:\.[0-9]{1,3}){3})")
+# route print 的 0.0.0.0/0 行。ipconfig 只报 DHCP 配的网关——代理工具手动加的
+# 默认路由它不显示（实测：route print 有 192.168.1.1，ipconfig 只有 IPv6 链路本地），
+# 路由表才是权威来源。
+_GW_ROUTE = re.compile(
+    r"(?m)^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+([0-9]{1,3}(?:\.[0-9]{1,3}){3})\s")
 
 
 def parse_gateway(text):
-    """从 ipconfig / ip route 的输出里取默认网关。取不到返回空串。"""
-    for pat in (_GW_WIN, _GW_LIN):
+    """从 ipconfig / ip route / route print 的输出里取默认网关。取不到返回空串。"""
+    for pat in (_GW_WIN, _GW_LIN, _GW_ROUTE):
         m = pat.search(text or "")
         if m:
             return m.group(1)
@@ -567,7 +572,8 @@ def default_gateway():
 
     Windows 的 ipconfig 输出是 GBK，Linux 是 UTF-8，所以按 utf-8 严格 → gbk 退让。
     """
-    cmds = [["ipconfig"], ["ip", "route", "show", "default"], ["ip", "route"]]
+    cmds = [["ipconfig"], ["route", "print", "0.0.0.0"],
+            ["ip", "route", "show", "default"], ["ip", "route"]]
     for cmd in cmds:
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=8)
@@ -1102,6 +1108,14 @@ def _selftest():
     assert parse_gateway("   默认网关. . . . . . . . . . . . . : 192.168.0.16") == "192.168.0.16"
     assert parse_gateway("   Default Gateway . . . . . . . . . : 10.0.0.1") == "10.0.0.1"
     assert parse_gateway("default via 172.16.5.1 dev eth0 proto dhcp") == "172.16.5.1"
+    assert parse_gateway(
+        "IPv4 路由表\n"
+        "===========================================================================\n"
+        "活动路由:\n"
+        "网络目标        网络掩码          网关       接口   跃点数\n"
+        "          0.0.0.0          0.0.0.0      192.168.1.1      192.168.1.3     35\n"
+        "        127.0.0.0        255.0.0.0         127.0.0.1        127.0.0.1    331\n"
+    ) == "192.168.1.1"
     assert parse_gateway("   默认网关. . . . . . . . . . . . . : ") == ""
     assert default_gateway() != ""                  # 本机真有一条默认路由
     ok += 1
