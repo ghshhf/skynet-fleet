@@ -205,12 +205,6 @@ def _write_state(port, state):
         pass
 
 
-def _alive(pid):
-    rc, out, _ = sh("shell", "test -d /proc/%d && echo 1 || echo 0" % int(pid),
-                    timeout=20)
-    return out.strip().startswith("1")
-
-
 def pid_of_engine(type_=None):
     """正在跑的**生成**引擎 pid 列表。
 
@@ -423,15 +417,18 @@ def start(model=None, width=512, height=512, port=None, host=None,
     h, port = endpoint(host, port)
     width, height = int(width), int(height)
 
-    # 热路径：状态命中即复用，跳过 _ensure_models 的 adb 往返。
-    # model 未指定时复用正在跑的模型——原来会强切目录首个，白等几十秒权重加载。
-    if not force:
+    # 热路径：health 是活性的唯一判据（HTTP，便宜，连接被拒是瞬时的）。
+    # 原来末尾还串了 _alive(state.pid) —— 那查的是「记录里的 pid 还在不在」，
+    # 不是「服务在不在」。health 200 已经证明有进程在监听：再查 pid 纯属多一次
+    # adb 往返，而且引擎被重启换了 pid 时会误判成冷启动，白等几十秒重载权重。
+    # 先把 health 提到最前：不通就不必读 state（连接拒绝瞬时返回，冷启动不退化）。
+    # 热路径从 2 次 adb（read_state + _alive）降到 1 次（read_state）。
+    if not force and health(h, port):
         st = read_state(port)
         if (st and st.get("pid") and st.get("type") == type_
                 and int(st.get("width") or 0) == width
                 and int(st.get("height") or 0) == height
-                and (model is None or st.get("model") == model)
-                and _alive(st["pid"]) and health(h, port)):
+                and (model is None or st.get("model") == model)):
             return {"ok": True, "model": st.get("model"), "width": width,
                     "height": height, "port": port, "pid": st["pid"],
                     "err": "", "reused": True}
@@ -628,7 +625,7 @@ def _selftest():
 
     print("\n== start() 热复用 / 冷启动（mock，不碰真机） ==")
     saved = {k: globals()[k] for k in (
-        "read_state", "_alive", "health", "_ensure_models", "stop_all",
+        "read_state", "health", "_ensure_models", "stop_all",
         "write_device_file", "sh", "pid_of_engine", "tail_log", "_write_state",
         "native_lib_dir", "patch_for")}
     old_env = os.environ.get("FLEET_LOCAL_DREAM_ENGINE")
@@ -642,7 +639,6 @@ def _selftest():
             ["m1"])[1]
         globals()["stop_all"] = lambda *a, **k: (
             calls.__setitem__("stop_all", calls["stop_all"] + 1), [])[1]
-        globals()["_alive"] = lambda pid: True
         globals()["health"] = lambda *a, **k: True
         globals()["read_state"] = lambda port: dict(warm)
         globals()["native_lib_dir"] = lambda: "/data/app/x/lib/arm64"
@@ -674,11 +670,22 @@ def _selftest():
         r = start("m1", 768, 768, type_="sd15npu")
         chk("分辨率变了：走冷启动", calls["ensure_models"] == 1 and r["ok"], str(r))
 
+        # 第三轮：pid 只是 state 里的记录值，不是活性判据。health 通就复用。
+        # 引擎被重启换了 pid 时不再误判成冷启动（省几十秒权重重载 + 一次 adb）。
         calls.update(ensure_models=0, stop_all=0)
-        globals()["_alive"] = lambda pid: False
+        globals()["read_state"] = lambda port: dict(warm, pid=99999)
         r = start("zimage", 512, 512, type_="zimage")
-        chk("state 的 pid 死了：走冷启动", calls["ensure_models"] == 1, str(calls))
-        globals()["_alive"] = lambda pid: True
+        chk("pid 换了但 health 通：仍复用，不误判冷启动",
+            r.get("reused") is True and calls["ensure_models"] == 0, str(r))
+        globals()["read_state"] = lambda port: dict(warm)
+
+        # health 是唯一活性判据：state 命中但 health 不通，仍走冷启动。
+        calls.update(ensure_models=0, stop_all=0)
+        globals()["health"] = lambda *a, **k: False
+        r = start("zimage", 512, 512, type_="zimage", timeout=1)
+        chk("state 命中但 health 不通：走冷启动（health 是唯一判据）",
+            calls["ensure_models"] == 1, str(calls))
+        globals()["health"] = lambda *a, **k: True
 
         calls.update(ensure_models=0, stop_all=0, state_written=0)
         globals()["read_state"] = lambda port: None
