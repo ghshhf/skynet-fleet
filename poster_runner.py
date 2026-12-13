@@ -20,6 +20,8 @@ LAYOUTS = {
     "square": (1080, 1080, 780, False),
     "story": (1080, 1920, 1300, False),
     "full": (1080, 1350, 1350, True),
+    "card": (1080, 1440, 1000, False),
+    "wide": (1920, 1080, 1080, True),
 }
 
 FONT_BOLD = [
@@ -138,20 +140,23 @@ def build(image_path, title="", sub="", tag="", footer="", layout="poster",
     d = ImageDraw.Draw(canvas)
     margin = int(W * 0.075)
     inner = W - margin * 2
+    # 字号/竖向步距的基准：竖版/方版按宽（原行为不变）；
+    # 横版（wide）按高折算，否则 W=1920 的步距会把文字压到页脚上
+    U = W if H >= W else int(H * 0.8)
 
     if not full:
         y = img_h
         d.rectangle([margin, y - 4, margin + int(inner * 0.18), y], fill=ac)
 
-    cy = (img_h + int(H * 0.045)) if not full else int(H * 0.62)
+    cy = (img_h + int(H * 0.045)) if not full else int(H * (0.52 if W > H else 0.62))
 
     if tag:
-        f = _font(int(W * 0.024), True)
+        f = _font(int(U * 0.024), True)
         tw = d.textlength(tag.upper(), font=f)
-        pad = int(W * 0.014)
-        d.rectangle([margin, cy, margin + tw + pad * 2, cy + int(W * 0.048)], fill=ac)
-        d.text((margin + pad, cy + int(W * 0.007)), tag.upper(), font=f, fill=(12, 12, 14))
-        cy += int(W * 0.075)
+        pad = int(U * 0.014)
+        d.rectangle([margin, cy, margin + tw + pad * 2, cy + int(U * 0.048)], fill=ac)
+        d.text((margin + pad, cy + int(U * 0.007)), tag.upper(), font=f, fill=(12, 12, 14))
+        cy += int(U * 0.075)
 
     if title:
         f, lines = _fit(d, title, inner)
@@ -161,12 +166,12 @@ def build(image_path, title="", sub="", tag="", footer="", layout="poster",
         cy += int(H * 0.012)
 
     if sub:
-        f = _font(int(W * 0.031), False)
+        f = _font(int(U * 0.031), False)
         for l in _wrap(d, sub, f, inner):
             d.text((margin, cy), l, font=f, fill=ac if dark else (70, 70, 78))
-            cy += int(W * 0.045)
+            cy += int(U * 0.045)
 
-    f = _font(int(W * 0.021), False)
+    f = _font(int(U * 0.021), False)
     fy = H - int(H * 0.055)
     grey = (150, 150, 158) if dark else (120, 120, 128)
     d.text((margin, fy), footer or "SKYNET FLEET  ·  NPU ON PHONE", font=f, fill=grey)
@@ -204,7 +209,7 @@ def run(image_path, title="", sub="", tag="", footer="", layout="poster",
 
 
 # ---------------------------------------------------------------------------
-# 自测：不依赖任何外部服务，造一张假图跑四种版式
+# 自测：不依赖任何外部服务，造一张假图跑全部版式
 # ---------------------------------------------------------------------------
 
 def _selftest():
@@ -235,7 +240,8 @@ def _selftest():
     Image.fromarray(arr).save(src)
 
     for lay, want in (("poster", (1080, 1350)), ("square", (1080, 1080)),
-                      ("story", (1080, 1920)), ("full", (1080, 1350))):
+                      ("story", (1080, 1920)), ("full", (1080, 1350)),
+                      ("card", (1080, 1440)), ("wide", (1920, 1080))):
         r = run(src, title="雨夜霓虹", sub="NEON RAIN · 城市在雨里重新发光",
                 tag="Editorial 02", layout=lay,
                 out=os.path.join(tmp, lay + ".png"))
@@ -246,6 +252,9 @@ def _selftest():
 
     r = run(src, title="A" * 80, layout="poster", out=os.path.join(tmp, "long.png"))
     chk("超长标题不崩", r["ok"], r["err"])
+    r = run(src, title="雨夜霓虹：城市在雨里重新发光的十二个瞬间", sub="NEON RAIN",
+            tag="Cover", layout="wide", out=os.path.join(tmp, "wide_long.png"))
+    chk("横版长标题不崩", r["ok"], r["err"])
     r = run(src, title="短", layout="full",
             out=os.path.join(tmp, "short.png"))
     chk("短标题不崩", r["ok"], r["err"])
@@ -269,7 +278,7 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         raise SystemExit(_selftest())
     if len(sys.argv) < 2:
-        print("用法：python poster_runner.py <图> [--layout poster|square|story|full]")
+        print("用法：python poster_runner.py <图> [--layout poster|square|story|full|card|wide]")
         raise SystemExit(2)
     import argparse
     ap = argparse.ArgumentParser()
