@@ -111,14 +111,18 @@ def native_lib_dir():
     return base.rsplit("/", 1)[0] + "/lib/arm64"
 
 
-def ensure_root(timeout=1200):
-    """确保设备上有 models/ 与 runtime_libs/；缺就从 App 私有目录跨身份拷贝出来。"""
+def _ensure_models(timeout=1200):
+    """一次 adb 调用拿模型列表；目录不存在才从 App 私有目录跨身份拷贝。
+
+    原来 ensure_root（ls 判存在）+ models（ls 列表）是两次 adb 往返，
+    目录存在时纯浪费——ls 的输出本身就同时回答了两个问题。
+    """
     r = root()
     rc, out, _ = sh("shell",
-                    "ls '%s/models' >/dev/null 2>&1 && echo yes || echo no" % r,
-                    timeout=30)
-    if "yes" in out:
-        return True, r
+                    "if [ -d '%s/models' ]; then ls '%s/models'; "
+                    "else echo __NO_MODELS__; fi" % (r, r), timeout=30)
+    if "__NO_MODELS__" not in out:
+        return [x.strip() for x in out.split() if x.strip()]
     home = "/data/user/0/%s/files" % pkg()
     script = ("mkdir -p '%s' && run-as %s sh -c 'cd %s && "
               "tar cf - models runtime_libs' | tar xf - -C '%s' && "
@@ -128,11 +132,7 @@ def ensure_root(timeout=1200):
         raise RuntimeError(
             "从 App 私有目录拷模型失败：%s（debug 包里没有 models 目录时就会这样）"
             % ((err.strip() or out.strip())[-200:]))
-    return True, r
-
-
-def models():
-    rc, out, _ = sh("shell", "ls '%s/models' 2>/dev/null" % root(), timeout=30)
+    rc, out, _ = sh("shell", "ls '%s/models' 2>/dev/null" % r, timeout=30)
     return [x.strip() for x in out.split() if x.strip()]
 
 
@@ -199,26 +199,26 @@ def _alive(pid):
 
 
 def pid_of_engine(type_=None):
-    """正在跑的引擎进程 pid 列表。"""
+    """正在跑的引擎进程 pid 列表。一次 ps 同时查两种引擎，省 adb 往返。"""
     names = [exec_for(type_)] if type_ else [EXEC_SD, EXEC_DIT]
-    out_all = []
-    for name in names:
-        rc, out, _ = sh("shell", "ps -A -o PID,NAME 2>/dev/null | grep -F '%s'"
-                        % name, timeout=30)
-        for ln in out.splitlines():
-            parts = ln.split()
-            if len(parts) >= 2 and parts[0].isdigit():
-                out_all.append(int(parts[0]))
-    return out_all
+    grep = " ".join("-e '%s'" % n for n in names)
+    rc, out, _ = sh("shell", "ps -A -o PID,NAME 2>/dev/null | grep -F %s"
+                    % grep, timeout=30)
+    pids = []
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) >= 2 and parts[0].isdigit():
+            pids.append(int(parts[0]))
+    return pids
 
 
 def stop_all():
     """杀掉设备上的引擎进程。换模型/换分辨率前必须做——HTP 是独占的。"""
-    killed = []
-    for pid in pid_of_engine():
-        sh("shell", "kill -9 %d 2>/dev/null" % pid, timeout=20)
-        killed.append(pid)
-    sh("shell", "rm -f %s/%s.*.json" % (root(), STATE_PREFIX), timeout=20)
+    killed = pid_of_engine()
+    if killed:
+        sh("shell", "kill -9 %s 2>/dev/null"
+           % " ".join(str(p) for p in killed), timeout=20)
+    sh("shell", "rm -f '%s/%s.'*.json" % (root(), STATE_PREFIX), timeout=20)
     if killed:
         time.sleep(1.5)  # 等 HTP 释放；不等的话新进程 dev create 会失败
     return killed
@@ -261,7 +261,7 @@ def wait_health(host=None, port=None, timeout=180):
     while _t.time() < deadline:
         if health(host, port, timeout=3):
             return True
-        _t.sleep(1.0)
+        _t.sleep(0.5)
     return False
 
 
@@ -299,7 +299,7 @@ def start(model=None, width=512, height=512, port=None, host=None,
     h, port = endpoint(host, port)
     width, height = int(width), int(height)
 
-    # 热路径：状态命中即复用，跳过 ensure_root/models 的 adb 往返（每张图省 2 次）。
+    # 热路径：状态命中即复用，跳过 _ensure_models 的 adb 往返。
     # model 未指定时复用正在跑的模型——原来会强切目录首个，白等几十秒权重加载。
     if not force:
         st = read_state(port)
@@ -313,8 +313,7 @@ def start(model=None, width=512, height=512, port=None, host=None,
                     "err": "", "reused": True}
 
     try:
-        ensure_root()
-        ms = models()
+        ms = _ensure_models()
     except Exception as e:
         return {"ok": False, "model": model or "", "port": port,
                 "err": "%s: %s" % (type(e).__name__, e)}
@@ -354,7 +353,7 @@ def start(model=None, width=512, height=512, port=None, host=None,
             if pids:
                 pid = pids[0]
                 break
-        _t.sleep(1.0)
+        _t.sleep(0.5)
     if not pid:
         if pid_of_engine(type_):
             return {"ok": False, "model": model, "port": port,
@@ -505,20 +504,18 @@ def _selftest():
 
     print("\n== start() 热复用 / 冷启动（mock，不碰真机） ==")
     saved = {k: globals()[k] for k in (
-        "read_state", "_alive", "health", "ensure_root", "models", "stop_all",
+        "read_state", "_alive", "health", "_ensure_models", "stop_all",
         "write_device_file", "sh", "pid_of_engine", "tail_log", "_write_state",
         "native_lib_dir", "patch_for")}
     old_env = os.environ.get("FLEET_LOCAL_DREAM_ENGINE")
     os.environ["FLEET_LOCAL_DREAM_ENGINE"] = "127.0.0.1:8082"
-    calls = {"ensure_root": 0, "models": 0, "stop_all": 0, "state_written": 0}
+    calls = {"ensure_models": 0, "stop_all": 0, "state_written": 0}
     warm = {"model": "zimage", "width": 512, "height": 512,
             "type": "zimage", "pid": 4242, "port": 8082}
     try:
-        globals()["ensure_root"] = lambda *a, **k: (
-            calls.__setitem__("ensure_root", calls["ensure_root"] + 1),
-            (True, "/tmp/ld"))[1]
-        globals()["models"] = lambda *a, **k: (
-            calls.__setitem__("models", calls["models"] + 1), ["m1"])[1]
+        globals()["_ensure_models"] = lambda *a, **k: (
+            calls.__setitem__("ensure_models", calls["ensure_models"] + 1),
+            ["m1"])[1]
         globals()["stop_all"] = lambda *a, **k: (
             calls.__setitem__("stop_all", calls["stop_all"] + 1), [])[1]
         globals()["_alive"] = lambda pid: True
@@ -537,29 +534,29 @@ def _selftest():
 
         r = start("zimage", 512, 512, type_="zimage")
         chk("热复用：状态命中直接返回 reused", r.get("reused") is True and r["ok"], str(r))
-        chk("热复用：不跑 ensure_root/models（省 adb 往返）",
-            calls["ensure_root"] == 0 and calls["models"] == 0, str(calls))
+        chk("热复用：不跑 _ensure_models（省 adb 往返）",
+            calls["ensure_models"] == 0, str(calls))
         chk("热复用：不杀进程", calls["stop_all"] == 0)
 
         r = start(None, 512, 512, type_="zimage")
         chk("model 未指定：复用在跑模型而非强切目录首个",
             r.get("reused") is True and r["model"] == "zimage", str(r))
 
-        calls.update(ensure_root=0, models=0, stop_all=0)
+        calls.update(ensure_models=0, stop_all=0)
         r = start("zimage", 512, 512, type_="zimage", force=True)
-        chk("force=True：跳过复用走冷启动", calls["ensure_root"] == 1, str(calls))
+        chk("force=True：跳过复用走冷启动", calls["ensure_models"] == 1, str(calls))
 
-        calls.update(ensure_root=0, models=0, stop_all=0)
+        calls.update(ensure_models=0, stop_all=0)
         r = start("m1", 768, 768, type_="sd15npu")
-        chk("分辨率变了：走冷启动", calls["ensure_root"] == 1 and r["ok"], str(r))
+        chk("分辨率变了：走冷启动", calls["ensure_models"] == 1 and r["ok"], str(r))
 
-        calls.update(ensure_root=0, models=0, stop_all=0)
+        calls.update(ensure_models=0, stop_all=0)
         globals()["_alive"] = lambda pid: False
         r = start("zimage", 512, 512, type_="zimage")
-        chk("state 的 pid 死了：走冷启动", calls["ensure_root"] == 1, str(calls))
+        chk("state 的 pid 死了：走冷启动", calls["ensure_models"] == 1, str(calls))
         globals()["_alive"] = lambda pid: True
 
-        calls.update(ensure_root=0, models=0, stop_all=0, state_written=0)
+        calls.update(ensure_models=0, stop_all=0, state_written=0)
         globals()["read_state"] = lambda port: None
         r = start("m1", 512, 512, type_="sd15npu", timeout=5)
         chk("冷启动成功：ok + pid + 落状态",
@@ -581,6 +578,28 @@ def _selftest():
         else:
             os.environ.pop("FLEET_LOCAL_DREAM_ENGINE", None)
 
+    print("\n== stop_all / pid_of_engine 批处理（mock sh） ==")
+    cmds = []
+    saved_sh = globals()["sh"]
+    try:
+        def fake_sh(*a, **k):
+            cmds.append(a[1] if len(a) > 1 else "")
+            if "ps -A" in cmds[-1]:
+                return 0, "111 libstable_diffusion_core.so\n222 libdit_engine.so\n", ""
+            return 0, "", ""
+        globals()["sh"] = fake_sh
+        pids = pid_of_engine()
+        chk("pid_of_engine：一次 ps 查两种引擎",
+            pids == [111, 222] and sum("ps -A" in c for c in cmds) == 1, str(cmds))
+        cmds.clear()
+        killed = stop_all()
+        kills = [c for c in cmds if c.startswith("kill")]
+        chk("stop_all：多 pid 合并成一次 kill",
+            killed == [111, 222] and len(kills) == 1 and "111 222" in kills[0],
+            str(cmds))
+    finally:
+        globals()["sh"] = saved_sh
+
     print("\n%d/%d 通过" % (n[0] - len(fails), n[0]))
     return 0 if not fails else 1
 
@@ -590,8 +609,7 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         raise SystemExit(_selftest())
     if "--models" in sys.argv:
-        ensure_root()
-        for m in models():
+        for m in _ensure_models():
             print(m, " 支持分辨率:", ", ".join(
                 "%dx%d" % k for k in sorted(patches(m))) or "512x512")
         raise SystemExit(0)

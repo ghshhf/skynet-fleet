@@ -492,7 +492,9 @@ def localdream_backend(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.
             raise RuntimeError(f"size 解析失败：{size!r}（要 WxH，如 512x512）")
 
     _ld_ensure_model(opener, host, ctl, model, w, h)
-    _ld_wait_health(opener, host, gen)
+    if not direct:
+        # 直驱模式 engine.start() 返回前已确认健康口，再探一遍纯浪费
+        _ld_wait_health(opener, host, gen)
 
     payload = {
         "prompt": prompt,
