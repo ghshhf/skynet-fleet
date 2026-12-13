@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
-"""天网创意能力：把 radio / ble / discovery / infrared / nearby / hotspot 焊成
-「一眼、一手、一哨、一网、一幕」。
+"""天网创意能力：把 radio / ble / discovery / nearby / hotspot 焊成
+「一眼、一哨、一网、一幕」。
 
 定位与边界见 docs/总纲_唯一推进依据_2026-10-25.md。
 
-五个能力：
+四个能力：
   scene.scan     —— 一键全域快照（天网之眼）：融合 WiFi/蜂窝/蓝牙/主动发现
-  ir.command     —— 红外码库命名发射（手机万能遥控的编队版，走审批闸门）
   phone.hotspot  —— 手机反向供网（信号外放；断网自救时控制面经手机存活）
   sentinel.watch —— 环境哨兵（只报变化：新设备 / 信号异常 / 设备消失）
   scene.run      —— 场景宏（Jarvis 化的一键：把原子能力串成剧本 JSON）
@@ -20,8 +19,6 @@ import time
 import android_device as A
 import ble
 import discovery as DISC
-import infrared
-import ir_codes as IC  # noqa: F401  (红外码库：ir_command 经 infrared.command 间接用)
 import radio as RADIO
 
 from .core import DeviceResult as R
@@ -32,19 +29,15 @@ SENTINEL_PATH = os.path.join(os.path.expanduser("~"), ".fleet", "sentinel_last.j
 #: 场景宏默认剧本（可被 ~/.fleet/scene_macros.json 覆盖）。
 MACROS_BUILTIN = {
     "离家": {
-        "desc": "关电视（真发红外）、关热点（手机切回客户端）、哨兵重新标定基线",
+        "desc": "关热点（手机切回客户端）、哨兵重新标定基线",
         "steps": [
-            {"cap": "ir.command", "args": {"brand": "小米", "device_type": "电视",
-                                          "key": "off", "dry_run": False}},
             {"cap": "phone.hotspot", "args": {"on": False}},
             {"cap": "sentinel.watch", "args": {"arm": True}},
         ],
     },
     "回家": {
-        "desc": "开电视（真发红外）、哨兵重新标定基线",
+        "desc": "哨兵重新标定基线",
         "steps": [
-            {"cap": "ir.command", "args": {"brand": "小米", "device_type": "电视",
-                                          "key": "on", "dry_run": False}},
             {"cap": "sentinel.watch", "args": {"arm": True}},
         ],
     },
@@ -214,46 +207,7 @@ def scene_scan(serial, with_discovery=True, with_cell=True, with_ble=True,
     return R.success("scene.scan", "phone:main", via="adb", data=data)
 
 
-# ---------------------------------------------------------------- 2. ir.command
-
-def _parse_ir_phrase(phrase):
-    """把「小米 电视 关」这类短语拆成 (brand, device_type, key)。
-
-    决策模型只能给一个字符串参数（arg），红外要三项，所以用短语兜底。
-    解析不出三项就返回空串，交给后面的缺参校验如实报错。
-    """
-    toks = (phrase or "").split()
-    if len(toks) >= 3:
-        return toks[0], toks[1], toks[2]
-    return "", "", ""
-
-
-def ir_command(serial, brand, device_type, key, dry_run=True, phrase=None):
-    """红外码库命名发射。brand/device_type/key 查码库 → 编码 →（dry_run=False 时）经桥发射。
-
-    开空调/关电视是「动手」级：cap 标 side_effect + approval=ask，要过闸门。
-    本机红外只有发射口没有学习口（25060RK16C），所以走码库路线——这是事实陈述。
-    决策层只给一个字符串时，phrase="小米 电视 关" 会兜底拆成三项。
-    """
-    brand = (brand or "").strip()
-    device_type = (device_type or "").strip()
-    key = (key or "").strip()
-    # 决策模型只能给一个字符串参数：把「小米 电视 关」短语兜底解析成三项。
-    if not (brand and device_type and key) and phrase:
-        brand, device_type, key = _parse_ir_phrase(phrase)
-    if not (brand and device_type and key):
-        return R.error("ir.command", "缺参数：brand / device_type / key 都要",
-                       device="phone:main", via="bridge")
-    r = infrared.command(serial, brand, device_type, key, dry_run=bool(dry_run))
-    if not r.get("ok"):
-        return R.error("ir.command", r.get("err") or "码库/发射失败",
-                       device="phone:main", via="bridge")
-    return R.success("ir.command", "phone:main",
-                     side_effect=not bool(dry_run), via="bridge",
-                     data={k: v for k, v in r.items() if k != "ok"})
-
-
-# ---------------------------------------------------------------- 3. phone.hotspot
+# ---------------------------------------------------------------- 2. phone.hotspot
 
 def _hotspot_status(serial):
     """读 dumpsys wifi，确认软 AP 是否真的在跑、SSID/客户端数。
@@ -477,13 +431,12 @@ def _parse_step(step):
     """剧本里的一条 → (cap, args)。支持结构化 dict 与计划书的字符串写法。
 
     字符串写法（计划书示例风格）：
-      "ir.command 小米 电视 off"   → cap=ir.command, brand/device_type/key
       "phone.hotspot off"          → cap=phone.hotspot, on=False
       "phone.hotspot on"           → on=True
       "sentinel arm"               → cap=sentinel.watch, arm=True
       "net.nearby --save"          → cap=net.nearby, save=True
       "scene.scan"                 → cap=scene.scan
-    dict 写法优先（最稳）：{"cap": "ir.command", "args": {...}}
+    dict 写法优先（最稳）：{"cap": "phone.hotspot", "args": {...}}
     """
     if isinstance(step, dict):
         return step.get("cap") or "", (step.get("args") or {})
@@ -491,11 +444,6 @@ def _parse_step(step):
     if not toks:
         return "", {}
     head = toks[0].lower()
-    if head == "ir.command":
-        # 期望 4 段：ir.command <brand> <device> <key>
-        if len(toks) >= 4:
-            return "ir.command", {"brand": toks[1], "device_type": toks[2], "key": toks[3]}
-        return "ir.command", {}
     if head == "phone.hotspot":
         on = (len(toks) >= 2 and toks[1].lower() in ("on", "1", "true", "开"))
         return "phone.hotspot", {"on": on}
@@ -563,6 +511,7 @@ def _selftest():
     fails = []
 
     def check(name, cond):
+        nonlocal ok
         if cond:
             ok += 1
         else:
@@ -608,15 +557,7 @@ def _selftest():
     check("层状态：失败标 fail", st["wifi"].startswith("fail"))
     check("层状态：未请求标未请求", st["cell"] == "未请求")
 
-    # ⑤ 红外命名发射（dry_run 不发射，无副作用；真机无桥时 device 层会 unavailable）
-    #    这里只验「参数解析 → 码库查找」这一段，不碰桥。
-    proto, addr, cmd = IC.lookup("小米", "电视", "power")
-    check("码库查 小米电视 power", proto == "nec" and addr == 4 and cmd == 8)
-    # ir_command 缺参会报错（走 DeviceResult.error，err 非空）
-    e = ir_command("FAKE", "", "", "")
-    check("ir.command 缺参报错", (not e.ok) and e.code == R.ERROR and e.err)
-
-    # ⑥ 热点状态解析：_hotspot_status 走 A.shell，这里 monkeypatch 成 rc!=0，
+    # ⑤ 热点状态解析：_hotspot_status 走 A.shell，这里 monkeypatch 成 rc!=0，
     #    验证「读不到 dumpsys 时 started=None 不猜」。
     orig_shell = A.shell
     A.shell = lambda s, c: (1, "denied")
@@ -656,9 +597,6 @@ def _selftest():
     check("哨兵：识别信号骤降", c_rssi < b_rssi - 20)
 
     # ⑧ 场景宏解析：字符串步骤
-    cap1, a1 = _parse_step("ir.command 小米 电视 off")
-    check("宏解析 ir.command", cap1 == "ir.command"
-          and a1 == {"brand": "小米", "device_type": "电视", "key": "off"})
     cap2, a2 = _parse_step("phone.hotspot off")
     check("宏解析 hotspot off", cap2 == "phone.hotspot" and a2 == {"on": False})
     cap3, a3 = _parse_step("sentinel arm")

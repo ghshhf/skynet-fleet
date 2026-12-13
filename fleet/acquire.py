@@ -9,7 +9,7 @@ L2 给编队一双「听诊器」：把空气里跑的流量拆开看。
 - L3/L5 是手机侧，靠 Termux:API（需装 Termux:API 插件）与手机本机 VLM（Qwen3-VL + mmproj）。
 - L2 是 PC 侧抓包（scapy）与 bettercap（可选、需 monitor 模式网卡）。
 - 视觉/传感是「本人自愿共享的自我数据」，不上云；结果只在本地/授权圈内。
-- 本层只做「读 / 拍 / 抓」，绝不发射 / 重放 / 中间人——那是另一档（ir.command/phone.hotspot
+- 本层只做「读 / 拍 / 抓」，绝不发射 / 重放 / 中间人——那是另一档（phone.hotspot
   那种动手级，要过闸门且受频谱法规约束）。
 """
 import base64

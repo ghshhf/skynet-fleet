@@ -129,7 +129,6 @@ _AGENT_CAPS = (
     "phone.termux.vibrate",
     "phone.termux.brightness",
     "phone.termux.volume",
-    "phone.termux.ir",
     "phone.termux.info",
 )
 

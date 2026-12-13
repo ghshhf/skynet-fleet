@@ -9,7 +9,7 @@ App 侧要做的（在设置页加一个「远程模式」开关）：
      （device_id + secret，走已有的 6 位码配对接口换）。
   2. 开远程模式时，不再只依赖 `adb reverse`，而是启动一个后台服务调用本模块的
      `start_remote(client_cfg)`，它会拨家里、REGISTER 能力、承接 CALL。
-  3. 本地能力（聊天/截图/红外）照旧在手机本地跑，只是「谁来下令」从「本机电脑」
+  3. 本地能力（聊天/截图）照旧在手机本地跑，只是「谁来下令」从「本机电脑」
      变成「家里中继转来的 CALL」——执行逻辑一行不用改。
 
 本文件不依赖 Android SDK，纯 Python；App 侧（Kotlin）用同样协议（common.py 的
@@ -60,7 +60,7 @@ def _selftest_app_bridge():
                 "device": c["device_id"], "data": {"echo": cap}}
 
     cli = make_client(c["device_id"], c["secret"], relay.host, relay.port,
-                      executor=exec_, caps_provider=lambda: ["phone.see", "ir.command"])
+                      executor=exec_, caps_provider=lambda: ["phone.see", "phone.hotspot"])
     time.sleep(0.3)
     r = relay.request(c["device_id"], "phone.see", {}, timeout=5)
     cli.stop()

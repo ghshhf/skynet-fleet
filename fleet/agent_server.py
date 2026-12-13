@@ -89,9 +89,8 @@ SLOW_OR_UNSAFE_FOR_CHAT = {
     "web.discover", "web.diffuse", "web.probe", "web.corpus", "web.papers",
     "osint.crt", "osint.dns", "osint.rdap",
     "osint.shodan", "ssh.banner", "ssh.exec", "mqtt.probe", "mqtt.pub", "mqtt.sub",
-    # 逆向/红外逐个试（交互式、慢）
-    "re.ir", "re.ble", "re.binary", "re.ask", "re.proto", "re.bits", "re.bits_extract",
-    "ir.trial", "ir.command", "ir.send",
+    # 逆向拆解（交互式、慢）
+    "re.ble", "re.binary", "re.ask", "re.proto", "re.bits", "re.bits_extract",
     # 长渲染 / 生图生视频（分钟级）
     "render.reel", "render.html", "render.frame", "video.gen", "image.gen",
     # 会再调 LLM ⇒ 递归；重复探测网关（ai.list 已秒回）

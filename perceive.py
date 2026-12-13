@@ -1,7 +1,7 @@
 """感知与动作门面：控制面只认这一个口子。
 
 为什么要有这一层：到 2026-10-20，探测与操作能力是七个各跑各的脚本
-（sweep / survey / ble / nearby / android_device / phone_ops / infrared），
+（sweep / survey / ble / nearby / android_device / phone_ops），
 commander 一个都没 import —— 能力都在仓库里，天网自己不知道。这层的职责只有三件：
 收成同一套返回形状、给控制面一个命令面、把「哪些只读、哪些会动手」标出来（过闸依据）。
 
@@ -9,7 +9,6 @@ commander 一个都没 import —— 能力都在仓库里，天网自己不知�
   · 只读探测绝不改变设备状态；会动手的动作一律列在 SIDE_EFFECT，由控制面过闸。
   · 任何一路失败都降级成 ok=False + err，不把异常抛给控制面——一条腿断了
     不该让整份快照崩掉（三层感知本来就是互补的）。
-  · 红外默认不发射（与 infrared.py 一致），要真发必须显式 send=True。
 
     python perceive.py                       # 三层快照（含与上次比对）
     python perceive.py --lan / --wifi / --bt # 只跑某一层
@@ -18,7 +17,6 @@ commander 一个都没 import —— 能力都在仓库里，天网自己不知�
     python perceive.py phone status           # 手机全身状态（电/网/声音/屏/传感器/存储）
     python perceive.py phone open|tap|type    # 会动手
     python perceive.py pc [--clip]            # 本机状态：前台/在座/负载/磁盘/剪贴板
-    python perceive.py ir info | ir nec:0x04:0x08 [--send]
     python perceive.py --selftest
 """
 import sys
@@ -133,7 +131,7 @@ def caps(probe=True):
     """能力矩阵：某项现在能不能用、不能用是缺什么。
 
     probe=False 只做零成本判断（adb 在不在、令牌有没有），不碰手机；
-    probe=True 才真连一次，把「接得上/桥活着/能发射红外」也问清。
+    probe=True 才真连一次，把「接得上/桥活着」也问清。
     """
     rows = []
 
@@ -154,9 +152,6 @@ def caps(probe=True):
         pong = A.bridge_cmd(serial, "PING")
         rows.append({"cap": "编队桥在线", "ok": bool(pong.get("ok")),
                      "why": (pong.get("out") or pong.get("err") or "")[:60]})
-        ir = A.bridge_cmd(serial, "IRINFO")
-        rows.append({"cap": "红外发射器", "ok": bool(ir.get("ok")),
-                     "why": (ir.get("out") or ir.get("err") or "")[:60]})
         st = B.bt_state(serial)
         rows.append({"cap": "手机蓝牙", "ok": st == "on", "why": f"状态 {st}"})
         rows.append({"cap": "WiFi 扫描", "ok": True, "why": "靠 adb shell cmd wifi 起扫"})
@@ -169,7 +164,7 @@ def caps(probe=True):
         rows.append({"cap": "手机使用统计", "ok": False,
                      "why": "这台 ROM 的 usagestats 不记 ACTIVITY_RESUMED，没有前台时长"})
     elif probe:
-        for name in ("编队桥在线", "红外发射器", "手机蓝牙", "WiFi 扫描", "状态快照"):
+        for name in ("编队桥在线", "手机蓝牙", "WiFi 扫描", "状态快照"):
             rows.append({"cap": name, "ok": False, "why": "手机没连上，判不了"})
     return rows
 
@@ -289,68 +284,6 @@ def phone(action, arg="", arg2="", dry_run=False):
     return {"ok": False, "err": f"动作 {act} 没实现"}
 
 
-def ir(spec, send=False, serial=""):
-    """红外。格式：
-        info              看手机有没有发射器、支持什么频率
-        nec:0x04:0x08     协议:地址:命令（也支持 necx / samsung / sony）
-        raw:38000:9000,4500,560,...
-    send=False 只算不发——真发射会把电器打开或关掉，这种动作得人点头。
-    """
-    text = (spec or "").strip()
-    if not text or text == "info":
-        d = _DEV.get()
-        if not d.get("ok"):
-            return {"ok": False, "err": d.get("err") or "手机接不上"}
-        r = A.bridge_cmd(d["serial"], "IRINFO")
-        return {"ok": bool(r.get("ok")), "out": r.get("out", ""), "err": r.get("err", "")}
-
-    try:
-        import infrared as R
-    except Exception as e:
-        return {"ok": False, "err": f"红外模块不可用：{e}"}
-
-    proto, _, rest = text.partition(":")
-    proto = proto.lower()
-    try:
-        if proto == "raw":
-            freq_s, _, pat_s = rest.partition(":")
-            freq, pat = int(freq_s), [int(x) for x in pat_s.split(",") if x.strip()]
-        elif proto == "nec":
-            a, _, c = rest.partition(":")
-            freq, pat = R.nec(int(a, 0), int(c, 0))
-        elif proto == "necx":
-            a, _, c = rest.partition(":")
-            freq, pat = R.nec_ext(int(a, 0), int(c, 0))
-        elif proto == "samsung":
-            a, _, c = rest.partition(":")
-            freq, pat = R.samsung(int(a, 0), int(c, 0))
-        elif proto == "sony":
-            a, _, c = rest.partition(":")
-            freq, pat = R.sony(int(a, 0), int(c, 0))
-        else:
-            return {"ok": False, "err": f"不认识的协议 {proto}（nec/necx/samsung/sony/raw）"}
-    except (ValueError, IndexError) as e:
-        return {"ok": False, "err": f"参数解析不了：{e}"}
-
-    out = {"ok": True, "proto": proto, "freq": freq, "segments": len(pat),
-           "sent": False, "pattern": pat}
-    if not send:
-        out["note"] = "未发射（加 send 才真发）"
-        return out
-    d = _DEV.get()
-    if not d.get("ok"):
-        # 形状要一致：序列算出来了但没发出去，不能让调用方猜字段在不在
-        out["ok"], out["err"] = False, (d.get("err") or "手机接不上")
-        out["note"] = "序列已算出，但设备不可达，没发出去"
-        return out
-    r = R.send(d["serial"], freq, pat)
-    out["sent"] = bool(r.get("ok"))
-    out["out"] = r.get("out", "")
-    if not r.get("ok"):
-        out["ok"], out["err"] = False, r.get("err", "发射失败")
-    return out
-
-
 # ---------------------------------------------------------------- 自测
 
 def _stub_dev(ok=True, serial="STUB-1", err=""):
@@ -415,29 +348,10 @@ def _selftest():
                                           "fg", "wait", "notify", "status",
                                           "state", "battery"} == set(), PHONE_ACTIONS
 
-    # ⑥ 红外默认不发：只算序列，返回 sent=False
-    r = ir("nec:0x04:0x08")
-    assert r["ok"] and r["sent"] is False and r["segments"] == 67, r
-    assert "未发射" in r["note"]
-    r = ir("samsung:0x07:0x02")
-    assert r["ok"] and r["freq"] == 38000 and r["segments"] == 67, r
-    r = ir("raw:38000:9000,4500,560")
-    assert r["ok"] and r["pattern"] == [9000, 4500, 560], r
-
-    # ⑦ 坏参数不炸、要说人话
-    for bad in ("nec:zz:1", "sony:0x1", "unknown:1:2"):
-        r = ir(bad)
-        assert r["ok"] is False, (bad, r)
-    assert "不认识的协议" in ir("unknown:1:2")["err"]
-    assert "参数解析不了" in ir("sony:0x1")["err"]
-
-    # ⑧ 要发但手机没接上：序列照样算出来，且明确没发出去
+    # ⑥ 状态快照：设备不在时给 ok=False，而不是抛异常或返回半截结构
     saved = _DEV.get
     _DEV.get = _stub_dev(ok=False, err="没接手机")
     try:
-        r = ir("nec:0x04:0x08", send=True)
-        assert r["ok"] is False and r["sent"] is False and len(r["pattern"]) == 67, r
-        # 状态快照同理：设备不在时给 ok=False，而不是抛异常或返回半截结构
         st = state()
         assert st["ok"] is False and st.get("err"), st
     finally:
@@ -467,14 +381,6 @@ def main(argv=None):
         r = phone(argv[1], argv[2] if len(argv) > 2 else "",
                   argv[3] if len(argv) > 3 else "",
                   dry_run="--dry-run" in argv)
-        print(json_dump(r))
-        return 0 if r.get("ok") else 2
-
-    if argv and argv[0] == "ir":
-        if len(argv) < 2:
-            print(ir.__doc__)
-            return 1
-        r = ir(argv[1], send="--send" in argv)
         print(json_dump(r))
         return 0 if r.get("ok") else 2
 

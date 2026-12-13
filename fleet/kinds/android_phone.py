@@ -9,7 +9,6 @@
 """
 import android_device as A
 import ble
-import infrared
 import phone_ops as O
 import phone_state as PS
 import radio as RADIO
@@ -17,7 +16,6 @@ import thermal as THERMAL
 from .. import acquire
 from .. import creative
 from .. import hotspot_roam
-from .. import ir_trial
 from .. import privacy as PRIV
 from .. import proximity
 from .. import wallprobe
@@ -78,7 +76,7 @@ class AndroidPhone(BaseDevice):
                 # 图表/报错框的图形部分它看不见。这条是「真看见」，内容出本机。
                 "screen.look",
                 "app.launch", "input.tap", "input.type", "input.key",
-                "notify.read", "state.read", "bt.scan", "ir.send",
+                "notify.read", "state.read", "bt.scan",
                 # 射频层：这台手机是编队里唯一有「天线」的设备。
                 # 电脑的无线网卡被自己开的移动热点占满、也不再扫周边 AP，
                 # 蜂窝频段电脑连基带都没有——这两件事只能下放给手机干。
@@ -88,14 +86,10 @@ class AndroidPhone(BaseDevice):
                 "thermal.read",
                 # ---- 创意能力（天网之眼 + 信号外放；计划书 2026-10-24）----
                 # scene.scan / sentinel.watch / scene.run 是「读 + 编排」，
-                # 但 scene.run 会串联动手步骤（ir/hotspot），故标 side_effect。
-                # ir.command / phone.hotspot 是「动手」级，标 side_effect，闸在 catalog 层。
-                "scene.scan", "ir.command", "phone.hotspot",
+                # 但 scene.run 会串联动手步骤（hotspot），故标 side_effect。
+                # phone.hotspot 是「动手」级，标 side_effect，闸在 catalog 层。
+                "scene.scan", "phone.hotspot",
                 "sentinel.watch", "scene.run",
-                # ---- P1 交互式逐个试码（万能遥控同款 UX）----
-                # start/next/yes/no/stop 五动作；start/next 发射故标 side_effect，
-                # 闸在 catalog 层；start 过一次闸门后会话内免重复问（注册表豁免）。
-                "ir.trial",
                 # ---- P2 热点叠加编队（开热点→设备自己进来→手机侧组网视角）----
                 # deploy 会真开热点（side_effect，闸在 catalog 层）；
                 # clients/diff 只读（ARP 表 + ping，不开热点也能看）。
@@ -300,26 +294,6 @@ class AndroidPhone(BaseDevice):
             return R.success(cap, self.name, via=self.via,
                              data={k: v for k, v in r.items() if k != "ok"})
 
-        if cap == "ir.send":
-            proto = (args.get("protocol") or "nec").lower()
-            addr = int(args.get("addr") or 0x04)
-            cmd = int(args.get("cmd") or 0x08)
-            fn = {"nec": infrared.nec, "nec_ext": infrared.nec_ext,
-                  "samsung": infrared.samsung, "sony": infrared.sony}.get(proto)
-            if fn is None:
-                return R.error("ir.send", f"未知协议 {proto}", device=self.name, via=self.via)
-            freq, pattern = fn(addr, cmd)
-            if args.get("dry_run", True):        # 默认只算不发射（见 infrared 的安全默认）
-                return R.success("ir.send", self.name, via=self.via, data={
-                    "dry_run": True, "protocol": proto, "freq": freq,
-                    "pairs": len(pattern) // 2, "head": pattern[:8]})
-            r = infrared.send(s, freq, pattern)
-            if not r.get("ok"):
-                return R.unavailable("ir.send", r.get("err") or "桥拒绝发射",
-                                     device=self.name, via=self.via)
-            return R.success("ir.send", self.name, side_effect=True, via=self.via,
-                             data={"dry_run": False, "protocol": proto, "freq": freq})
-
         # ---- 创意能力（天网之眼 + 信号外放）----
         # 逻辑全在 fleet.creative，这里只做「参数透传 + 收 DeviceResult」。
         if cap == "scene.scan":
@@ -330,44 +304,6 @@ class AndroidPhone(BaseDevice):
                 with_ble=bool(args.get("with_ble", True)),
                 settle=float(args.get("settle") or 6),
                 bt_secs=float(args.get("bt_secs") or 6))
-
-        if cap == "ir.command":
-            r = creative.ir_command(
-                s,
-                (args.get("brand") or "").strip(),
-                (args.get("device_type") or "").strip(),
-                (args.get("key") or "").strip(),
-                dry_run=bool(args.get("dry_run", True)),
-                phrase=(args.get("phrase") or None))
-            return r
-
-        # ---- P1 交互式逐个试码：手机当试码器，人当 oracle ----
-        if cap == "ir.trial":
-            action = (args.get("action") or "").strip().lower()
-            brand = (args.get("brand") or "").strip()
-            device_type = (args.get("device_type") or "").strip()
-            if not action and (args.get("phrase") or "").strip():
-                action, brand, device_type = ir_trial.parse_phrase(args["phrase"])
-            if not action:
-                action = "status"
-            if action == "start":
-                r = ir_trial.start(s, brand, device_type,
-                                   protocols=args.get("protocols"))
-            elif action in ("next", "no", "没有", "下一个"):
-                r = ir_trial.next_candidate(s)
-            elif action in ("yes", "有", "有了", "命中"):
-                r = ir_trial.yes(s, key=(args.get("key") or None))
-            elif action == "stop":
-                r = ir_trial.stop()
-            else:
-                r = ir_trial.status()
-            if not r.get("ok"):
-                return R.error(cap, r.get("err") or "试码失败",
-                               device=self.name, via=self.via)
-            return R.success(cap, self.name,
-                             side_effect=action in ("start", "next", "no",
-                                                    "没有", "下一个"),
-                             via=self.via, data=r)
 
         if cap == "phone.hotspot":
             return creative.hotspot(

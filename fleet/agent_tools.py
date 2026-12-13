@@ -1174,18 +1174,6 @@ def _render_scene(r, arg):
     return "\n".join(out) or "扫描完成，但没有可报告的实体。"
 
 
-def _render_ir(r, arg):
-    """红外发射结果。dry_run 没真发要说清，别让人以为家电已经关了。"""
-    if not r.get("ok"):
-        return f"红外发射失败：{r.get('err') or '未知原因'}"
-    d = _d(r)
-    if d.get("dry_run"):
-        return (f"已算好红外码（{d.get('protocol')}，freq={d.get('freq')}，"
-                f"{d.get('pairs')} 对）；dry_run 未发射")
-    return (f"已发射红外码（{d.get('protocol')}，freq={d.get('freq')}，"
-            f"addr={d.get('addr')}，cmd={d.get('cmd')}）")
-
-
 def _render_hotspot(r, arg):
     """热点开/关结果。把「手机切蜂窝」这种副作用说清。"""
     if not r.get("ok"):
@@ -1293,29 +1281,6 @@ def _render_hotspot_roam(r, arg):
     if d.get("new") is not None:
         return "与基线差异：\n" + (text or "（无差异）")
     return text or "客户端清单为空（没有设备连进来）"
-
-
-def _render_ir_trial(r, arg):
-    if not r.get("ok"):
-        return f"试码：{r.get('err') or '未知'}"
-    d = r.get("data") or {}
-    if d.get("hit"):
-        return (f"✅ {d.get('brand')} {d.get('device_type')} 命中入库："
-                f"{d.get('protocol')} 地址={d.get('addr'):#04x} "
-                f"基准={d.get('cmd_base'):#04x}。派生了 "
-                f"{len(d.get('derived_keys') or [])} 个键（待逐个验证）。"
-                f"以后直接说「{d.get('brand')} {d.get('device_type')} 开机」")
-    if d.get("stopped"):
-        return (f"试码会话已停（试了 {d.get('tried')} 个）。"
-                f"未命中的码组已记档，下次同品牌自动跳过")
-    if d.get("active") is False:
-        return "当前没有进行中的试码会话（说「start 品牌 类型」开一轮）"
-    idx, total = d.get("index", 0), d.get("total", 0)
-    if idx and total:
-        return (f"试码 {d.get('brand')} {d.get('device_type')}："
-                f"第 {idx}/{total} 个（{d.get('current', '')}）。"
-                f"看设备反应：有 → 说「有」；没有 → 说「没有」")
-    return "试码：无有效输出"
 
 
 def _render_prox_estimate(r, arg):
@@ -1451,25 +1416,6 @@ def _render_relay(r, arg):
         caps = dv.get("caps") or []
         lines.append("· %s（%d 项能力）" % (dv.get("device_id"), len(caps)))
     return "\n".join(lines)
-
-
-def _render_re_ir(r, arg):
-    if not r.get("ok"):
-        return "红外拆解失败：%s" % (r.get("err") or "拿不到脉冲")
-    d = r.get("data") or {}
-    head = "协议 %s（置信 %s）addr=%s cmd=%s" % (
-        d.get("protocol"), d.get("confidence"), d.get("addr"), d.get("cmd"))
-    cb = d.get("codebook") or {}
-    if cb.get("known"):
-        hits = "、".join("%s/%s/%s" % (h["brand"], h["device"], h["key"])
-                         for h in cb["hits"][:4])
-        head += "\n码库命中：" + hits
-    elif cb.get("proposal"):
-        head += "\n新码（人工确认后可入库）：%s" % cb["proposal"]
-    hyp = d.get("hypothesis") or {}
-    if hyp.get("ok"):
-        head += "\n【假设】" + hyp.get("text", "")[:220]
-    return head
 
 
 def _render_re_ble(r, arg):
@@ -1699,17 +1645,11 @@ TOOLS = (
 
     # ---- 创意能力（天网之眼 + 信号外放；计划书 2026-10-24）----
     # 决策模型只能给一个字符串参数，所以「动手+多参数」的能力拆成定向工具：
-    # 热点分 on/off、哨兵分 arm/check，红外用短语「品牌 设备 键」兜底。
+    # 热点分 on/off、哨兵分 arm/check 各有定向工具。
     Tool("scene_scan", "scene.scan",
          "天网之眼：一键给身边拍全域快照（WiFi+蜂窝+蓝牙+局域网，合并成存在感表）。"
          "问「周围有什么设备」「谁在家附近」「扫一下环境」选这个。只读，不改任何东西。",
          render=_render_scene),
-
-    Tool("ir_command", "ir.command",
-         "用手机红外遥控家电（电视/空调）。arg 写目标和动作，如「小米 电视 关」"
-         "「空调 26度」——品牌不确定也能发，用户说「把空调调到二十六度」就走这个。"
-         "会真发红外信号（动手级，要确认）。能不能发红外用 device_status 查。",
-         perm=PERM_ASK, side=True, argkey="phrase", render=_render_ir),
 
     Tool("hotspot_on", "phone.hotspot",
          "开手机热点（反向供网/断网自救：别的设备经手机入网，手机自己切蜂窝）。"
@@ -1770,13 +1710,6 @@ TOOLS = (
          "并 ping 探活，与基线比对报「谁新入网/谁掉线」。问「开热点让设备连进来」"
          "「现在谁连着我热点」选这个。开热点要确认；只读名单说「看客户端」即可。",
          render=_render_hotspot_roam),
-
-    Tool("ir_trial", "ir.trial",
-         "交互式逐个试码：对码库里没有的品牌/型号，系统按协议常见参数排好候选"
-         "一个个发射，你站在设备旁看反应——「有反应」就记下入库，「没有」就下一个。"
-         "试中的码以后直接说「格力 风扇 开机」就能用。问「帮我试试这个遥控器」"
-         "「码库里没有格力」选这个。开始试要确认，会话内不重复问。",
-         perm=PERM_ASK, side=True, argkey="phrase", render=_render_ir_trial),
 
     Tool("proximity_estimate", "proximity.estimate",
          "估距：扫周边 AP，报每个的距离区间（如「3~8 米」），近的在前。"
@@ -1852,11 +1785,6 @@ TOOLS = (
          "「现在能远程够到哪台」选这个。只读；中继未开时如实说不可用。",
          render=_render_relay),
     # ---- 逆向拆解层（不拆就没有的数据）----
-    Tool("re_ir", "re.ir",
-         "拆红外遥控脉冲：给一串微秒通断（或 Flipper 捕获文本），判定 NEC/三星/SIRC "
-         "协议并取出地址/命令码，再对照码库。问「这串脉冲是什么码」「这个遥控器是什么"
-         "协议」选这个。只读；像 scene_scan 但那是看空气，这是拆信号。",
-         argkey="capture", render=_render_re_ir),
     Tool("re_ble", "re.ble",
          "拆 BLE 广播原文 hex：AD 结构遍历出设备名/服务 UUID/厂商数据/iBeacon。"
          "问「这个广播里有什么」「这是什么设备发的」选这个。只读；"

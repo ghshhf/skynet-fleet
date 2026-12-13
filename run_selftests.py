@@ -71,7 +71,6 @@ CASES = [
     ("journal", ["journal.py", "--selftest"], HERE, 30),
     ("followups", ["followups.py", "--selftest"], HERE, 30),
     ("android_device", ["android_device.py", "--selftest"], HERE, 30),
-    ("infrared", ["infrared.py", "--selftest"], HERE, 30),
     ("radio", ["radio.py", "--selftest"], HERE, 30),
     ("thermal", ["thermal.py", "--selftest"], HERE, 30),
     # 手机出图后端（local-dream / QNN NPU）：两个本地假 HTTP 服务冒充手机的
@@ -118,7 +117,7 @@ CASES = [
     # 它抓到的第一个真 bug 是 web.quote —— 设备实现了、声明了、唯独没登记。
     ("catalog_contract", ["tools/check_catalog.py"], HERE, 30),
     # ---- 逆向拆解层（L7）：全部离线，不碰真网关不碰真机 ----
-    # re_llm 起一次性本地假端点；reverse 用红外编码器造往返向量。
+    # re_llm 起一次性本地假端点；reverse 拆解走纯离线向量。
     # 门禁纪律：不许依赖外网/真机，所以这两个模块的 LLM 活体测试不进门禁。
     ("fleet_re_llm", ["-m", "fleet.re_llm", "--selftest"], HERE, 60),
     ("fleet_reverse", ["-m", "fleet.reverse", "--selftest"], HERE, 60),
@@ -128,9 +127,6 @@ CASES = [
     # 距离感知引擎（2026-10-24 P0）：48 项全离线（合成 RSSI 序列当向量），
     # 模型单调性/校准回归/热冷判定/三角定位收敛/航向/PDR 都覆盖。
     ("fleet_proximity", ["-m", "fleet.proximity"], HERE, 30),
-    # 交互式逐个试码（2026-10-24 P1）：全离线——红外发射打桩（只数脉冲不真发），
-    # 会话生命周期/候选排序/派生键/短语解析/晋升码库都覆盖，自测会自清理。
-    ("fleet_ir_trial", ["-m", "fleet.ir_trial"], HERE, 30),
     # ---- LLM 网关协议栈（llmgw.*）：全离线，monkeypatch 网关与 HTTP ----
     # 10 组断言覆盖成功路径 / sticky / 429+Retry-After→authoritative 冷却 /
     # 无 Retry-After→heuristic 冷却 / 冷却候选跳过 / embeddings 家族内 /

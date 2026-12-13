@@ -45,14 +45,14 @@ DOMAINS = {
         "wifi_survey", "radio_cell", "bt_scan", "net_scan", "scene_scan",
         "net_survey", "proximity_estimate", "proximity_track",
         "proximity_calibrate", "wallprobe", "ssh_banner", "mqtt_probe"]),
-    "动": ("执行动作：打开应用、点按、输入文字、红外遥控/试码、开关热点、跑场景、布防", [
-        "app_launch", "input_tap", "input_type", "ir_command", "ir_trial",
+    "动": ("执行动作：打开应用、点按、输入文字、开关热点、跑场景、布防", [
+        "app_launch", "input_tap", "input_type",
         "hotspot_on", "hotspot_off", "hotspot_roam", "scene_run",
         "sentinel_arm"]),
     "外": ("上外网查事实：搜索、域名/证书/WHOIS、暴露面测绘", [
         "web_search", "osint_crt", "osint_dns", "osint_rdap", "osint_shodan"]),
-    "拆": ("解析一段信号、流量或文件：红外脉冲、BLE 广播、固件、协议、比特流", [
-        "re_ir", "re_ble", "re_binary", "re_proto", "re_bits",
+    "拆": ("解析一段信号、流量或文件：BLE 广播、固件、协议、比特流", [
+        "re_ble", "re_binary", "re_proto", "re_bits",
         "re_bits_extract", "re_ask", "net_dissect"]),
     "记": ("记录与哨兵：生活流记录/日报、环境与生活异常检查", [
         "life_log", "life_digest", "life_sentinel", "sentinel_check"]),

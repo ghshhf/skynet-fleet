@@ -7,7 +7,7 @@
 设计纪律（与项目铁律一致）：
   · **隧道只做传输，手机本地执行**。手机收到 CALL，在自己的本地 registry 跑能力
     （android_phone / acquire / creative 全复用），只把 DeviceResult 回传。
-    → 已建的 L2–L5、红外、场景宏**一个不用重写**就能远程用。
+    → 已建的 L2–L5、场景宏**一个不用重写**就能远程用。
   · **鉴权复用 device_auth 配对**（6 位码 → sha256 secret，电脑重启不变）。
     只认自己配对的设备；错密钥/未知 id 一律 403，不区分（防枚举）。
   · **加密交给入口层**：relay 本身明文跑在内层，由 cloudflared（TLS 终止）或
@@ -434,7 +434,7 @@ def _selftest():
                 "device": did, "err": "手机不支持 %s" % cap}
 
     def caps():
-        return ["probe.echo", "phone.see", "ir.command"]
+        return ["probe.echo", "phone.see", "phone.hotspot"]
 
     client = PhoneClient(relay.host, relay.port, did, sec, fake_exec, caps,
                          reconnect=False)

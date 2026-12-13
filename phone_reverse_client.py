@@ -6,7 +6,7 @@ REGISTER 自己能做的全部能力；之后家里发来的 CALL 就在手机�
 android_phone / acquire / creative），只把 DeviceResult 回传。
 
 → 家里的编队里，这台手机会自动出现成一台 `remote_phone` 设备，`phone.see` /
-`ir.command` / `scene.run` 等全部远程可用，跟本地调一模一样。
+`scene.run` 等全部远程可用，跟本地调一模一样。
 
 配对（一次性，在**家里 PC** 上做）：
     python -c "from fleet.device_auth import DeviceVault; v=DeviceVault(); print('码', v.new_code())"

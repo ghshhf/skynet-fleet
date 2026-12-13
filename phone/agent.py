@@ -224,7 +224,6 @@ TERMUX_CAPS = {
     "termux.calllog": ["termux-call-log"],
     "termux.volume": ["termux-volume"],
     "termux.brightness": ["termux-brightness"],
-    "termux.ir": ["termux-infrared-transmit"],
     "termux.info": ["termux-info"],
 }
 
@@ -256,8 +255,6 @@ def cap_termux(cap, args):
         if not args.get("stream"):
             return {"ok": True, "rc": 0, "out": sh("termux-volume")["out"], "err": ""}
         argv += ["-s", str(args["stream"]), str(args.get("volume", 5))]
-    elif cap == "termux.ir":
-        argv += [str(args.get("freq", "")), json.dumps(args.get("pattern") or [])]
     elif cap == "termux.location":
         argv += ["-p", args.get("provider", "network"), "-r", args.get("request", "once")]
     r = run(argv, timeout=int(args.get("timeout") or 30))

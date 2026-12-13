@@ -93,13 +93,6 @@ DEVICES_PATH = os.environ.get("FLEET_DEVICES", os.path.join(
     os.path.expanduser("~"), ".fleet", "devices.json"))
 
 
-def _bridge_reason(reg, dev):
-    """红外发射走编队桥（不是 adb）——桥死了，能力就该如实下线。"""
-    t = get_transport("bridge")
-    ok, reason = t.available() if t else (False, "没有 bridge 通道")
-    return ok, reason
-
-
 def _netforce_reason(reg, dev):
     """联网层分两个供应商，各自缺各自的——缺哪个，只有那几个能力下线。"""
     if NR.netforce_cli():
@@ -176,12 +169,6 @@ CAPABILITIES = [
                params=(Param("text", "str", True),), side_effect=True),
     Capability("input.key", "按键（back/home/enter/power/音量…）",
                params=(Param("key", "str", True),), side_effect=True),
-    Capability("ir.send", "红外发射（默认只算序列不发射）",
-               params=(Param("protocol", "str", doc="nec/nec_ext/samsung/sony"),
-                       Param("addr", "int"), Param("cmd", "int"),
-                       Param("dry_run", "bool", doc="默认 true")),
-               side_effect=True, check=_bridge_reason,
-               note="经编队桥发射；第一次用必须显式 dry_run=false"),
     # ---- 创意能力（天网之眼 + 信号外放；计划书 2026-10-24）----
     Capability("scene.scan", "一键全域快照（天网之眼）：融合 WiFi/蜂窝/蓝牙/局域网发现",
                params=(Param("with_discovery", "bool", doc="局域网主动发现，默认 true"),
@@ -191,14 +178,6 @@ CAPABILITIES = [
                        Param("bt_secs", "int", doc="蓝牙扫几秒，默认 6")),
                note="只读融合：把多源按 MAC 合并成「存在感表」。规则层（OUI/厂商/"
                     "频段换算）已打底，模型只做身份归纳、不做能力断言，防编造"),
-    Capability("ir.command", "红外码库命名发射（手机万能遥控的编队版）",
-               params=(Param("brand", "str", True, "品牌，如 小米/海信"),
-                       Param("device_type", "str", True, "设备类型，如 电视/空调"),
-                       Param("key", "str", True, "按键，如 on/off/power"),
-                       Param("dry_run", "bool", doc="默认 true（只算不发射）")),
-               side_effect=True, approval="ask", check=_bridge_reason,
-               note="经编队桥发射；本机红外只有发射口无学习口，走码库查表路线。"
-                    "开空调/关电视是动手级，必须过闸门；第一次用显式 dry_run=false"),
     Capability("phone.hotspot", "手机反向供网（信号外放，手机自带网络服务）",
                params=(Param("on", "bool", True, "true=开软 AP，false=关"),
                        Param("ssid", "str", doc="热点名，默认 Skynet"),
@@ -214,7 +193,7 @@ CAPABILITIES = [
                params=(Param("name", "str", True, "宏名，如 离家/回家")),
                side_effect=True, approval="ask",
                note="剧本是人类审核过的 JSON（内置+~/.fleet/scene_macros.json）。"
-                    "执行前整体过一次闸门（fail-closed）；其中 ir.command/phone.hotspot"
+                    "执行前整体过一次闸门（fail-closed）；其中 phone.hotspot"
                     "等动手步骤在已批准的宏内执行。任一步失败默认中断并如实报告哪步没过"),
     # ---- 采集层（L2/L3/L5：信息获取层，2026-10-24；让编队真的去「获取」）----
     Capability("phone.sense", "读手机传感：环境光/运动/电量温度 → 房间明暗与在场",
@@ -280,9 +259,6 @@ CAPABILITIES = [
     Capability("phone.termux.volume", "设/读手机音量",
                params=(Param("stream", "str", doc="音量流，留空=读全部"),
                        Param("volume", "int", doc="0-15"))),
-    Capability("phone.termux.ir", "红外发射",
-               params=(Param("freq", "int", doc="频率"),
-                       Param("pattern", "list", doc="脉冲序列"))),
     Capability("phone.termux.info", "读手机系统信息（Termux 环境/内核/存储）"),
     Capability("life.log", "拍一帧追加到生活流（life-stream：照片事实的时序库）",
                params=(Param("prompt", "str", doc="想问的问题"),
@@ -310,26 +286,6 @@ CAPABILITIES = [
                     "dumpsys 只给计数不作名单。MAC 为主键（IP 会变），"
                     "随机 MAC 如实标注。基线 ~/.fleet/hotspot_clients.json。"
                     "端口级枚举不在这里——那是 net.wallprobe（P3）的活"),
-    # ---- P1 交互式逐个试码（万能遥控同款：手机当试码器，人当 oracle）----
-    # start/next 会真的发射红外脉冲，故 side_effect=True + approval="ask"。
-    # 会话级授权：start 过闸门后，注册表对「会话有效（granted+未超 TTL）」的
-    # 后续 next/yes/no/stop 免重复闸门——对齐真·万能遥控（没有每发一码问一次）。
-    # 没有会话文件时每一次发射都过人闸（fail-closed）；stop/闲置 10 分钟即失效。
-    Capability("ir.trial", "交互式逐个试码：对没进码库的品牌，按协议常见参数一个个"
-                          "试，人看设备反应确认，试中的码自动入库",
-               params=(Param("action", "str", doc="start 开一轮｜next/no 没反应下一个｜"
-                                                 "yes 有反应记下｜stop 停｜status 看状态"),
-                       Param("brand", "str", doc="start 用：品牌，如 格力"),
-                       Param("device_type", "str", doc="start 用：类型，如 风扇/电视"),
-                       Param("key", "str", doc="yes 可选：这个码实际是什么键（默认 power）"),
-                       Param("protocols", "str", doc="start 可选：限定协议，逗号分隔，"
-                                                    "默认 nec,nec_ext,samsung,sony"),
-                       Param("phrase", "str", doc="一句话兜底：「start 格力 风扇」")),
-               side_effect=True, approval="ask",
-               note="只对在场设备发射；每次一个独立脉冲不发连发。候选=码组"
-                    "(协议,地址,cmd基准)，命中 power 即按偏移表派生整组键"
-                    "（启发式，带待验证标记）。空调整包快照是另一套候选模型，"
-                    "本版不做——诚实报「暂无」不假装"),
     # ---- 距离感知（P0：手机能力升级计划书 2026-10-24）----
     # 把「只能报方向」升级成「米数 + 靠近/远离」。诚实边界写进 note：
     # 区间不报单点（多径 ±6dBm → 误差可达一倍，物理限制不是没优化）。
@@ -700,10 +656,6 @@ CAPABILITIES = [
                note="只读网络（不改外部）：收不满不算失败，如实回 got/complete；"
                     "SUBACK=0x80 判 denied"),
     # ---- 逆向拆解层（不拆就没有的数据）----
-    Capability("re.ir", "红外捕获拆解：脉冲序列→协议判定（NEC/Samsung/SIRC…）→addr/cmd→码库对照",
-               params=(Param("capture", "any", True, "微秒 list、Flipper .ir/.sub 文本"),
-                       Param("llm", "bool", doc="是否要 LLM 假设层，默认要")),
-               note="只读：只拆你自己捕获的信号；confidence=low 的意思是「像」不是「是」"),
     Capability("re.ble", "BLE 广播拆解：原文 hex→AD 结构→设备名/UUID/厂商/iBeacon",
                params=(Param("hex", "str", True, "广播原文 hex（hcidump/WireShark 抄的）"),
                        Param("llm", "bool", doc="是否要 LLM 假设层，默认要")),

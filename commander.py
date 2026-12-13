@@ -2070,26 +2070,6 @@ def _cmd_phone(act, arg="", arg2="", dry_run=False):
     return r
 
 
-def _cmd_ir(spec, send=False):
-    """红外。默认只算序列不发——真发射会把电器打开或关掉，得人明确加 --send。"""
-    import perceive as pv
-    if send and not _gate("ir"):
-        return None
-    r = pv.ir(spec, send=send)
-    if not r.get("ok"):
-        print(f"  ✗ {r.get('err')}")
-        return r
-    if spec.strip() in ("", "info"):
-        print("  " + (r.get("out") or "（没回执）"))
-        return r
-    print(f"  协议 {r.get('proto')} 载波 {r.get('freq')}Hz 共 {r.get('segments')} 段")
-    if r.get("sent"):
-        print(f"  ✓ 已发射：{r.get('out') or ''}")
-    else:
-        print("  （未发射，加 --send 才真发）")
-    return r
-
-
 def _cmd_phone_line(rest):
     """把一行 REPL 拆成「动作 + 参数」。
 
@@ -2188,7 +2168,6 @@ def repl():
     print("      | usage [--titles] [--day 日期]   # 今天在电脑前做了什么（常驻 --usage 攒的）")
     print("      | phone screen|tree|apps|open <包名>|tap <字>|type <文本>|back|home|shot|wait <字> [秒]")
     print("      | phone status|battery   # 手机全身状态：电/网/声音/屏/传感器/存储（只读）")
-    print("      | ir info | ir nec:0x04:0x08 [--send]   # 红外，默认只算序列不发射")
     print("      | net [端口]              # 本机能从哪些地址被连到（公网 v6 优先）+ 连法建议")
     print("      | seen [n]                # 谁来过：控制面重启也不忘的设备账（历史绝不冒充在线）")
     print("      | done <topic>   # 告诉系统这件事做完了（清账，她不再追问）")
@@ -2299,9 +2278,6 @@ def repl():
             _cmd_usage(day=day, titles="--titles" in sp)
         elif op == "phone":
             _cmd_phone_line(rest)
-        elif op == "ir":
-            _cmd_ir(rest.replace("--send", "").strip(),
-                    send="--send" in rest.split())
         elif op == "net":
             _cmd_net(int(rest) if rest.strip().isdigit() else None)
         elif op == "seen":

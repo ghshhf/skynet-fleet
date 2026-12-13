@@ -39,7 +39,7 @@ class Reverse(BaseDevice):
         return True, ""
 
     def caps(self):
-        return ("re.ir", "re.ble", "re.binary", "re.proto",
+        return ("re.ble", "re.binary", "re.proto",
                 "re.bits", "re.bits_extract", "re.ask") + tuple(_REA_DOMAINS.keys()) + _PROTO_CAPS
 
     def invoke(self, cap, args=None):
@@ -50,13 +50,7 @@ class Reverse(BaseDevice):
         # ---- 合并进来的 protocol 协议层能力（原 protocol.*）----
         if cap in _PROTO_CAPS or cap.startswith("re.protocol."):
             return self._proto.invoke(cap, args, dev=self)
-        if cap == "re.ir":
-            cap_data = args.get("capture")
-            if cap_data is None:
-                return R.error(cap, "缺参数 capture（微秒 list / Flipper 文本）",
-                               device=self.name, via=self.via)
-            m = RV.ir_report(cap_data, llm=bool(args.get("llm", True)))
-        elif cap == "re.ble":
+        if cap == "re.ble":
             hexs = (args.get("hex") or args.get("data") or "").strip()
             if not hexs:
                 return R.error(cap, "缺参数 hex（BLE 广播原文）",

@@ -41,7 +41,7 @@ HIDDEN = [
     "persona", "persona_card", "memory",
     "accounts", "arbiter", "audit", "ble", "bootstrap", "capabilities",
     "card_store", "common", "compute_runner", "discovery", "enroll",
-    "followups", "infrared", "journal", "llm", "nearby", "netpath",
+    "followups", "journal", "llm", "nearby", "netpath",
     "node_agent", "orchestrator", "pc_state", "pc_usage", "perceive",
     "phone_ops", "phone_state", "policies", "queue_store", "recall",
     "registry", "ui_automation",
