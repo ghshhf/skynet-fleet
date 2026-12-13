@@ -72,6 +72,14 @@ fun ImageScreen(
     var upBytes by remember { mutableStateOf<ByteArray?>(null) }
     var upSize by remember { mutableStateOf("") }
     var upBusy by remember { mutableStateOf(false) }
+    var posterBitmap by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    var posterBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var posterLayout by remember { mutableStateOf("poster") }
+    var posterTitle by remember { mutableStateOf("") }
+    var posterSub by remember { mutableStateOf("") }
+    var posterTag by remember { mutableStateOf("") }
+    var posterBusy by remember { mutableStateOf(false) }
+    var posterSize by remember { mutableStateOf("") }
     var showCfg by remember { mutableStateOf(false) }
     var rootText by remember { mutableStateOf("") }
     var portText by remember { mutableStateOf("") }
@@ -170,6 +178,45 @@ fun ImageScreen(
                     android.util.Log.i("TianwangImage", "放大失败 ${err.take(300)}")
                 }
             upBusy = false
+        }
+    }
+
+    fun poster() {
+        val srcBytes = upBytes ?: lastBytes ?: return
+        val src = ImageEngine.decode(srcBytes)
+        if (src == null) {
+            err = "排版失败：底图解不出来"
+            return
+        }
+        if (posterBusy) return
+        posterBusy = true
+        err = ""
+        saved = ""
+        scope.launch {
+            val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                PosterEngine.build(
+                    src,
+                    title = posterTitle.trim(),
+                    sub = posterSub.trim(),
+                    tag = posterTag.trim(),
+                    layout = posterLayout,
+                )
+            }
+            r.onSuccess { bmp ->
+                val stream = java.io.ByteArrayOutputStream()
+                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, stream)
+                val bytes = stream.toByteArray()
+                posterBytes = bytes
+                posterBitmap = bytes.let { ImageEngine.decode(it) }
+                posterSize = "${bmp.width}×${bmp.height}"
+                status = "成片好了 · $posterSize · ${bytes.size / 1024} KB（$posterLayout）"
+                android.util.Log.i("TianwangImage", "成片成功 $posterSize ${bytes.size} 字节")
+            }.onFailure { e ->
+                err = "排版失败：${e.message}"
+                status = ""
+                android.util.Log.i("TianwangImage", "排版失败 ${err.take(300)}")
+            }
+            posterBusy = false
         }
     }
 
@@ -348,6 +395,7 @@ fun ImageScreen(
                 TextButton(onClick = {
                     bitmap = null; lastBytes = null; saved = ""
                     upBitmap = null; upBytes = null; upSize = ""
+                    posterBitmap = null; posterBytes = null; posterSize = ""
                     ImageEngine.stopUpscaler()
                 }) { Text("清掉", fontSize = 12.sp) }
             }
@@ -370,6 +418,48 @@ fun ImageScreen(
                         .onFailure { err = "保存失败：${it.message}" }
                 }
             }) { Text("保存放大图", fontSize = 12.sp) }
+        }
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        Text("成片排版", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        Text("把出图/放大结果排成成品海报，全本机完成", fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            PosterLogic.LAYOUTS.keys.sorted().forEach { lay ->
+                TextButton(onClick = { posterLayout = lay },
+                    enabled = !posterBusy) {
+                    Text(if (lay == posterLayout) "[$lay]" else lay, fontSize = 12.sp)
+                }
+            }
+        }
+        OutlinedTextField(posterTitle, { posterTitle = it },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("标题（可留空）") })
+        OutlinedTextField(posterSub, { posterSub = it },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("副标题（可留空）") })
+        OutlinedTextField(posterTag, { posterTag = it },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("角标（可留空）") })
+        TextButton(
+            onClick = { poster() },
+            enabled = !posterBusy && !busy && (lastBytes != null || upBytes != null),
+        ) {
+            Text(if (posterBusy) "排版中…" else "生成成片（$posterLayout）", fontSize = 12.sp)
+        }
+        posterBitmap?.let { bmp ->
+            Text(if (posterSize.isNotBlank()) "成片 · $posterSize" else "成片",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Image(
+                bmp, "成片海报",
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)),
+                contentScale = ContentScale.Fit,
+            )
+            TextButton(onClick = {
+                posterBytes?.let { bytes ->
+                    ImageEngine.save(ctx, bytes).onSuccess { saved = "成片已保存到 $it" }
+                        .onFailure { err = "保存失败：${it.message}" }
+                }
+            }) { Text("保存成片", fontSize = 12.sp) }
         }
         if (saved.isNotBlank()) Text(saved, fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant)

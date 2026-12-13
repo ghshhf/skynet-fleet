@@ -132,4 +132,47 @@ class ImageEngineLogicTest {
         val e2 = ImageEngineLogic.sseLine("""data: {"type":"error","message":"PD denied"}""", e1.first)
         assertEquals("PD denied", e2.second?.optString("message"))
     }
+
+    @Test
+    fun 成片版式表对齐服务端() {
+        assertEquals(6, PosterLogic.LAYOUTS.size)
+        assertEquals(1080 to 1440, PosterLogic.LAYOUTS["card"]!!.let { it.w to it.h })
+        assertEquals(1920 to 1080, PosterLogic.LAYOUTS["wide"]!!.let { it.w to it.h })
+        assertTrue(PosterLogic.LAYOUTS["full"]!!.full)
+        assertFalse(PosterLogic.LAYOUTS["poster"]!!.full)
+        assertTrue(PosterLogic.layoutNames().contains("story"))
+    }
+
+    @Test
+    fun cover裁切尺寸按长边缩放() {
+        assertEquals(1024 to 512, PosterLogic.coverSize(1024, 512, 512, 512))
+        assertEquals(512 to 1024, PosterLogic.coverSize(512, 1024, 512, 512))
+        assertEquals(1080 to 1350, PosterLogic.coverSize(1080, 1350, 1080, 1350))
+    }
+
+    @Test
+    fun 强调色_彩色取簇_全灰退白() {
+        fun argb(r: Int, g: Int, b: Int) = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        val grey = IntArray(64 * 64) { argb(128, 128, 128) }
+        assertEquals(-1, PosterLogic.accent(grey))
+        val warm = IntArray(64 * 64) { argb(230, 110, 60) }
+        val ac = PosterLogic.accent(warm)
+        val r = (ac shr 16) and 0xFF
+        val b = ac and 0xFF
+        assertTrue("强调色应偏暖 R=$r B=$b", r > b + 60)
+    }
+
+    @Test
+    fun HLS往返不失真() {
+        val samples = listOf(
+            Triple(0.9, 0.2, 0.1), Triple(0.1, 0.5, 0.8), Triple(0.5, 0.5, 0.5)
+        )
+        for ((r, g, b) in samples) {
+            val hls = PosterLogic.rgbToHls(r, g, b)
+            val rgb = PosterLogic.hlsToRgb(hls[0], hls[1], hls[2])
+            assertEquals((r * 255).toInt(), rgb[0], 2)
+            assertEquals((g * 255).toInt(), rgb[1], 2)
+            assertEquals((b * 255).toInt(), rgb[2], 2)
+        }
+    }
 }
