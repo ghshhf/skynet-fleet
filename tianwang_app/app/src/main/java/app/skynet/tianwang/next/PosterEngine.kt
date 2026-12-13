@@ -104,7 +104,7 @@ object PosterLogic {
             val score = s * (1 - abs(l - 0.55))
             if (score > bestScore) {
                 bestScore = score
-                best = intArrayOf(r, g, b)
+                best = doubleArrayOf(r, g, b)
             }
         }
         if (bestScore < 0.08) return (0xFF shl 24) or 0xFFFFFF
