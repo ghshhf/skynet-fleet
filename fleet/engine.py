@@ -297,6 +297,21 @@ def start(model=None, width=512, height=512, port=None, host=None,
           type_="sd15npu", timeout=180, force=False):
     """拉起引擎并保证它在 mouth pi 服务。返回 dict(ok,model,width,height,port,pid,err)。"""
     h, port = endpoint(host, port)
+    width, height = int(width), int(height)
+
+    # 热路径：状态命中即复用，跳过 ensure_root/models 的 adb 往返（每张图省 2 次）。
+    # model 未指定时复用正在跑的模型——原来会强切目录首个，白等几十秒权重加载。
+    if not force:
+        st = read_state(port)
+        if (st and st.get("pid") and st.get("type") == type_
+                and int(st.get("width") or 0) == width
+                and int(st.get("height") or 0) == height
+                and (model is None or st.get("model") == model)
+                and _alive(st["pid"]) and health(h, port)):
+            return {"ok": True, "model": st.get("model"), "width": width,
+                    "height": height, "port": port, "pid": st["pid"],
+                    "err": "", "reused": True}
+
     try:
         ensure_root()
         ms = models()
@@ -310,20 +325,10 @@ def start(model=None, width=512, height=512, port=None, host=None,
     if model not in ms:
         return {"ok": False, "model": model, "port": port,
                 "err": "没有模型 %r；可用：%s" % (model, ", ".join(ms))}
-    if (int(width), int(height)) != (512, 512) and not patch_for(model, width, height):
+    if (width, height) != (512, 512) and not patch_for(model, width, height):
         sizes = ", ".join("%dx%d" % k for k in sorted(patches(model)))
         return {"ok": False, "model": model, "port": port,
                 "err": "%s 没有 %dx%d 的 patch，只有：%s" % (model, width, height, sizes)}
-
-    st = read_state(port)
-    if (st and not force and st.get("model") == model
-            and int(st.get("width") or 0) == int(width)
-            and int(st.get("height") or 0) == int(height)
-            and st.get("type") == type_ and st.get("pid") and _alive(st["pid"])
-            and health(h, port)):
-        return {"ok": True, "model": model, "width": int(width),
-                "height": int(height), "port": port, "pid": st["pid"],
-                "err": "", "reused": True}
 
     stop_all()
     script = "%s/start_%d.sh" % (root(), int(port))
@@ -341,24 +346,26 @@ def start(model=None, width=512, height=512, port=None, host=None,
     import time as _t
     deadline = _t.time() + timeout
     pid = None
+    # 加载权重的几十秒里只探 HTTP 健康口（便宜）；adb ps 每秒一次太贵，
+    # 健康口通了才查一次 pid。失败时补查一次，保住两种错误文案的区分。
     while _t.time() < deadline:
-        pids = pid_of_engine(type_)
-        if pids:
-            pid = pids[0]
-        if pid and health(h, port, timeout=3):
-            break
+        if health(h, port, timeout=3):
+            pids = pid_of_engine(type_)
+            if pids:
+                pid = pids[0]
+                break
         _t.sleep(1.0)
     if not pid:
+        if pid_of_engine(type_):
+            return {"ok": False, "model": model, "port": port,
+                    "err": "进程起来了但 %d 没监听：%s" % (port, tail_log(port, 10))}
         return {"ok": False, "model": model, "port": port,
                 "err": "引擎进程没起来：%s" % tail_log(port, 8)}
-    if not health(h, port, timeout=5):
-        return {"ok": False, "model": model, "port": port,
-                "err": "进程起来了但 %d 没监听：%s" % (port, tail_log(port, 10))}
-    _write_state(port, {"model": model, "width": int(width),
-                        "height": int(height), "port": int(port),
+    _write_state(port, {"model": model, "width": width,
+                        "height": height, "port": int(port),
                         "type": type_, "pid": pid, "ts": int(_t.time())})
-    return {"ok": True, "model": model, "width": int(width),
-            "height": int(height), "port": port, "pid": pid, "err": ""}
+    return {"ok": True, "model": model, "width": width,
+            "height": height, "port": port, "pid": pid, "err": ""}
 
 
 def tail_log(port, n=8):
@@ -495,6 +502,84 @@ def _selftest():
     finally:
         if old_env is not None:
             os.environ["FLEET_LOCAL_DREAM_ENGINE"] = old_env
+
+    print("\n== start() 热复用 / 冷启动（mock，不碰真机） ==")
+    saved = {k: globals()[k] for k in (
+        "read_state", "_alive", "health", "ensure_root", "models", "stop_all",
+        "write_device_file", "sh", "pid_of_engine", "tail_log", "_write_state",
+        "native_lib_dir", "patch_for")}
+    old_env = os.environ.get("FLEET_LOCAL_DREAM_ENGINE")
+    os.environ["FLEET_LOCAL_DREAM_ENGINE"] = "127.0.0.1:8082"
+    calls = {"ensure_root": 0, "models": 0, "stop_all": 0, "state_written": 0}
+    warm = {"model": "zimage", "width": 512, "height": 512,
+            "type": "zimage", "pid": 4242, "port": 8082}
+    try:
+        globals()["ensure_root"] = lambda *a, **k: (
+            calls.__setitem__("ensure_root", calls["ensure_root"] + 1),
+            (True, "/tmp/ld"))[1]
+        globals()["models"] = lambda *a, **k: (
+            calls.__setitem__("models", calls["models"] + 1), ["m1"])[1]
+        globals()["stop_all"] = lambda *a, **k: (
+            calls.__setitem__("stop_all", calls["stop_all"] + 1), [])[1]
+        globals()["_alive"] = lambda pid: True
+        globals()["health"] = lambda *a, **k: True
+        globals()["read_state"] = lambda port: dict(warm)
+        globals()["native_lib_dir"] = lambda: "/data/app/x/lib/arm64"
+        globals()["patch_for"] = lambda m, w, h: (
+            None if (int(w), int(h)) == (512, 512)
+            else "/tmp/ld/models/%s/%dx%d.patch" % (m, int(w), int(h)))
+        globals()["write_device_file"] = lambda *a, **k: None
+        globals()["sh"] = lambda *a, **k: (0, "", "")
+        globals()["pid_of_engine"] = lambda type_=None: [4242]
+        globals()["tail_log"] = lambda port, n=8: "(mock log)"
+        globals()["_write_state"] = lambda port, st: calls.__setitem__(
+            "state_written", calls["state_written"] + 1)
+
+        r = start("zimage", 512, 512, type_="zimage")
+        chk("热复用：状态命中直接返回 reused", r.get("reused") is True and r["ok"], str(r))
+        chk("热复用：不跑 ensure_root/models（省 adb 往返）",
+            calls["ensure_root"] == 0 and calls["models"] == 0, str(calls))
+        chk("热复用：不杀进程", calls["stop_all"] == 0)
+
+        r = start(None, 512, 512, type_="zimage")
+        chk("model 未指定：复用在跑模型而非强切目录首个",
+            r.get("reused") is True and r["model"] == "zimage", str(r))
+
+        calls.update(ensure_root=0, models=0, stop_all=0)
+        r = start("zimage", 512, 512, type_="zimage", force=True)
+        chk("force=True：跳过复用走冷启动", calls["ensure_root"] == 1, str(calls))
+
+        calls.update(ensure_root=0, models=0, stop_all=0)
+        r = start("m1", 768, 768, type_="sd15npu")
+        chk("分辨率变了：走冷启动", calls["ensure_root"] == 1 and r["ok"], str(r))
+
+        calls.update(ensure_root=0, models=0, stop_all=0)
+        globals()["_alive"] = lambda pid: False
+        r = start("zimage", 512, 512, type_="zimage")
+        chk("state 的 pid 死了：走冷启动", calls["ensure_root"] == 1, str(calls))
+        globals()["_alive"] = lambda pid: True
+
+        calls.update(ensure_root=0, models=0, stop_all=0, state_written=0)
+        globals()["read_state"] = lambda port: None
+        r = start("m1", 512, 512, type_="sd15npu", timeout=5)
+        chk("冷启动成功：ok + pid + 落状态",
+            r["ok"] and r["pid"] == 4242 and calls["state_written"] == 1, str(r))
+
+        globals()["health"] = lambda *a, **k: False
+        globals()["pid_of_engine"] = lambda type_=None: []
+        r = start("m1", 512, 512, type_="sd15npu", timeout=1)
+        chk("进程没起来：错误文案说「没起来」",
+            not r["ok"] and "没起来" in r["err"], str(r))
+        globals()["pid_of_engine"] = lambda type_=None: [4242]
+        r = start("m1", 512, 512, type_="sd15npu", timeout=1)
+        chk("进程在但没监听：错误文案说「没监听」",
+            not r["ok"] and "没监听" in r["err"], str(r))
+    finally:
+        globals().update(saved)
+        if old_env is not None:
+            os.environ["FLEET_LOCAL_DREAM_ENGINE"] = old_env
+        else:
+            os.environ.pop("FLEET_LOCAL_DREAM_ENGINE", None)
 
     print("\n%d/%d 通过" % (n[0] - len(fails), n[0]))
     return 0 if not fails else 1
