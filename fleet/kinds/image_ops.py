@@ -96,7 +96,7 @@ class ImageOps(BaseDevice):
     def caps(self):
         return ("image.info", "image.resize", "image.convert", "image.compress",
                 "image.crop", "image.thumb", "image.watermark", "image.stitch",
-                "image.batch")
+                "image.batch", "image.poster")
 
     def invoke(self, cap, args=None):
         args = args or {}
@@ -118,7 +118,52 @@ class ImageOps(BaseDevice):
             return self._stitch(args)
         if cap == "image.batch":
             return self._batch(args)
+        if cap == "image.poster":
+            return self._poster(args)
         return super().invoke(cap, args)
+
+    def _poster(self, args):
+        """把底图排成成品海报：版式/留白/标题层级/强调色，全本地 PIL。
+
+        海报排版是「出图之后的最后一公里」——出图只是素材，交付要的是成片。
+        强调色从图里算、跟画面走，不是硬编码品牌色；版式 6 种（poster/square/
+        story/full/card/wide）。不覆盖源文件（产物另加 _<layout> 后缀）。
+        """
+        p, err = self._path(args, "image.poster")
+        # 🔴 用 `is not None` 不用 `if err`：DeviceResult 在 ok=False 时可能 falsy，
+        # 直接 `if err` 会把「文件不存在」吞掉、把 None 传给 poster_runner（2026-12-13 实测）
+        if err is not None:
+            return err
+        err = self._need_pil("image.poster")
+        if err is not None:
+            return err
+        layout = (args.get("layout") or "poster").strip().lower()
+        try:
+            import poster_runner as PR
+        except Exception as e:
+            return R.unavailable("image.poster", "排版模块不可用：%s" % e,
+                                 device=self.name, via=self.via)
+        if layout not in PR.LAYOUTS:
+            return R.error("image.poster", "未知版式 %r，可选：%s"
+                           % (layout, ", ".join(sorted(PR.LAYOUTS))),
+                           device=self.name, via=self.via)
+        try:
+            res = PR.run(
+                p, title=str(args.get("title") or ""),
+                sub=str(args.get("sub") or ""), tag=str(args.get("tag") or ""),
+                footer=str(args.get("footer") or ""), layout=layout,
+                dark=not bool(args.get("light", False)),
+                out=str(args.get("out") or "") or None)
+        except Exception as e:
+            return R.error("image.poster", "%s: %s" % (type(e).__name__, e),
+                           device=self.name, via=self.via)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return R.error("image.poster", (res or {}).get("err") or "排版失败",
+                           device=self.name, via=self.via)
+        return R.success("image.poster", self.name, side_effect=True, via=self.via,
+                         data={"src": p, "out": res["path"], "layout": layout,
+                               "size": res["size"], "accent": res["accent"],
+                               "bytes": os.path.getsize(res["path"])})
 
     # ---------------- 内部 ----------------
 

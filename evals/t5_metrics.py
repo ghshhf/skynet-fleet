@@ -131,6 +131,29 @@ r2 = ai.invoke("image.gen", {"prompt": "一只猫"})
 check((not r2.ok), "未接 android_bridge 时 image.gen 失败（不静默交空）")
 check("未配置" in (r2.err or ""), "失败原因明确指向「后端未配置」：%s" % r2.err)
 
+# 2026-12-13：手机 NPU 放大能力并进同一段（同类合并，不单开门禁）
+check("image.upscale" in ai.caps(), "image.upscale 已进入 AI 设备能力表")
+ru = ai.invoke("image.upscale", {"path": ""})
+check((not ru.ok) and "path" in (ru.err or ""), "image.upscale 缺 path 被拒并给原因")
+ru2 = ai.invoke("image.upscale", {"path": "/no/such/file.png"})
+check((not ru2.ok) and "不存在" in (ru2.err or ""), "放大不存在的图如实报错")
+
+# image.poster 归 imageops 设备（本地排版，与出图能力同域门禁）
+from fleet.kinds.image_ops import ImageOps
+iop = ImageOps()
+check("image.poster" in iop.caps(), "image.poster 已进入 imageops 能力表")
+rp = iop.invoke("image.poster", {"path": "/no/such/file.png"})
+check((not rp.ok) and "不存在" in (rp.err or ""), "排版不存在的图如实报错")
+# 用一张真图测版式校验（否则 _path 先拦下"文件不存在"，测不到版式那层）
+import tempfile as _tf
+from PIL import Image as _Im
+_tmp_png = os.path.join(_tf.gettempdir(), "t5_poster_probe.png")
+_Im.new("RGB", (32, 32), (60, 120, 180)).save(_tmp_png)
+rp2 = iop.invoke("image.poster", {"path": _tmp_png, "layout": "nope"})
+check((not rp2.ok) and "版式" in (rp2.err or ""),
+      "未知版式如实报错（不静默用默认）：%s" % rp2.err)
+os.remove(_tmp_png)
+
 
 # ---------------------------------------------------------------- 收尾
 print("t5 metrics:", "PASS" if not FAIL else "FAIL (%d 项)" % len(FAIL))

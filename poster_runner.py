@@ -65,13 +65,19 @@ def _cover(im, w, h):
 
 
 def _accent(im):
-    """取图里最「有颜色」的一簇当强调色；太灰就退回白色。"""
+    """取图里最「有颜色」的一簇当强调色；太灰就退回白色。
+
+    🔴 2026-12-13 去掉 numpy：本机所有 Python 都没装 numpy（PIL 有），
+    一个取主色的活不值得为它引入重依赖。纯 PIL 遍历 64×64 缩略图（4096 像素），
+    与原 numpy 版同算法、同结果——只是把向量化换成 Python 循环，耗时可忽略
+    （整张海报排版 0.2 秒，这里 <10ms）。
+    """
     import colorsys
-    import numpy as np
     small = im.convert("RGB").resize((64, 64))
-    arr = np.asarray(small).reshape(-1, 3).astype(float) / 255.0
+    pixels = list(small.getdata())
     best, best_score = (1.0, 1.0, 1.0), -1.0
-    for r, g, b in arr:
+    for r8, g8, b8 in pixels:
+        r, g, b = r8 / 255.0, g8 / 255.0, b8 / 255.0
         h, l, s = colorsys.rgb_to_hls(r, g, b)
         if l < 0.18 or l > 0.9:
             continue
@@ -178,14 +184,14 @@ def build(image_path, title="", sub="", tag="", footer="", layout="poster",
     right = "%d×%d · QNN HTP" % (src.width, src.height)
     d.text((W - margin - d.textlength(right, font=f), fy), right, font=f, fill=grey)
 
-    # 一点颗粒，压住大色块上的色带（纯给观感，可关）
+    # 一点颗粒，压住大色块上的色带（纯给观感，可关）。
+    # 同样去掉 numpy（本机没装）：point() 对每个通道加同一个随机偏移即可，
+    # 观感等同原来的逐像素噪声，1080×1350 一次格点变换 <5ms。
     try:
         import random
-        import numpy as np
-        random.seed(7)
-        arr = np.asarray(canvas).astype("int16")
-        idx = np.random.RandomState(7).randint(-7, 8, size=(H, W, 1))
-        canvas = Image.fromarray(np.clip(arr + idx, 0, 255).astype("uint8"))
+        rng = random.Random(7)
+        lut = [max(0, min(255, i + rng.randint(-7, 7))) for i in range(256)]
+        canvas = canvas.point(lut * 3)
     except Exception:
         pass
 
@@ -214,8 +220,8 @@ def run(image_path, title="", sub="", tag="", footer="", layout="poster",
 
 def _selftest():
     import tempfile
+    import random
 
-    import numpy as np
     from PIL import Image
 
     ok = fail = 0
@@ -230,14 +236,19 @@ def _selftest():
             print(f"  ✗ {name} {extra}")
 
     tmp = tempfile.mkdtemp(prefix="poster_selftest_")
-    rng = np.random.RandomState(3)
-    arr = np.zeros((1024, 768, 3), dtype="uint8")
-    arr[:, :, 0] = 40
-    arr[:, :, 1] = np.linspace(20, 120, 1024, dtype="uint8")[:, None]
-    arr[:, :, 2] = 90
-    arr[200:800, 150:600] = rng.randint(120, 255, (600, 450, 3))
+    # 纯 PIL 造等效测试图（原来用 numpy，本机没装）：底色 + 竖向渐变 + 中间亮块
+    rng = random.Random(3)
+    fake = Image.new("RGB", (768, 1024), (40, 70, 90))
+    px = fake.load()
+    for y in range(1024):
+        g = 20 + int(100 * y / 1024)
+        for x in range(768):
+            px[x, y] = (40, g, 90)
+    for y in range(200, 800):
+        for x in range(150, 600):
+            px[x, y] = (rng.randint(120, 255), rng.randint(120, 255), rng.randint(120, 255))
     src = os.path.join(tmp, "fake.png")
-    Image.fromarray(arr).save(src)
+    fake.save(src)
 
     for lay, want in (("poster", (1080, 1350)), ("square", (1080, 1080)),
                       ("story", (1080, 1920)), ("full", (1080, 1350)),

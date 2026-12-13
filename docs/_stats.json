@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-11-14 16:02:16",
-  "gates_registered": 187,
+  "generated_at": "2026-12-13 15:58:08",
+  "gates_registered": 186,
   "eval_files": 101,
   "orphan_evals": [],
   "retired_refs": [],
   "doc_md": 4,
-  "app_build": "0.1.49-proto",
+  "app_build": "0.1.70-proto",
   "runtime_declared": [
     {
       "cap": "fleet.memory.sync",
@@ -36,11 +36,11 @@
       "by": "remote_phone"
     }
   ],
-  "capabilities_declared": 528,
-  "capabilities_owned": 521,
+  "capabilities_declared": 516,
+  "capabilities_owned": 509,
   "capabilities_live": null,
-  "capabilities_gated": 246,
-  "devices": 66,
+  "capabilities_gated": 248,
+  "devices": 65,
   "devices_live": null,
   "domains": {
     "phone": {
@@ -73,15 +73,15 @@
       "owned": 14,
       "gated": 1
     },
-    "drive": {
-      "declared": 13,
-      "owned": 13,
-      "gated": 0
-    },
     "persona": {
       "declared": 13,
       "owned": 13,
       "gated": 13
+    },
+    "image": {
+      "declared": 13,
+      "owned": 13,
+      "gated": 6
     },
     "pdf": {
       "declared": 13,
@@ -102,11 +102,6 @@
       "declared": 12,
       "owned": 12,
       "gated": 2
-    },
-    "image": {
-      "declared": 11,
-      "owned": 11,
-      "gated": 4
     },
     "sheet": {
       "declared": 11,
@@ -333,11 +328,6 @@
       "owned": 3,
       "gated": 0
     },
-    "download": {
-      "declared": 3,
-      "owned": 3,
-      "gated": 1
-    },
     "parse": {
       "declared": 3,
       "owned": 3,
@@ -392,6 +382,11 @@
       "declared": 2,
       "owned": 2,
       "gated": 0
+    },
+    "download": {
+      "declared": 2,
+      "owned": 2,
+      "gated": 1
     },
     "ssh": {
       "declared": 2,

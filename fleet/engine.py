@@ -33,9 +33,20 @@
   非 512 要传 `--patch WxH.patch`（App 命名规则：正方形 768.patch、
   长方形 512x768.patch）。不传就出彩色噪声。
 
+放大服务（upscaler_mode）
+=========================
+同一个二进制的第二种启动模式：`--upscaler_mode` 起一个**纯放大**服务，
+只挂 /upscale，不加载扩散模型、不占 QNN/HTP（strings: "skipping MNN and QNN
+model initialization"）。实测它能和生成引擎**并存**（8082 生成 + 8083 放大
+同时 /health 200），所以两台各管各的端口，互不干扰。
+
+为什么不用生成引擎的 /upscale：sd15npu 生成进程根本没注册这个路由（实测 404）；
+App 模式里放大走的是另一个 8081 进程——那本来就不是一个服务。直驱把它显式化。
+
 环境变量
 ========
 FLEET_LOCAL_DREAM_ENGINE  生成口地址 "host:port"（直驱总开关，默认 8082）
+FLEET_LOCAL_DREAM_UPSCALE 放大服务地址 "host:port"（默认同 host:8083）
 FLEET_ENGINE_ROOT         设备工作目录（默认 /data/local/tmp/ld）
 FLEET_ENGINE_PKG          App 包名（默认 io.github.xororz.localdream）
 FLEET_ADB                 adb 路径
@@ -53,6 +64,8 @@ EXEC_DIT = "libdit_engine.so"
 SD_TYPES = ("sd15cpu", "sd15npu", "sdxl", "sdxlmnn", "anima")
 DIT_TYPES = ("zimage", "klein", "qwen21", "krea2turbo")
 STATE_PREFIX = "engine_state"
+UPSCALE_TOKEN = "--upscaler_mode"   # cmdline 里区分放大进程与生成进程的唯一标记
+DEFAULT_UPSCALE_PORT = 8083
 
 
 def adb_path():
@@ -199,15 +212,21 @@ def _alive(pid):
 
 
 def pid_of_engine(type_=None):
-    """正在跑的引擎进程 pid 列表。一次 ps 同时查两种引擎，省 adb 往返。"""
+    """正在跑的**生成**引擎 pid 列表。
+
+    一次 ps 查两种引擎，省 adb 往返。🔴 必须排除放大进程：它俩是同一个二进制
+    （NAME 都叫 libstable_diffusion_core.so），只按名字 grep 会把放大服务也杀掉。
+    放大进程 cmdline 带 --upscaler_mode，用 ARGS 列把它滤掉。
+    """
     names = [exec_for(type_)] if type_ else [EXEC_SD, EXEC_DIT]
     grep = " ".join("-e '%s'" % n for n in names)
-    rc, out, _ = sh("shell", "ps -A -o PID,NAME 2>/dev/null | grep -F %s"
-                    % grep, timeout=30)
+    rc, out, _ = sh("shell",
+                    "ps -A -o PID,ARGS 2>/dev/null | grep -F %s | grep -v -- '%s'"
+                    % (grep, UPSCALE_TOKEN), timeout=30)
     pids = []
     for ln in out.splitlines():
         parts = ln.split()
-        if len(parts) >= 2 and parts[0].isdigit():
+        if parts and parts[0].isdigit():
             pids.append(int(parts[0]))
     return pids
 
@@ -222,6 +241,111 @@ def stop_all():
     if killed:
         time.sleep(1.5)  # 等 HTP 释放；不等的话新进程 dev create 会失败
     return killed
+
+
+def upscaler_endpoint(host=None, port=None):
+    """放大服务地址。显式 FLEET_LOCAL_DREAM_UPSCALE 优先；否则同生成 host、端口 8083。"""
+    raw = (os.environ.get("FLEET_LOCAL_DREAM_UPSCALE") or "").strip()
+    if raw:
+        if raw.startswith("http://") or raw.startswith("https://"):
+            raw = raw.split("://", 1)[1]
+        h, _, p = raw.rstrip("/").partition(":")
+        return h, int(p) if p.isdigit() else DEFAULT_UPSCALE_PORT
+    gh, _ = endpoint(host, port)
+    return gh, DEFAULT_UPSCALE_PORT
+
+
+def upscaler_pid():
+    """放大服务 pid（按 cmdline 的 --upscaler_mode 标记挑，绝不与生成进程混淆）。"""
+    # 🔴 grep 必须带 `--` 终止符：--upscaler_mode 以 -- 开头，不加会被当选项，
+    # 结果恒为空（2026-12-13 实测：热复用每次都误判成冷启动）。
+    rc, out, _ = sh("shell",
+                    "ps -A -o PID,ARGS 2>/dev/null | grep -F -- '%s' | grep -v grep"
+                    % UPSCALE_TOKEN, timeout=30)
+    for ln in out.splitlines():
+        parts = ln.split()
+        if parts and parts[0].isdigit():
+            return int(parts[0])
+    return None
+
+
+def stop_upscaler():
+    """只杀放大服务，不动生成引擎。"""
+    pid = upscaler_pid()
+    if pid:
+        sh("shell", "kill -9 %d 2>/dev/null" % pid, timeout=20)
+    return pid
+
+
+def upscale_models():
+    """直驱下列出手机上的放大模型（不请求 App 的 8808 控制口）。
+
+    返回 [{"id": "realistic", "path": "/data/local/tmp/ld/models/upscaler_realistic/upscaler.bin"}, ...]。
+    目录名 upscaler_<id>，权重固定叫 upscaler.bin——这是 App 拷出来的布局。
+    """
+    rc, out, _ = sh("shell",
+                    "for d in '%s'/models/upscaler_*; do "
+                    "[ -f \"$d/upscaler.bin\" ] && echo \"$(basename \"$d\")\"; done"
+                    % root(), timeout=30)
+    models = []
+    for name in (x.strip() for x in out.splitlines() if x.strip()):
+        mid = name[len("upscaler_"):] if name.startswith("upscaler_") else name
+        models.append({"id": mid,
+                       "path": "%s/models/%s/upscaler.bin" % (root(), name)})
+    return models
+
+
+def start_upscaler(host=None, port=None, timeout=90, force=False):
+    """拉起纯放大服务并保证 /health。返回 dict(ok, port, pid, models, err, reused)。"""
+    h, port = upscaler_endpoint(host, port)
+    if not force:
+        pid = upscaler_pid()
+        if pid and health(h, port):
+            return {"ok": True, "host": h, "port": port, "pid": pid,
+                    "models": len(upscale_models()), "err": "", "reused": True}
+    models = upscale_models()
+    if not models:
+        return {"ok": False, "host": h, "port": port, "pid": None, "models": 0,
+                "err": "手机上没有放大模型（%s/models/upscaler_*/upscaler.bin 不存在）" % root()}
+    stop_upscaler()
+    lib = native_lib_dir()
+    script = "%s/start_upscale_%d.sh" % (root(), int(port))
+    log = "%s/upscale_%d.log" % (root(), int(port))
+    lines = [
+        "#!/system/bin/sh",
+        "export LD_LIBRARY_PATH=%s:%s/runtime_libs:/vendor/lib64:/system/lib64"
+        % (lib, root()),
+        'export ADSP_LIBRARY_PATH="%s/runtime_libs;/vendor/dsp/cdsp;'
+        '/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;"' % root(),
+        'export DSP_LIBRARY_PATH="%s/runtime_libs;/vendor/dsp/cdsp"' % root(),
+        'exec "%s/%s" --upscaler_mode --lib_dir "%s/runtime_libs" '
+        '--port "%d" --listen_all' % (lib, EXEC_SD, root(), int(port)),
+    ]
+    try:
+        write_device_file(script, "\n".join(lines) + "\n")
+    except Exception as e:
+        return {"ok": False, "host": h, "port": port, "pid": None, "models": len(models),
+                "err": "写放大启动脚本失败：%s" % e}
+    sh("shell", "cd '%s' && nohup sh %s > %s 2>&1 &" % (root(), script, log),
+       timeout=15)
+    deadline = time.time() + timeout
+    pid = None
+    while time.time() < deadline:
+        if health(h, port, timeout=3):
+            pid = upscaler_pid()
+            if pid:
+                break
+        time.sleep(0.5)
+    if not pid:
+        return {"ok": False, "host": h, "port": port, "pid": None, "models": len(models),
+                "err": "放大服务没起来：%s" % _tail_path(log, 6)}
+    return {"ok": True, "host": h, "port": port, "pid": pid, "models": len(models), "err": ""}
+
+
+def _tail_path(log_path, n=8):
+    rc, out, _ = sh("shell", "tail -n %d '%s' 2>/dev/null" % (int(n), log_path),
+                    timeout=30)
+    return " / ".join(x.strip() for x in out.splitlines() if x.strip())[-400:]
 
 
 def endpoint(host=None, port=None):
@@ -582,23 +706,55 @@ def _selftest():
     cmds = []
     saved_sh = globals()["sh"]
     try:
+        _PS_ROWS = ("111 libstable_diffusion_core.so --type sd15npu\n"
+                    "222 libdit_engine.so --type zimage\n"
+                    "333 libstable_diffusion_core.so --upscaler_mode\n")
+
         def fake_sh(*a, **k):
-            cmds.append(a[1] if len(a) > 1 else "")
-            if "ps -A" in cmds[-1]:
-                return 0, "111 libstable_diffusion_core.so\n222 libdit_engine.so\n", ""
+            cmd = a[1] if len(a) > 1 else ""
+            cmds.append(cmd)
+            # 真机上过滤发生在 Android shell 侧；mock 必须照语义返回过滤后的行
+            if "ps -A" in cmd:
+                if "grep -F -- '--upscaler_mode'" in cmd:
+                    return 0, "333 libstable_diffusion_core.so --upscaler_mode\n", ""
+                if "--upscaler_mode" in cmd and "grep -v" in cmd:
+                    return 0, ("111 libstable_diffusion_core.so --type sd15npu\n"
+                               "222 libdit_engine.so --type zimage\n"), ""
+                return 0, _PS_ROWS, ""
             return 0, "", ""
         globals()["sh"] = fake_sh
         pids = pid_of_engine()
-        chk("pid_of_engine：一次 ps 查两种引擎",
+        chk("pid_of_engine：一次 ps 查两种引擎、且排除放大进程",
             pids == [111, 222] and sum("ps -A" in c for c in cmds) == 1, str(cmds))
+        chk("pid_of_engine：cmdline 带 --upscaler_mode 的 pid 被滤掉",
+            333 not in pids, str(pids))
         cmds.clear()
         killed = stop_all()
         kills = [c for c in cmds if c.startswith("kill")]
-        chk("stop_all：多 pid 合并成一次 kill",
-            killed == [111, 222] and len(kills) == 1 and "111 222" in kills[0],
+        chk("stop_all：多 pid 合并成一次 kill、不碰放大进程",
+            killed == [111, 222] and len(kills) == 1 and "333" not in kills[0],
             str(cmds))
+        cmds.clear()
+        upid = upscaler_pid()
+        chk("upscaler_pid：只认 --upscaler_mode 那个", upid == 333, str((upid, cmds)))
     finally:
         globals()["sh"] = saved_sh
+
+    print("\n== 放大服务端点解析（mock env） ==")
+    old_up = os.environ.get("FLEET_LOCAL_DREAM_UPSCALE")
+    try:
+        os.environ["FLEET_LOCAL_DREAM_ENGINE"] = "192.168.1.5:8082"
+        os.environ.pop("FLEET_LOCAL_DREAM_UPSCALE", None)
+        chk("未配 UPSCALE：同 host、默认 8083",
+            upscaler_endpoint() == ("192.168.1.5", 8083), str(upscaler_endpoint()))
+        os.environ["FLEET_LOCAL_DREAM_UPSCALE"] = "http://10.0.0.2:9090"
+        chk("显式 UPSCALE 带协议+端口",
+            upscaler_endpoint() == ("10.0.0.2", 9090), str(upscaler_endpoint()))
+    finally:
+        if old_up is not None:
+            os.environ["FLEET_LOCAL_DREAM_UPSCALE"] = old_up
+        else:
+            os.environ.pop("FLEET_LOCAL_DREAM_UPSCALE", None)
 
     print("\n%d/%d 通过" % (n[0] - len(fails), n[0]))
     return 0 if not fails else 1

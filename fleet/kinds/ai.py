@@ -134,7 +134,7 @@ class AI(BaseDevice):
 
     def caps(self):
         return ("ai.list", "ai.status", "ai.complete", "ai.chat", "image.gen",
-                "image.free")
+                "image.upscale", "image.free")
 
     def invoke(self, cap, args=None):
         args = args or {}
@@ -148,6 +148,8 @@ class AI(BaseDevice):
             return self._chat(args)
         if cap == "image.gen":
             return self._image_gen(args)
+        if cap == "image.upscale":
+            return self._image_upscale(args)
         if cap == "image.free":
             return self._image_free(args)
         return super().invoke(cap, args)
@@ -203,6 +205,50 @@ class AI(BaseDevice):
                          data={"path": path, "backend": "android_bridge",
                                "seed": seed, "size": size, "steps": steps,
                                "cfg": cfg, "model": model, "style": style,
+                               "manifest": manifest})
+
+    def _image_upscale(self, args):
+        """手机 NPU 4 倍放大：挡参数 → 交 image_gen_runner → 台账落盘。
+
+        失败一律 unavailable 带原因，不静默交空；不覆盖源文件（runner 另起 _x4 文件名）。
+        """
+        path = str(args.get("path") or "").strip().strip('"')
+        if not path:
+            return R.error("image.upscale", "缺 path", device=self.name, via=self.via)
+        if not os.path.isfile(path):
+            return R.error("image.upscale", "文件不存在: %s" % path,
+                           device=self.name, via=self.via)
+        upscaler = str(args.get("upscaler") or "realistic").strip()
+        out = str(args.get("out") or "").strip()
+        try:
+            import image_gen_runner as IG
+        except Exception as e:
+            return R.unavailable("image.upscale", "放大后端不可用：%s" % e,
+                                 device=self.name, via=self.via)
+        res = IG.run_upscale(path, upscaler=upscaler, out_dir=None)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return R.unavailable("image.upscale",
+                                 (res or {}).get("err") or "放大失败",
+                                 device=self.name, via=self.via)
+        result = res.get("path") or ""
+        if out and result and os.path.isfile(result):
+            import shutil
+            dst = os.path.abspath(os.path.expanduser(out))
+            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+            shutil.copyfile(result, dst)   # 不覆盖语义由调用方负责；runner 产物本就是新文件
+            result = dst
+        payload = {"cap": "image.upscale", "path": path, "upscaler": upscaler,
+                   "src_size": res.get("src_size", ""),
+                   "out_size": res.get("out_size", ""),
+                   "server_ms": res.get("server_ms", ""),
+                   "generated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        manifest = ""
+        if result and os.path.isfile(result):
+            payload["file"] = result
+            manifest = _sidecar(result, payload)
+        return R.success("image.upscale", self.name, side_effect=True, via=self.via,
+                         data={"path": result, "src_size": res.get("src_size", ""),
+                               "out_size": res.get("out_size", ""),
                                "manifest": manifest})
 
     # ---------------- 只读 ----------------

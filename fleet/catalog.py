@@ -1236,6 +1236,25 @@ CAPABILITIES = [
                side_effect=True,
                note="出图落手机 Pictures/fleet/；参数随 .json 台账落盘便于复现；"
                     "本节点没接 android_bridge 时如实报 unavailable"),
+    Capability("image.upscale", "手机 NPU 4 倍放大一张图（512→2048）",
+               params=(Param("path", "str", True, "要放大的图片路径"),
+                       Param("upscaler", "str", doc="realistic（默认）/ anime"),
+                       Param("out", "str", doc="输出路径；默认同目录加 _x4")),
+               side_effect=True,
+               note="走独立 upscaler_mode 服务（默认 8083），与生成引擎并存；"
+                    "4 倍放大 ~4s，比直接出大图快；不覆盖源文件"),
+    Capability("image.poster", "把图排成商用成品海报（版式/留白/标题层级/强调色）",
+               params=(Param("path", "str", True, "底图路径"),
+                       Param("layout", "str", doc="poster/square/story/full/card/wide，默认 poster"),
+                       Param("title", "str", doc="主标题，按字数自动降字号"),
+                       Param("sub", "str", doc="副标题"),
+                       Param("tag", "str", doc="角标"),
+                       Param("footer", "str", doc="页脚，默认 SKYNET FLEET"),
+                       Param("light", "bool", doc="浅底深字，默认深底白字"),
+                       Param("out", "str", doc="输出路径；默认 <底图>_<layout>.png")),
+               side_effect=True,
+               note="纯本地 PIL，不联网不调模型；强调色从图里算、跟着画面走；"
+                    "不依赖 numpy"),
     # 内容生成的第二条腿（2026-11-03）：手机不在场时用免 key 公网端点兜底。
     # 之前只有「手机 SdBridge」一条腿，手机一断整块瘫——谁在谁上。
     Capability("image.free", "免 key 出图（Pollinations，零配置不要 token）",

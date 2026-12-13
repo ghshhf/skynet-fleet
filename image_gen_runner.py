@@ -543,7 +543,20 @@ def localdream_backend(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.
 
 
 def _ld_upscalers(opener, host, ctl):
-    """GET /models 拿已装放大模型的 path（手机上权重文件的绝对路径）。"""
+    """列出已装放大模型的 path（手机上权重文件的绝对路径）。
+
+    两条路：直驱模式（ctl=0，App 的 8808 不存在）从 adb 文件系统读；
+    App 模式仍走 /models。🔴 直驱下若仍请求 :0 会 WinError 10049 必挂——
+    这是 2026-12-13 实测抓到的：ctl=0 不是"端口 0"，是"此模式没有控制口"。
+    """
+    try:
+        from fleet import engine as _eng
+        if _eng.enabled():
+            return _eng.upscale_models()
+    except Exception:
+        pass
+    if not ctl:
+        raise RuntimeError("列放大模型失败：既没配直驱引擎，也没有 App 控制口")
     d = _ld_json(opener, f"http://{host}:{ctl}/models", 180)
     return d.get("upscalers") or []
 
@@ -568,6 +581,23 @@ def localdream_upscale(image_path, upscaler="realistic", out_dir=None, timeout=6
 
     host, ctl, gen = _ld_endpoints()
     opener = _ld_opener()
+    try:
+        from fleet import engine as _eng
+        direct = _eng.enabled()
+    except Exception:
+        direct = False
+    if direct:
+        # 直驱：放大是独立的 upscaler_mode 服务（默认 8083），与生成引擎并存。
+        # 先确保它在跑（热复用不重启），再把 gen 端口换成放大口。
+        st = _eng.start_upscaler()
+        if not st.get("ok"):
+            raise RuntimeError("手机放大服务起不来：%s" % st.get("err"))
+        host = st.get("host") or host
+        gen = int(st["port"])
+    elif not ctl:
+        raise RuntimeError("放大后端未配置：设 FLEET_LOCAL_DREAM_ENGINE（直驱）或 "
+                           "FLEET_LOCAL_DREAM + App host mode")
+
     if not image_path or not os.path.isfile(image_path):
         raise RuntimeError(f"找不到要放大的图：{image_path!r}")
 
@@ -978,6 +1008,24 @@ def _selftest():
 
         r = run_upscale("/no/such.png")
         check(r["ok"] is False and "找不到" in r["err"], "缺图如实报错")
+
+        # ---- 5d. 直驱放大取模型路径（2026-12-13：ctl=0 不能再请求 :0）
+        section("直驱放大取模型路径")
+        try:
+            from fleet import engine as _eng
+            _saved_enabled, _saved_models = _eng.enabled, _eng.upscale_models
+            _eng.enabled = lambda: True
+            _eng.upscale_models = lambda: [
+                {"id": "realistic", "path": "/data/local/tmp/ld/models/upscaler_realistic/upscaler.bin"}]
+            try:
+                got = _ld_upscalers(None, "192.168.1.5", 0)  # 直驱分支不用 opener
+                check(bool(got) and "upscale_models" not in str(got) and
+                      "/data/local/tmp/ld/models" in got[0]["path"],
+                      "直驱 ctl=0 时从 adb 文件系统取放大模型（不请求 :0）")
+            finally:
+                _eng.enabled, _eng.upscale_models = _saved_enabled, _saved_models
+        except ImportError:
+            check(False, "直驱放大：fleet.engine 可导入")
 
         # ---- 6. 手机侧报错要透出原因
         section("失败带原因")
