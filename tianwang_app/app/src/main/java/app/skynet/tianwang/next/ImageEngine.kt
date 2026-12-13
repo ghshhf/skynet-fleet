@@ -304,7 +304,7 @@ object ImageEngine {
         if (sp(ctx).contains("upscale_port")) sp(ctx).getInt("upscale_port", DEFAULT_UPSCALE_PORT)
         else ImageEngineLogic.upscalePortFor(port(ctx))
 
-    /** 本机已装的放大权重：root/models/upscaler_*/upscaler.bin。 */
+    /** 本机已装的放大权重：models 目录下每个 upscaler 前缀子目录里的 upscaler.bin。 */
     fun upscalers(ctx: Context): List<File> = runCatching {
         val md = File(root(ctx), "models")
         md.listFiles { f -> f.isDirectory && ImageEngineLogic.isUpscalerDir(f.name) }

@@ -215,7 +215,7 @@ fun ImageScreen(
             Text("风格", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(8.dp))
             Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
-                val choices = listOf("" to "原图") + ImageEngineLogic.STYLES.toList().map { it.key to it.value.doc }
+                val choices = listOf("" to "原图") + ImageEngineLogic.STYLES.map { it.key to it.value.doc }
                 choices.forEach { (key, label) ->
                     TextButton(
                         onClick = { style = key },
