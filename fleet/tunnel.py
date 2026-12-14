@@ -444,16 +444,10 @@ def _ps(script, timeout=20):
     except Exception as e:
         return 1, "%s: %s" % (type(e).__name__, e)
 
-    raw = (out.stdout or b"")
-    for enc in ("utf-8", "gbk", "cp1252"):
-        try:
-            txt = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        txt = raw.decode("utf-8", "replace")
-    err = (out.stderr or b"").decode("utf-8", "replace")
+    # 与其余 PowerShell 调用统一走 text 层：严格 UTF-8 优先（上面已强制
+    # OutputEncoding=UTF8），解不了再按评分退 gb18030/utf-16，不再自备解码链。
+    txt = _fleet_text.decode(out.stdout or b"")
+    err = _fleet_text.decode(out.stderr or b"")
     return out.returncode, (txt + ("\n" + err if err.strip() else "")).strip()
 
 
