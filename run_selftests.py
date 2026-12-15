@@ -92,6 +92,9 @@ CASES = [
     # 漫剧层：画布适配/挑尺寸/折行/字幕/编码/淡入淡出/叠化/board 校验/音频拼接。
     # 不碰手机不联网（TTS 那部分只在真跑时用）。
     ("storyboard", ["-m", "fleet.storyboard"], HERE, 120),
+    # 本机 zen-gate（Lamp Guide 8787）直连层：起假网关验「未知模型 401 不许混成鉴权」
+    # 「空正文/超时换备用」「分档超时」「脱敏」「probe 清单」。真实网关不进 CI。
+    ("fleet_zen_gate", ["-m", "fleet.zen_gate", "--selftest"], HERE, 90),
     # 出图 → 成品海报：四种版式尺寸、超长标题不溢出、缺图/未知版式如实报错。
     ("poster_runner", ["poster_runner.py", "--selftest"], HERE, 60),
     # 联网组件：31 项纯离线断言（要不要联网的判定、垃圾结果过滤、HTML 清洗、
