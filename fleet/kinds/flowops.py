@@ -188,13 +188,18 @@ def _check(steps, catalog_check=True):
 class FlowOps(BaseDevice):
     kind = "flowops"
     via = "local"
+    #: 声明「调用期间需要拿到外层闸门」：串行执行时每一步都过同一道门。
+    accepts_call_gate = True
 
-    def __init__(self, name="flow:ops", executor=None, home=None, **kw):
+    def __init__(self, name="flow:ops", executor=None, home=None, gate=None, **kw):
         super().__init__(name, via="local", **kw)
         self.meta.setdefault("layer", "orchestration")
         self._executor = executor
         self._root = home
         self._registry = None
+        # 外层闸门：注册表在 call 期间也会把本次生效的 gate 挂到设备上
+        # （`_call_gate`）。两处任一有值就说明这次串行执行是「被授权过的」。
+        self.gate = gate
 
     def probe(self):
         if importlib.util.find_spec("doit") is None:
@@ -289,10 +294,12 @@ class FlowOps(BaseDevice):
     def _exec(self, cap, args):
         if self._executor is not None:
             return self._executor(cap, args)
+        gate = getattr(self, "_call_gate", None) or self.gate
         if self._registry is None:
             from ..catalog import build
-            self._registry = build()
-        return self._registry.call(cap, args=args)
+            self._registry = build(gate=gate)
+        # 每一步都走同一道闸门：flow.run 本身批过，不等于里面的步骤都能动手。
+        return self._registry.call(cap, args=args, gate=gate)
 
     def _tasks_for(self, steps, run_dir, fail_fast):
         from doit.task import dict_to_task
@@ -530,6 +537,18 @@ def _selftest():
         ck(_resolve({"a": ["$s1.data.value"]}, {"s1"},
                     os.path.join(root, "flow_runs", "r1")) == {"a": [7]},
            "_resolve：嵌套引用")
+
+        class _RecordingReg:
+            seen = None
+
+            def call(self, cap, args=None, gate=None):
+                _RecordingReg.seen = gate
+                return R.success(cap, device="fake", data={"ok": 1})
+
+        d4 = FlowOps(home=root, gate="outer-gate")
+        d4._registry = _RecordingReg()
+        ck(d4._exec("x.ok", {}).ok and _RecordingReg.seen == "outer-gate",
+           "gate：外层闸门要传进每一步执行")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

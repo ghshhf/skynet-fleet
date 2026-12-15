@@ -592,6 +592,7 @@ CAPABILITIES = [
                        Param("steps", "json", True, "步骤数组：id/cap/args/deps"),
                        Param("desc", "str"), Param("fail_fast", "bool"),
                        Param("check_catalog", "bool", doc="校验步骤能力是否在表里")),
+               side_effect=True,
                note="落到 ~/.fleet/flows/；同名覆盖，名字只许字母数字下划线连字符"),
     Capability("flow.list", "列出已保存的流程名",
                note="只读"),
@@ -613,6 +614,7 @@ CAPABILITIES = [
                        Param("fail_fast", "bool", doc="上游失败时下游标跳过"),
                        Param("reset", "bool", doc="流程定义变了要显式重置"),
                        Param("check_catalog", "bool")),
+               side_effect=True,
                note="每步结果独立落盘；审批档由各步骤自己的能力决定，外层不重复套闸门"),
     Capability("flow.status", "查看某次运行每一步的状态与结果",
                params=(Param("run_id", "str", True, "运行 id")),
@@ -2735,7 +2737,9 @@ def build(path=None, gate=None, ttl=5.0, with_nodes=True):
     # 能力索引：只读目录表，不接触外部世界。
     reg.add(CapIndexOps())
     # 流程编排：调度交给 doit，设备本身只管定义与结果落盘。
-    reg.add(FlowOps())
+    # gate 必须传进去：串行执行时每一步都要走同一道闸门，否则 flow.run 通过后
+    # 里面的副作用步骤会被「没注入 gate」fail-closed 全拒。
+    reg.add(FlowOps(gate=gate))
     # 视频生成：把 motion/storyboard 两套已写好的算法接成可调能力；
     # 出图后端没配置就如实降级，不返回空壳文件。
     reg.add(VideoGen())

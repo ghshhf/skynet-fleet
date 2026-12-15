@@ -165,6 +165,17 @@ class LanMcpServer:
                     return
                 method = req.get("method")
                 rid = req.get("id")
+                if method == "tools/list":
+                    # 手机端也要能发现能力：以前只实现 tools/call，tools/list
+                    # 直接 -32601，手机只能靠 hello 里的名字清单硬猜参数。
+                    self._ensure_reg()
+                    from fleet.mcp.schema import tool_table
+                    tools = tool_table(self._reg.capabilities(),
+                                       include_unsafe=not self.readonly)
+                    self._write_line(conn, json.dumps(
+                        {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}},
+                        ensure_ascii=False))
+                    continue
                 if method != "tools/call":
                     self._write_line(conn, json.dumps(
                         {"jsonrpc": "2.0", "id": rid,
@@ -185,10 +196,17 @@ class LanMcpServer:
                     "result": {"content": [{"type": "text", "text": text}]},
                 }
                 if not d.get("ok"):
+                    # 以前这里把 code 吃掉了，手机端只看到一句 err，分不清
+                    # unavailable（可重试）和 denied（要授权）。code 必须保留。
+                    code = d.get("code") or "error"
                     reply = {
                         "jsonrpc": "2.0",
                         "id": rid,
-                        "error": {"code": -32000, "message": d.get("err") or d.get("code", "error")},
+                        "error": {"code": -32000,
+                                  "message": f"[{code}] {d.get('err') or code}",
+                                  "data": {"code": code,
+                                           "device": d.get("device") or "",
+                                           "retryable": code in ("unavailable", "timeout")}},
                     }
                 self._write_line(conn, json.dumps(reply, ensure_ascii=False))
         except socket.timeout:

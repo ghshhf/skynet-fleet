@@ -391,6 +391,26 @@ def validate_args(cap, args):
                     v = json.loads(v)
                 except ValueError:
                     return False, f"参数 {k} 要 JSON，收到 {v!r}"
+        elif p.type == "list":
+            if isinstance(v, str):
+                try:
+                    v = json.loads(v)
+                except ValueError:
+                    return False, f"参数 {k} 要数组，收到 {v!r}"
+            if isinstance(v, tuple):
+                v = list(v)
+            if not isinstance(v, list):
+                return False, f"参数 {k} 要数组，收到 {type(v).__name__}"
+        elif p.type == "dict":
+            if isinstance(v, str):
+                try:
+                    v = json.loads(v)
+                except ValueError:
+                    return False, f"参数 {k} 要对象，收到 {v!r}"
+            if not isinstance(v, dict):
+                return False, f"参数 {k} 要对象，收到 {type(v).__name__}"
+        elif p.type == "any":
+            pass
         else:                                   # str / 未知类型
             if not isinstance(v, str):
                 v = str(v)
@@ -664,6 +684,21 @@ def _selftest():
     assert r["args"] == {"text": "hi"} and "reasoning" in r["note"]
     ok, r = validate_args(cap, "not a dict")               # 不是 dict 也不崩
     assert not ok
+
+    # list / dict / any：以前被当 string，模型传数组会被 str() 掉
+    cap_ld = Capability("demo.ld", "集合",
+                        params=(Param("paths", "list"),
+                                Param("headers", "dict"),
+                                Param("raw", "any")))
+    ok, r = validate_args(cap_ld, {"paths": ["a", "b"], "headers": {"x": 1},
+                                   "raw": {"any": "thing"}})
+    assert ok and r["paths"] == ["a", "b"] and r["headers"] == {"x": 1}, r
+    ok, r = validate_args(cap_ld, {"paths": '["a","b"]'})
+    assert ok and r["paths"] == ["a", "b"], r
+    ok, r = validate_args(cap_ld, {"paths": "a,b"})
+    assert not ok and "要数组" in r, r
+    ok, r = validate_args(cap_ld, {"headers": [1, 2]})
+    assert not ok and "要对象" in r, r
 
     # ---- 参数不是合法 JSON ----
     broken = {"choices": [{"message": {"tool_calls": [

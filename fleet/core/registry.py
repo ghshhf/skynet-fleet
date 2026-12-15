@@ -102,13 +102,25 @@ def classify_voice_confirmation(text):
 @dataclass(frozen=True)
 class Param:
     name: str
-    type: str = "str"          # str / int / bool / json
+    type: str = "str"          # str / int / float / bool / json / list / dict / any
     required: bool = False
     doc: str = ""
+    #: 显式默认值 / 可选值。绝大多数老参数没填——schema 层会从 doc 里
+    #: 已写明的「默认 X」「A（默认）/ B」补出来（见 mcp/schema.py）。
+    default: object = None
+    enum: tuple = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, "enum", tuple(self.enum or ()))
 
     def as_dict(self):
-        return {"name": self.name, "type": self.type,
-                "required": self.required, "doc": self.doc}
+        d = {"name": self.name, "type": self.type,
+             "required": self.required, "doc": self.doc}
+        if self.default is not None:
+            d["default"] = self.default
+        if self.enum:
+            d["enum"] = list(self.enum)
+        return d
 
 
 @dataclass(frozen=True)
@@ -470,12 +482,23 @@ class Registry:
                                              device=dev.name)
 
         t0 = time.time()
+        # 组合型能力（flow.run 串行调别的能力）需要知道「这次调用用的是哪道闸门」。
+        # 只给显式声明 `accepts_call_gate = True` 的设备挂，且只在本次 invoke
+        # 期间有效、调完立刻还原——不是常驻状态，也不污染普通设备。
+        if getattr(dev, "accepts_call_gate", False):
+            prev_gate = getattr(dev, "_call_gate", None)
+            dev._call_gate = gate or self.gate
+        else:
+            prev_gate = None
         try:
             out = dev.invoke(cap_name, args)
         except Exception as e:
             return R.DeviceResult.error(cap_name, f"{type(e).__name__}: {e}",
                                         device=dev.name, ms=(time.time() - t0) * 1000,
                                         via=dev.via)
+        finally:
+            if getattr(dev, "accepts_call_gate", False):
+                dev._call_gate = prev_gate
         if isinstance(out, R.DeviceResult):
             out.cap = out.cap or cap_name
             out.device = out.device or dev.name

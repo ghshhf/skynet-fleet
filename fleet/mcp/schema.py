@@ -20,8 +20,20 @@
 """
 import re
 
+from ..core.result import CODES
+
 #: MCP 规范允许的工具名字符集。
 MCP_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+#: 多设备选址键：MCP 客户端用 `arguments.__device__` 指定落到哪台设备，
+#: 不传 = 注册表自动挑一台在线设备。以前它是未公开的魔法键，schema 里没有，
+#: 严格校验的客户端根本发不出去。
+DEVICE_KEY = "__device__"
+_DEVICE_PROP = {
+    "type": "string",
+    "description": "指定执行设备名（多设备选址）；不传 = 自动挑一台在线设备",
+}
+
 
 
 def to_mcp_name(cap_name):
@@ -48,22 +60,115 @@ def is_valid_mcp_name(name):
 # ---------------------------------------------------------------- 参数类型
 
 #: 本仓 Param.type → JSON Schema type。
-#: 本仓只有 str / int / bool 三种（catalog.py 里 58/37/11 个），
-#: json 留给以后；映射表里没有的类型一律当 string 处理并**不静默**——
-#: 真出现未知类型时，schema 里照原样写进 description，由人看。
+#: `any` 故意映射成 None（JSON Schema 里「任意」就是不写 type）。
+#: 映射表里没有的类型一律当 string 处理并**不静默**——真出现未知类型时，
+#: schema 里照原样写进 description，由人看。
 _JSON_TYPES = {
     "str": "string",
     "int": "integer",
     "float": "number",
     "bool": "boolean",
     "json": "object",
+    "dict": "object",
+    "list": "array",
+    "any": None,
 }
+
+#: 描述里写着的默认值/枚举（550 个参数的老习惯）。这里只认**能落地**的形状：
+#: 数字、true/false、开/关、短 ASCII 字面量，以及 `A（默认）/ B / C` 这类枚举。
+#: 认不出来的（「默认今天」「默认同目录加…」）就不写 default——宁缺毋假。
+_TOK = r"[A-Za-z0-9_*#][A-Za-z0-9_.+\-*#]*"
+_SEP = r"[|/｜]"
+_TRUE_WORDS = ("true", "开", "带", "要", "给", "跟", "有", "算", "改", "传",
+               "深底", "保留", "递归", "同步")
+_FALSE_WORDS = ("false", "不开", "不带", "不要", "不给", "不跟", "不算", "不改",
+                "不传", "关", "浅底", "不保留", "不递归", "异步")
+
+
+def _doc_default(param):
+    """从 doc 里抽出**写得明确**的默认值；抽不出返回 None。"""
+    doc = param.doc or ""
+    if "默认" not in doc:
+        return None
+    t = param.type
+    if t == "bool":
+        m = re.search(r"默认\s*[（(]?\s*(%s)" % "|".join(
+            sorted(_TRUE_WORDS + _FALSE_WORDS, key=len, reverse=True)),
+            doc, re.IGNORECASE)
+        if not m:
+            return None
+        return m.group(1).lower() in _TRUE_WORDS
+    if t in ("int", "float", "json"):
+        m = re.search(r"默认\s*[（(]?\s*(-?\d+(?:\.\d+)?)\s*([kKmM])?", doc)
+        if not m:
+            return None
+        v = float(m.group(1)) * {"k": 1024, "m": 1024 * 1024}.get(
+            (m.group(2) or "").lower(), 1)
+        return int(v) if t == "int" else v
+    # str / list / dict：先看「X（默认）」，再看「默认 X」
+    m = re.search(r"(%s)\s*[（(]\s*默认" % _TOK, doc)
+    if m:
+        return m.group(1)
+    m = re.search(r"默认\s*[（(]?\s*(%s)" % _TOK, doc)
+    return m.group(1) if m else None
+
+
+def _doc_enum(param, default):
+    """从 doc 里抽出枚举：只认 `A（默认）/ B / C`、`A/B/C，默认 B`、`A|B（默认 A）`。"""
+    if param.type != "str":
+        return ()
+    doc = param.doc or ""
+    if not doc:
+        return ()
+    groups = []
+    # ① X（默认）/ Y / Z
+    m = re.search(r"(%s)\s*[（(]\s*默认[^）)]*[）)]\s*"
+                  r"((?:%s\s*%s\s*)+)" % (_TOK, _SEP, _TOK), doc)
+    if m:
+        groups = [m.group(1)] + re.findall(_TOK, m.group(2))
+    # ② A/B/C，默认 X
+    if not groups:
+        m = re.search(r"((?:%s\s*%s\s*)+%s)\s*[，,]\s*默认\s*(%s)"
+                      % (_TOK, _SEP, _TOK, _TOK), doc)
+        if m:
+            groups = re.findall(_TOK, m.group(1))
+    # ③ A|B|C（默认 X）
+    if not groups:
+        m = re.search(r"((?:%s\s*%s\s*)+%s)\s*[（(]\s*默认\s*(%s)"
+                      % (_TOK, _SEP, _TOK, _TOK), doc)
+        if m:
+            groups = re.findall(_TOK, m.group(1))
+    seen = []
+    for g in groups:
+        if g not in seen:
+            seen.append(g)
+    if len(seen) < 2 or len(seen) > 24:
+        return ()
+    if default is not None and default not in seen:
+        return ()
+    return tuple(seen)
+
+
+def _param_contract(param):
+    """Param → (default, enum)。显式字段优先，缺的才从描述里补。"""
+    default = param.default
+    enum = tuple(param.enum or ())
+    if default is None:
+        default = _doc_default(param)
+    if not enum:
+        enum = _doc_enum(param, default)
+    return default, enum
 
 
 def _param_schema(param):
     """一个 Param → JSON Schema property。"""
     jt = _JSON_TYPES.get(param.type, "string")
-    prop = {"type": jt}
+    prop = {"type": jt} if jt else {}
+    default, enum = _param_contract(param)
+    if enum:
+        prop["enum"] = list(enum)
+    if default is not None:
+        prop["default"] = default
     if param.doc:
         prop["description"] = param.doc
     if param.type not in _JSON_TYPES:
@@ -77,11 +182,12 @@ def input_schema(cap):
     """一条 Capability → MCP 的 `inputSchema`。
 
     形状按规范：`{"type":"object", "properties":{...}, "required":[...]}`。
-    无参数时给 `{"type":"object", "properties":{}, "additionalProperties":false}`
-    ——规范明确推荐这样写（"accepts only empty objects"），比空 properties 松的
-    `{"type":"object"}` 更安全：外来客户端传了没定义的参数会被拒。
+    `__device__` 永远公开——它是多设备选址键，不是隐藏魔法。
+    不再写 `additionalProperties: false`：67 条无参能力因此发不出去过
+    （严格校验的客户端连 `__device__` 都当多余键），未知键由
+    `toolschema.validate_args` 在入口处统一丢弃并回话。
     """
-    props = {}
+    props = {DEVICE_KEY: dict(_DEVICE_PROP)}
     required = []
     for p in cap.params:
         props[p.name] = _param_schema(p)
@@ -90,9 +196,32 @@ def input_schema(cap):
     schema = {"type": "object", "properties": props}
     if required:
         schema["required"] = required
-    else:
-        schema["additionalProperties"] = False
     return schema
+
+
+# ---------------------------------------------------------------- 输出契约
+
+#: 所有工具共用的输出 schema：就是 `DeviceResult.as_dict()` 那套字段，
+#: 外加 `retryable`（调用方不用再背一遍哪些 code 值得重试）。
+OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean", "description": "这次调用成没成"},
+        "cap": {"type": "string", "description": "本仓能力名"},
+        "device": {"type": "string", "description": "实际执行设备"},
+        "code": {"type": "string", "enum": list(CODES),
+                 "description": "ok/unavailable/denied/timeout/unsupported/error"},
+        "data": {"type": "object", "description": "能力自己的载荷"},
+        "err": {"type": "string", "description": "失败原因（成功时为空）"},
+        "ms": {"type": "number", "description": "执行耗时毫秒"},
+        "side_effect": {"type": "boolean", "description": "是否改变了外部世界"},
+        "retryable": {"type": "boolean", "description": "是否值得重试"},
+        "via": {"type": "string", "description": "经什么通道达成"},
+    },
+    "required": ["ok", "cap", "code"],
+    "additionalProperties": True,
+}
+
 
 
 # ---------------------------------------------------------------- 工具构造
@@ -127,6 +256,8 @@ def tool_for(cap, include_unsafe=False, owners=None):
         "title": cap.title or cap.name,
         "description": desc,
         "inputSchema": input_schema(cap),
+        # 输出契约与返回值同源：structuredContent 就是 DeviceResult.as_dict()。
+        "outputSchema": dict(OUTPUT_SCHEMA),
         "annotations": {
             # 只读口 ⇒ 模型调它不会改变外部世界。
             "readOnlyHint": not (cap.side_effect or cap.destructive),
@@ -220,11 +351,52 @@ def _selftest():
     assert s["properties"]["flag"]["type"] == "boolean"
     assert s["required"] == ["text"]
     assert "additionalProperties" not in s
+    # 多设备选址键必须公开（以前是未公开的魔法键）
+    assert s["properties"][DEVICE_KEY]["type"] == "string"
 
-    # 无参数的能力 ⇒ additionalProperties: false
+    # 无参数的能力不能再写 additionalProperties: false（严格客户端发不出 __device__）
     cap2 = Capability("demo.now", "现在几点")
     s2 = input_schema(cap2)
-    assert s2.get("additionalProperties") is False
+    assert "additionalProperties" not in s2
+    assert DEVICE_KEY in s2["properties"]
+
+    # list / dict / any 是合法类型，不能再被当 string
+    cap_t = Capability("demo.types", "类型",
+                       params=(Param("paths", "list"), Param("headers", "dict"),
+                               Param("raw", "any")))
+    st = input_schema(cap_t)["properties"]
+    assert st["paths"]["type"] == "array"
+    assert st["headers"]["type"] == "object"
+    assert "type" not in st["raw"]
+
+    # 描述里写明的默认值/枚举要进 schema
+    cap_d = Capability("demo.def", "默认值",
+                       params=(Param("n", "int", doc="秒，默认 25"),
+                               Param("flag", "bool", doc="保留，默认 false"),
+                               Param("mode", "str",
+                                     doc="structured（默认）/ describe"),
+                               Param("fmt", "str",
+                                     doc="mp3/wav/flac，默认 mp3")))
+    sd = input_schema(cap_d)["properties"]
+    assert sd["n"]["default"] == 25
+    assert sd["flag"]["default"] is False
+    assert sd["mode"]["default"] == "structured"
+    assert sd["mode"]["enum"] == ["structured", "describe"]
+    assert sd["fmt"]["default"] == "mp3", sd["fmt"]
+    assert sd["fmt"]["enum"] == ["mp3", "wav", "flac"], sd["fmt"]
+
+    # 显式 Param.default / enum 压过描述
+    cap_e = Capability("demo.exp", "显式",
+                       params=(Param("x", "int", doc="默认 1", default=2),
+                               Param("y", "str", enum=("a", "b"))))
+    se = input_schema(cap_e)["properties"]
+    assert se["x"]["default"] == 2
+    assert se["y"]["enum"] == ["a", "b"]
+
+    # 输出契约与 DeviceResult.as_dict() 同源
+    t_echo = tool_for(cap)
+    assert t_echo["outputSchema"]["properties"]["retryable"]["type"] == "boolean"
+    assert "code" in t_echo["outputSchema"]["properties"]
 
     # 副作用能力默认不导出
     cap3 = Capability("demo.kill", "删东西", side_effect=True, destructive=True)
