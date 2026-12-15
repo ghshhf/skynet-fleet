@@ -645,17 +645,19 @@ fn meter_body(
         host: String,
         ip: String,
         bytes: std::sync::atomic::AtomicU64,
-        /// 数据窗起点 = **第一个数据字节**到达的时刻。
-        first_frame: std::sync::Mutex<Option<std::time::Instant>>,
+        /// 首数据帧到没到。看门狗只问有无、不问时刻，所以一个原子布尔就够——
+        /// 原来 Mutex<Option<Instant>> 让每个数据帧都拿一次锁，Instant 却从未被读。
+        first_frame: std::sync::atomic::AtomicBool,
     }
     impl WatchInner {
         fn on_frame(&self, n: usize) {
-            let n = n as u64;
-            self.bytes
-                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            let mut g = self.first_frame.lock().unwrap();
-            if g.is_none() {
-                *g = Some(std::time::Instant::now());
+            // 旧值为 0 ⇒ 这是第一个数据帧：顺带置标记，其余帧只付一次原子加
+            if self.bytes
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                self.first_frame
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -667,7 +669,7 @@ fn meter_body(
         host: host.to_string(),
         ip: ip.to_string(),
         bytes: std::sync::atomic::AtomicU64::new(0),
-        first_frame: std::sync::Mutex::new(None),
+        first_frame: std::sync::atomic::AtomicBool::new(false),
     });
     // 黑洞看门狗：30s 而非更短（8s 会把 20~80s 的慢渲染误判）；持 Weak 引用，体结束即静默退出；判黑只标记不杀在途请求，杀连接只会把部分数据变断流。
     if !no_body {
@@ -681,7 +683,7 @@ fn meter_body(
             let Some(w) = w.upgrade() else {
                 return;
             };
-            if w.first_frame.lock().unwrap().is_some() {
+            if w.first_frame.load(std::sync::atomic::Ordering::Relaxed) {
                 return; // 数据来了：不是黑洞，不用做什么
             }
             let bytes = w.bytes.load(std::sync::atomic::Ordering::Relaxed);

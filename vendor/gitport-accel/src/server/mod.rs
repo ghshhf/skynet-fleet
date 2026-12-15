@@ -304,9 +304,11 @@ async fn reject(client: &mut TcpStream, log: &LogFn, host: &str, why: &str) {
 async fn read_head(client: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 8192];
+    // 只扫新增段 + 3 字节回看（\r\n\r\n 可能跨块）：原来每轮全量重扫累积 buf
+    let mut scanned = 0usize;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(HEAD_TIMEOUT_SECS);
     loop {
-        if buf.len() >= 65536 || find_head_end(&buf).is_some() {
+        if buf.len() >= 65536 || find_head_end(&buf[scanned..]).is_some() {
             break;
         }
         let read = tokio::time::timeout_at(deadline, client.read(&mut chunk)).await;
@@ -334,6 +336,7 @@ async fn read_head(client: &mut TcpStream) -> std::io::Result<Vec<u8>> {
                 n
             }
         };
+        scanned = buf.len().saturating_sub(3);
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)

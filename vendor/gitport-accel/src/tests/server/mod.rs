@@ -461,3 +461,25 @@ async fn tunnel_hello_split_relays_all_bytes() {
     .unwrap();
     assert_eq!(received, payload, "分片不得丢改字节");
 }
+
+/// read_head 增量扫描回归：\r\n\r\n 跨两个 TCP 段仍须认得（扫描偏移回看 3 字节）。
+#[tokio::test]
+async fn read_head_finds_terminator_across_chunks() {
+    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let writer = tokio::spawn(async move {
+        let (mut sock, _) = ln.accept().await.unwrap();
+        // 首段止于 "\r\n\r"，次段以 "\n" 开头：结束符骑在段边界上
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: github.com\r\n\r")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        sock.write_all(b"\nX-Extra: 1\r\n\r\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = read_head(&mut client).await.unwrap();
+    assert_eq!(find_head_end(&head), Some(32), "跨块结束符没认出来");
+    assert!(head.starts_with(b"GET / HTTP/1.1\r\n"));
+    writer.await.unwrap();
+}
