@@ -52,7 +52,7 @@ class _Fake(BaseDevice):
 
 
 def _fake_reg():
-    reg = Registry(gate=lambda *a: (True, ""))
+    reg = Registry(path="", ttl=0)
     reg.register_all([Capability("fake.ping", "假探测"), Capability("fake.echo", "假回显")])
     reg.add(_Fake("fake:one"))
     reg.add(_Fake("fake:two"))
