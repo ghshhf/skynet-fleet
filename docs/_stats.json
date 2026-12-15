@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-12-13 15:58:08",
-  "gates_registered": 186,
+  "generated_at": "2026-12-15 20:16:12",
+  "gates_registered": 184,
   "eval_files": 101,
   "orphan_evals": [],
   "retired_refs": [],
   "doc_md": 4,
-  "app_build": "0.1.70-proto",
+  "app_build": "0.1.74-proto",
   "runtime_declared": [
     {
       "cap": "fleet.memory.sync",
@@ -36,21 +36,21 @@
       "by": "remote_phone"
     }
   ],
-  "capabilities_declared": 516,
-  "capabilities_owned": 509,
+  "capabilities_declared": 510,
+  "capabilities_owned": 503,
   "capabilities_live": null,
   "capabilities_gated": 248,
   "devices": 65,
   "devices_live": null,
   "domains": {
     "phone": {
-      "declared": 30,
-      "owned": 30,
+      "declared": 29,
+      "owned": 29,
       "gated": 14
     },
     "re": {
-      "declared": 19,
-      "owned": 19,
+      "declared": 18,
+      "owned": 18,
       "gated": 7
     },
     "pcctl": {
@@ -313,11 +313,6 @@
       "owned": 3,
       "gated": 3
     },
-    "ir": {
-      "declared": 3,
-      "owned": 3,
-      "gated": 0
-    },
     "life": {
       "declared": 3,
       "owned": 3,
@@ -327,11 +322,6 @@
       "declared": 3,
       "owned": 3,
       "gated": 0
-    },
-    "parse": {
-      "declared": 3,
-      "owned": 3,
-      "gated": 1
     },
     "mqtt": {
       "declared": 3,
@@ -384,6 +374,11 @@
       "gated": 0
     },
     "download": {
+      "declared": 2,
+      "owned": 2,
+      "gated": 1
+    },
+    "parse": {
       "declared": 2,
       "owned": 2,
       "gated": 1
