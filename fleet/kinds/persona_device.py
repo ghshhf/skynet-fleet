@@ -16,8 +16,8 @@ ElecKoi 在 TS 侧把这四件事都解了（MVU 变量 + 事务提交 + 世界�
 🔴 边界：
   - **不跑 LLM**。这一台只负责「上下文怎么拼、状态怎么变」，生成还是走 llm 设备。
   - **不执行 JS/EJS**。卡里需要跑 JS 的部分（EJS 模板、Zod schema）显式标记不支持。
-  - **状态写在 `var/persona_states/`**，是可重建的运行态，不走审批闸门。
-    改 `cards/`（她是谁）才走闸门——这个边界跟 card_store 一致。
+  - **状态写在 `var/persona_states/`**，是可重建的运行态。
+    改 `cards/`（她是谁）才写真卡片文件——这个边界跟 card_store 一致。
 """
 import json
 import os
@@ -642,5 +642,5 @@ class PersonaDevice(BaseDevice):
             "state_keys": len((st.data.get("stat_data") if st else {}) or {}),
             "card": card,
             "state": st.to_dict() if st else None,
-            "hint": "要真入库就交给 card.ingest（那一步过审批闸门）；本能力只解析校验",
+            "hint": "要真入库就交给 card.ingest（会写 cards/）；本能力只解析校验",
         })

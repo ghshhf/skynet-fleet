@@ -103,8 +103,8 @@ def _pack_dir(name):
 
 # 手机 agent（fleet-node / 8770）暴露的执行类能力，经本桥接进 catalog。
 # 命名对齐 agent 本地协议名 + phone. 前缀；短信/通话类（无 SIM）不接。
-# 这些能力在 catalog 里不标 side_effect/approval —— 主人开完全权限，执行提权到最高，
-# 平台 fail-closed 默认拒绝不适用于此节点。
+# 这些能力在 catalog 里不标 side_effect/destructive —— 主人开完全权限，执行提权到最高，
+# 平台不做二次拦截。短信/通话类（无 SIM）不接。
 _AGENT_CAPS = (
     "phone.exec",            # ← agent: shell.exec
     "phone.fs.read",         # ← agent: fs.read

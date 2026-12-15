@@ -204,3 +204,6 @@ _*.log
 # 第三方源码快照：只读参考，不入库
 vendor/termux-app-master/
 vendor/termux-app.zip
+
+# 编辑器自动生成的 MCP schema 缓存（Trae 等），不是源码
+.trae/

@@ -77,11 +77,10 @@ class Executor:
     宁可没证据，也不许假装有证据。
     """
 
-    def __init__(self, reg, journal=None, actor="fleet", gate=None):
+    def __init__(self, reg, journal=None, actor="fleet"):
         self.reg = reg
         self.journal = journal
         self.actor = actor
-        self.gate = gate
 
     # ---------- trace ----------
 
@@ -100,24 +99,20 @@ class Executor:
 
     # ---------- 调用 ----------
 
-    def call(self, cap, device="", args=None, trace=None, gate=None):
+    def call(self, cap, device="", args=None, trace=None):
         """调一次能力，前后写流水。返回原始 `DeviceResult`（调用方拿到的还是它）。
 
         刻意**不**改调用语义：失败仍旧返回失败的 DeviceResult，
         由上层决定重试还是换设备——本模块只负责留痕，不负责决策。
-
-        `gate` 不传就用构造时那个（闸门决定「要不要人点确认」，与留痕无关，
-        但必须原样传下去，否则副作用能力的审批语义会变）。
         """
         args = dict(args or {})
         trace = trace or self.new_trace()
-        gate = self.gate if gate is None else gate
 
         # 1) 能力名不存在：这是调用方的错，也得留痕（不然这一次的 trace 会缺一段）
         if self.reg.capability(cap) is None:
             self._write(cap, trace, ok=False, body="能力不存在：%s" % cap,
                         code="unsupported")
-            return self.reg.call(cap, device, args, gate=gate)
+            return self.reg.call(cap, device, args)
 
         # 2) 开始
         self._write(cap, trace, ok=False,
@@ -127,7 +122,7 @@ class Executor:
 
         # 3) 真的调
         t0 = time.time()
-        r = self.reg.call(cap, device, args, gate=gate)
+        r = self.reg.call(cap, device, args)
         ms = (time.time() - t0) * 1000.0
 
         # 4) 结果

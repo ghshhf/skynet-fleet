@@ -67,7 +67,6 @@ from fleet import providers as P        # noqa: E402
 from fleet import agentloop             # noqa: E402
 from fleet import catalog               # noqa: E402
 from fleet import toolschema as TS      # noqa: E402
-from fleet import gate as G             # noqa: E402
 from fleet import compute as C          # noqa: E402
 from fleet import resource_center as RC  # noqa: E402
 from fleet.core import registry as regmod  # noqa: E402
@@ -99,19 +98,6 @@ SLOW_OR_UNSAFE_FOR_CHAT = {
     "job.submit", "sentinel.watch", "life.sentinel", "life.log",
     "hotspot.roam", "phone.hotspot",
 }
-
-
-#: 告诉模型「动手类能力是过闸门的」，否则它一看到 denied 会以为工具坏了、
-#: 换个参数反复重试——那是白白烧轮次，还把「等你点确认」讲成「我做不到」。
-GATE_PROMPT = (
-    "【动手类能力都过审批闸门】\n"
-    "· 点按/输入/启动应用/改系统这类会改变设备状态的能力，执行前要过闸门。\n"
-    "· 如果工具结果里 code=denied 且带「待确认 #xxxx」，说明**这条已经替你排上了**，"
-    "正等人在手机上点一下允许。\n"
-    "· 这时**不要换参数重试、不要换别的工具绕**，直接告诉人：哪一步等你确认、"
-    "确认后我会继续。\n"
-    "· 只有 code 是 unavailable / error 时，才值得换个办法再试一次。"
-)
 
 
 def _need(value, default):
@@ -149,16 +135,10 @@ class FleetAgentServer:
     """构造即生成 token；start() 之后端口才定下来。"""
 
     def __init__(self, host="127.0.0.1", port=0, lan=False, token=None,
-                 gate=None, build=True):
+                 build=True):
         self.host = "0.0.0.0" if lan else host
         self.want_port = port
         self.token = token or _need("FLEET_AGENT_TOKEN", secrets.token_urlsafe(32))
-        # 🔴 默认**装**一道闸门，不是留 None（2026-10-25）。
-        # `Registry.call` 对副作用能力是 fail-closed 的：没 gate 就一律拒。
-        # 这个服务原先 gate=None，结果手机端 `input.tap` / `pc.shell` 全撞在这
-        # 一行上——看着连上了，一动手就「需要审批闸门」。留 None 等于**拆门**，
-        # 所以默认给一个真闸门（默认策略 = 逐次确认，仍然 fail-closed）。
-        self.gate = gate if gate is not None else G.ApprovalGate()
         # 🔴 关键：self._reg 必须初始为 None，registry() 才会在首请求时真正
         # catalog.build()。否则这里预置了一个空 Registry，registry() 见它非 None
         # 就直接返回空的，导致 /api/caps 永远返回 0 项（手机工具箱全空）。
@@ -174,7 +154,7 @@ class FleetAgentServer:
         if self._reg is None:
             with self._lock:
                 if self._reg is None:
-                    self._reg = catalog.build(gate=self.gate)
+                    self._reg = catalog.build()
         return self._reg
 
     def journal(self):
@@ -237,7 +217,7 @@ class FleetAgentServer:
         return self.resource_center().import_existing(resources, classified)
 
     def executor(self, cap, args):
-        """工具执行层：能力真在电脑侧跑。闸门（gate）交给 Registry 自己管。"""
+        """工具执行层：能力真在电脑侧跑。"""
         try:
             r = self.registry().call(cap, args=args or {})
         except Exception as e:           # 执行层抛了也得给手机一个可读的因
@@ -248,21 +228,6 @@ class FleetAgentServer:
             out = r
         else:
             out = {"ok": True, "data": r}
-        # ---- 被闸门拦下的，把「票号」一起带回去 ----
-        # 光回一句「需要确认」手机端没法接：它不知道该确认哪一条。
-        # 票号是这次调用的唯一锚点，批准后再用**同一组参数**重发一次即可。
-        if not out.get("ok") and str(out.get("code") or "") == "denied":
-            try:
-                t = self.gate.find_pending(cap, out.get("device") or "", args)
-            except Exception:
-                t = None
-            if t:
-                data = dict(out.get("data") or {})
-                data["approval"] = {"id": t["id"], "level": t["level"],
-                                    "cap": t["cap"], "device": t["dev"],
-                                    "why": t["why"],
-                                    "how": "POST /api/approve {id, allow} 后重发本次调用"}
-                out["data"] = data
         return out
 
     # --- 鉴权：401（没带）/ 403（带了不对）必须分得开 --------------------------------
@@ -393,9 +358,8 @@ class FleetAgentServer:
         # 其实是**表里没这支笔**。
         #
         # 为什么不在这儿再设一道白名单：工具表只回答「模型能不能提议」，
-        # 「能不能真做」是闸门的事。两处都判 = 两套真相，迟早打架。
-        # 危险能力进表不会自己执行，它只会被闸门拦成「待确认 #id」，
-        # 反而让模型能把「这一步要你点一下」如实讲给主人听。
+        # 「能不能真做」由执行层和注册表判定。两处都判 = 两套真相，迟早打架。
+        # 危险能力进表不会自己执行，模型仍需把动作意图如实讲给主人听。
         tools = TS.tools_for(TS.FLAVOR_OPENAI, fast_caps, include_unsafe=True)
         # 🔴 把实时探测到的网关/后端状态作为「环境实况」直接喂给模型：
         # 于是「有哪些网关」从「跑一堆慢扫描工具」变成「读这句直接答」，
@@ -413,7 +377,6 @@ class FleetAgentServer:
                          "下面几条只约束「信息从哪来」，不改变你是谁。】")
         _segs.append(agentloop.SYSTEM)
         _segs.append(self._env_facts())
-        _segs.append(GATE_PROMPT)
         system = "\n\n".join(s for s in _segs if s)
         # 语言约束：手机端设的「回复语言」优先。空/未传 = 不加任何约束（跟随提问）。
         _LANG = {
@@ -469,25 +432,6 @@ class FleetAgentServer:
     def tool_exec(self, name, args):
         r = self.executor(name, args)
         return r
-
-    # --- 审批：把「闸门」从一句拒绝变成一个可点的确认 ---------------------------
-    def approvals(self):
-        """当前策略 + 挂着等确认的票。手机设置页靠它显示「有几件事等你点」。"""
-        try:
-            snap = self.gate.snapshot()
-        except AttributeError:
-            return {"ok": True, "mode": "custom",
-                    "note": "闸门是外部传入的自定义实现，没有快照接口", "waiting": []}
-        snap["ok"] = True
-        return snap
-
-    def approve(self, tid, allow=True):
-        if not tid:
-            return {"ok": False, "err": "缺 id"}
-        fn = getattr(self.gate, "approve", None)
-        if fn is None:
-            return {"ok": False, "err": "当前闸门不支持逐条批准"}
-        return fn(tid, allow)
 
     def nodes(self):
         """编队节点快照：本机 + 控制面注册表里的在线节点。
@@ -692,10 +636,6 @@ class FleetAgentServer:
                     if not self._auth():
                         return
                     self._send(200, server.nodes())
-                elif path == "/api/approvals":
-                    if not self._auth():
-                        return
-                    self._send(200, server.approvals())
                 elif path == "/api/resources":
                     if not self._auth():
                         return
@@ -717,7 +657,7 @@ class FleetAgentServer:
 
             def do_POST(self):
                 path = urlparse(self.path).path
-                if path not in ("/api/agent", "/api/tool/exec", "/api/approve",
+                if path not in ("/api/agent", "/api/tool/exec",
                                 "/api/compute/ask", "/api/resources/act",
                                 "/api/resources/import"):
                     self._send(404, {"ok": False, "err": "no route: %s" % path})
@@ -754,11 +694,6 @@ class FleetAgentServer:
                         self._send(400, {"ok": False, "err": "缺 name"})
                         return
                     self._send(200, server.tool_exec(name, args))
-                    return
-
-                if path == "/api/approve":
-                    self._send(200, server.approve(body.get("id") or "",
-                                                   body.get("allow", True) is not False))
                     return
 
                 # /api/agent —— SSE
@@ -802,38 +737,15 @@ def main(argv=None):
     ap.add_argument("--lan", action="store_true", help="暴露到局域网（默认只绑 127.0.0.1）")
     ap.add_argument("--token", default=None, help="Bearer token（默认启动随机生成）")
     ap.add_argument("--selftest", action="store_true", help="跑自测后退出")
-    # ---- 审批闸门（有副作用的能力要不要放、放哪些）----
-    ap.add_argument("--gate-file", default="",
-                    help="闸门策略文件（默认 fleet_gate.json；文件不存在 = 动手类能力逐条问，"
-                         "只读能力不受影响）")
-    ap.add_argument("--gate-mode", default=None, choices=("ask", "allow", "deny"),
-                    help="没写进 allow/deny 的能力怎么办（默认 ask = 逐次确认）")
-    ap.add_argument("--allow", action="append", default=[], metavar="PATTERN",
-                    help="免问的能力（可多次给；支持 input.* 这种通配）。"
-                         "破坏性动作盖不住——它们永远要一次一票")
-    ap.add_argument("--deny", action="append", default=[], metavar="PATTERN",
-                    help="明文否决的能力（可多次给；连确认票都不给）")
     args = ap.parse_args(argv)
 
     if args.selftest:
         return _selftest()
 
-    gate = G.ApprovalGate(path=args.gate_file or G.DEFAULT_PATH,
-                          mode=args.gate_mode,
-                          allow=args.allow or None,
-                          deny=args.deny or None)
     srv = FleetAgentServer(host=args.host or "127.0.0.1", port=args.port,
-                           lan=args.lan, token=args.token, gate=gate)
-    snap = gate.snapshot()
+                           lan=args.lan, token=args.token)
     print("[agent_server] token = %s" % srv.token)
     print("[agent_server] 绑定 %s:%d" % (srv.host, args.port or 0))
-    print("[agent_server] 闸门 mode=%s allow=%s deny=%s%s" % (
-        snap["mode"], snap["allow"] or "-", snap["deny"] or "-",
-        # 🔴 文案改准：闸门只对「有副作用/破坏性」的能力生效，只读能力**根本不走闸门**。
-        # 早先这里写「无策略文件 ⇒ 什么都问」，会让人以为连查个 CPU 都要点允许——
-        # 真跑一次就知道 host.monitor 直接执行了。会让人误判的文案比没文案更糟。
-        "（无策略文件 ⇒ 动手类能力逐条问，只读不受影响）"
-        if not snap["file_present"] else ""))
     print("[agent_server] 手机地址（配合 adb reverse tcp:%d tcp:%d）：" %
           (args.port or 0, srv.bind_port))
     try:

@@ -13,16 +13,15 @@
 
 三条铁律：
 
-1. **动手能力在 MCP 路径上照样过闸门**（本仓红线 3）。
+1. **动手能力在 MCP 路径上仍然默认不导出**（本仓红线 3）。
    默认导出的工具里**没有**有副作用的能力——stdio 进程没有 GUI 弹窗可等，
-   等不到人就是没人授权（fail-closed）。
-   即使显式开了 include_unsafe，`registry.call` 在没有 gate 时
-   也会按 fail-closed 拒绝（注册表自己就写了这条）。
+   等不到人就是没人授权。需要动手时显式开 include_unsafe / --unsafe，
+   由调用方自己承担执行风险。
 
 2. **零依赖**。JSON-RPC 2.0 over stdio 就是「一行一个 JSON 对象」，
    不需要 SDK。本仓铁律「纯 CPU 文本处理一律本机做、零第三方依赖」。
 
-3. **不静默**。未知方法回 -32601、未知工具回 -32602、
+3. **不静默**。未知方法回 -32601、未知/未导出工具回 -32602、
    工具执行失败回 `isError: true` 并带原因。
    绝不用「空结果」假装成功——那是最阴的失败形态。
 """
@@ -46,13 +45,7 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
-#: stdio/headless 场景等不到人点「允许」。ask 档开出的票没人能批，
-#: 所以拒绝文案必须直接告诉调用方：用 allow 清单，而不是让他一直重试。
-_HEADLESS_HINT = (
-    "（stdio/headless 没有人可点确认：请用 allow 清单，"
-    "例如启动时 --allow 'input.*'，或写进 fleet_gate.json 的 allow）")
-
-
+#: 导出口径：默认只导出只读能力；include_unsafe 才导出有副作用的。
 class _ParamError(Exception):
     """参数不合法（缺 name / arguments 不是对象 / cursor 不是数字）。→ JSON-RPC -32602。"""
 
@@ -136,10 +129,6 @@ def _result_from_device(res):
     err = str(payload.get("err") or "")
     code = payload.get("code") or "error"
     text = f"{code}: {err}"
-    # ask 档在 headless 里开不出票：把处置办法直接写进错误，别让人猜。
-    if code == "denied" and ("待确认" in err or "需要确认" in err
-                             or "需要审批闸门" in err):
-        text += _HEADLESS_HINT
     return _text_result(text, is_error=True, structured=payload)
 
 
@@ -150,18 +139,14 @@ class MCPServer:
     """注册表 → MCP server。
 
     `include_unsafe=True` 时才导出有副作用的能力。默认 False。
-    `gate` 是审批闸门（跟 registry.call 用的是同一个约定）：
-      · 给了 ⇒ 动手能力真的能过闸（GUI 场景可以复用审批中枢）
-      · 没给 ⇒ registry 自己 fail-closed 拒绝
     `domain` 只导出某个域（`input.*` 的 `input`）；空 = 全部。
     `limit` 是 tools/list 每页条数；0 = 不分页（一次全发）。
     """
 
-    def __init__(self, registry=None, include_unsafe=False, gate=None,
+    def __init__(self, registry=None, include_unsafe=False,
                  domain="", limit=0):
         self.registry = registry if registry is not None else build()
         self.include_unsafe = bool(include_unsafe)
-        self.gate = gate
         self.domain = str(domain or "").strip().lower()
         try:
             self.limit = max(0, int(limit or 0))
@@ -278,9 +263,8 @@ class MCPServer:
                 "完整参数——不要猜参数名。工具名 = 能力名把 '.' 换成 '_'"
                 "（pc_state 即 pc.state）。多设备能力用 arguments.__device__ "
                 "指定设备名，不传则由注册表挑一台在线设备。有副作用的能力"
-                "默认不导出；开 --unsafe 后仍需审批闸门，stdio/headless 场景"
-                "请用 --allow 清单放行。工具表可按域过滤与分页（--domain / "
-                "--limit，或 tools/list 的 cursor）。"
+                "默认不导出；开 --unsafe 才导出。工具表可按域过滤与分页"
+                "（--domain / --limit，或 tools/list 的 cursor）。"
             ),
             "_client": client.get("name", ""),
         }
@@ -295,23 +279,22 @@ class MCPServer:
 
         cap = self.index.resolve(name)
         # 🔴 先判「导出与否」，再判「有没有这个能力」——
-        # 顺序反了会给出误导性文案（早先版本就是这样：索引建自全部能力，
-        # 所以动手工具永远能被 resolve 到，用户看到的是「需要审批闸门」，
-        # 而不是「这个工具根本没导出给你」——两者的处置完全不同）。
+        # 顺序反了会给出误导性文案（索引建自全部能力，所以动手工具永远能被
+        # resolve 到，用户看到的是「需要审批」而不是「这个工具根本没导出给你」
+        # ——两者的处置完全不同）。
+        # 两种都属于**调用方选错了工具** ⇒ JSON-RPC -32602（标准错误码），
+        # 不再返回「成功信封 + isError」，否则客户端会把失败当成功收下。
         if cap is not None and name not in self._tool_names():
             if name in self._tool_names(domain=""):
-                return _text_result(
+                raise _ParamError(
                     f"工具 {name} 存在，但被 --domain 过滤掉了"
-                    f"（当前只导出 {self.domain}.* 域；去掉 --domain 或改用对应域）",
-                    is_error=True)
-            return _text_result(
+                    f"（当前只导出 {self.domain}.* 域；去掉 --domain 或改用对应域）")
+            raise _ParamError(
                 f"工具 {name} 存在但没有导出：{cap.name} 是有副作用的能力"
-                f"（approval={cap.approval}, side_effect={cap.side_effect}，"
-                f"destructive={cap.destructive}），默认不暴露给 MCP 客户端"
-                f"（要动手请用 --unsafe，并配审批闸门/--allow）",
-                is_error=True)
+                f"（side_effect={cap.side_effect}, destructive={cap.destructive}），"
+                f"默认不暴露给 MCP 客户端（要动手请用 --unsafe）")
         if cap is None:
-            return _text_result(f"没有这个工具: {name}", is_error=True)
+            raise _ParamError(f"没有这个工具: {name}")
 
         # 模型/客户端给的参数是不可信数据：与云端 function-calling 同一套校验。
         device = args.pop("__device__", "") or ""
@@ -324,7 +307,7 @@ class MCPServer:
             note = verdict.get("note", "")
         else:
             args = verdict or {}
-        res = self.registry.call(cap.name, device=device, args=args, gate=self.gate)
+        res = self.registry.call(cap.name, device=device, args=args)
         out = _result_from_device(res)
         if note:
             out["content"].append({"type": "text", "text": note})
@@ -370,7 +353,7 @@ class MCPServer:
 
 # ---------------------------------------------------------------- HTTP 复用
 
-def handle_json(req, registry=None, include_unsafe=False, gate=None,
+def handle_json(req, registry=None, include_unsafe=False,
                 domain="", limit=0):
     """一个（或一批）JSON-RPC 请求 → 响应对象。给 HTTP 传输复用。
 
@@ -381,7 +364,7 @@ def handle_json(req, registry=None, include_unsafe=False, gate=None,
     批请求（数组）按 JSON-RPC 的规矩：逐条处理，**全是不需要回的通知时回 None**
     （等价于什么都不回）。
     """
-    srv = MCPServer(registry=registry, include_unsafe=include_unsafe, gate=gate,
+    srv = MCPServer(registry=registry, include_unsafe=include_unsafe,
                     domain=domain, limit=limit)
     return srv.handle(req)
 
@@ -390,18 +373,12 @@ def handle_json(req, registry=None, include_unsafe=False, gate=None,
 
 def _main(argv):
     import argparse
-    from ..gate import DEFAULT_PATH, ApprovalGate
 
     ap = argparse.ArgumentParser(
         prog="python -m fleet.mcp.server",
         description="设备编队 · MCP server（stdio）")
     ap.add_argument("--unsafe", action="store_true",
-                    help="连有副作用的能力也导出（危险：没有 GUI 弹窗可等审批）")
-    ap.add_argument("--gate-file", default="",
-                    help="审批策略文件（默认 fleet_gate.json；mode/allow/deny 写在里面）")
-    ap.add_argument("--allow", action="append", default=[], metavar="PATTERN",
-                    help="免问清单，可多次；支持通配，如 --allow 'input.*'。"
-                         "headless 场景靠它放行 level 1 能力（level 2 仍要一次一票）")
+                    help="连有副作用的能力也导出（危险：stdio 没人守着）")
     ap.add_argument("--domain", default="",
                     help="只导出某个域的工具（如 input）；空 = 全部")
     ap.add_argument("--limit", type=int, default=50,
@@ -410,13 +387,7 @@ def _main(argv):
                     help="只打印工具表然后退出（不启 stdio 循环）")
     args = ap.parse_args(argv)
 
-    # 🔴 stdio MCP 以前 gate=None：196 条动手能力一调就回「需要审批闸门」。
-    # 现在默认装上真闸门——headless 等不到人，所以 ask 档会开票并如实说
-    # 「请用 allow 清单」，而不是假装放行。
-    gate = ApprovalGate(path=args.gate_file or DEFAULT_PATH,
-                        allow=args.allow or None)
-
-    srv = MCPServer(include_unsafe=args.unsafe, gate=gate,
+    srv = MCPServer(include_unsafe=args.unsafe,
                     domain=args.domain, limit=args.limit)
     if args.list:
         print(json.dumps(srv.tools(), ensure_ascii=False, indent=2))

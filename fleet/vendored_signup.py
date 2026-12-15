@@ -22,7 +22,7 @@
 --------
 1. 不猜站点规则，读不到就报 unknown。
 2. 不产生假成功：没 key 报 no_key，没余额报 no_balance。
-3. 花钱的能力（sms.buy / sms.finish）必须 `side_effect=True` 过审批闸门。
+3. 花钱的能力（sms.buy / sms.finish）标 `side_effect=True`。
 """
 from .core import Capability, Param
 

@@ -18,7 +18,6 @@ import os
 import sys
 
 from . import autostart as _autostart
-from .approval import ApprovalBroker
 from .server import FleetServer
 from .single import SingleInstance
 from .tray import Tray, data_dir
@@ -49,7 +48,7 @@ def _smoke():
         except Exception:
             pass
 
-    srv = FleetServer(port=0, approval=ApprovalBroker())
+    srv = FleetServer(port=0)
     port = srv.start()
     url = srv.page_url("light")
     token = url.split("#t=", 1)[1].split("&")[0]   # token 在片段里，抽出
@@ -136,10 +135,6 @@ def main(argv=None):
                   % ("（%s）" % inst.last_error if inst.last_error else ""), flush=True)
         return 0
 
-    # W2：注入审批中枢。有副作用的能力会被注册表拦在闸门上，挂起等主人在
-    # 弹窗里点确认。判定权始终在注册表层（要不要审批、几级、要不要双确认），
-    # 这里只是把「这次要问主人」这件事接上。
-    #
     # 组网三档，默认那档一个字节都不变：
     #   默认   → 随机端口 + 只绑 127.0.0.1（安全默认，双击即用）
     #   --link → 固定端口，仍只绑 127.0.0.1，靠 adb reverse 让手机从自己的
@@ -155,7 +150,7 @@ def main(argv=None):
 
     port = args.link_port if args.link else args.port
     host = "0.0.0.0" if args.lan else "127.0.0.1"
-    srv = FleetServer(port=port, host=host, approval=ApprovalBroker())
+    srv = FleetServer(port=port, host=host)
     port = srv.start()
     url = srv.page_url(args.theme)
     print(f"[fleet-gui] 本地服务已起：{srv.base_url}", flush=True)

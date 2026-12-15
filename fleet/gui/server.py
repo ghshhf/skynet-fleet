@@ -44,7 +44,6 @@ from ..catalog import build
 from .. import VERSION as FLEET_VERSION
 from .. import doctor as DOCTOR
 from .. import compute as COMPUTE
-from .approval import ApprovalBroker
 
 # 仓库根（fleet/gui/server.py → 上三级）。角色卡、人格状态这些平铺模块都在根下。
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -176,23 +175,7 @@ class Persona:
         return self._pc.build_system(card, state=self._state, extra=extra)
 
 
-# ------------------------------------------------------------------ 闸门
-
-def chat_gate(cap, dev, args, level):
-    """对话专用的闸门：只放行 ai.chat，且只到 level 1。
-
-    为什么对话要一个专门闸门：ai.chat 在 catalog 里是 side_effect=True
-    （会真的连后端、真的烧 token），按注册表的 fail-closed 纪律，
-    没有闸门时它一定被拒。而「用户在界面上敲了字点了发送」本身就是授权，
-    所以这里给一个**窄**闸门：只认 ai.chat 一项，别的能力一律拒。
-    真正的审批弹窗是 W2 的事，那时这里换成弹窗回调。
-    """
-    if cap.name == "ai.chat":
-        return True, ""
-    return False, f"对话通道只放行 ai.chat，不放行 {cap.name}"
-
-
-# ------------------------------------------------------------------ 服务
+# ------------------------------------------------------------------ HTTP 小工具
 
 def _hdrsafe(v):
     """把任意文本变成合法的 HTTP 头值。
@@ -253,18 +236,9 @@ def _fold_history(history, prompt, max_turns=6, max_chars=4000):
 class FleetServer:
     """本机 GUI 后端。构造即生成 token；start() 之后端口才定下来。"""
 
-    def __init__(self, registry=None, gate=None, persona=None, host="127.0.0.1",
-                 port=0, chat_gate_fn=chat_gate, approval=None,
-                 evidence_journal=None):
+    def __init__(self, registry=None, persona=None, host="127.0.0.1",
+                 port=0, evidence_journal=None):
         self.registry = registry if registry is not None else build()
-        # 闸门在服务端：/api/call 走它。默认 None —— 于是注册表按 fail-closed
-        # 拒绝一切有副作用的能力，答复里带明确原因（这是 W1 的真实状态，
-        # 不是兜底：审批弹窗还没做，就先不许动手）。
-        # W2 起：给了 approval（审批中枢）就改走它——注册表判定「要审批」时
-        # 把这次调用挂起，等主人在弹窗里点确认。判定权始终在注册表层。
-        self.gate = gate
-        self.approval = approval
-        self.chat_gate = chat_gate_fn
         self.persona = persona if persona is not None else Persona()
         # 默认每次启动现生成一枚，只活在内存里。手机端必须能改令牌就是为了这个：
         # 跨设备没法共享一个内存里的随机串。显式设 FLEET_GUI_TOKEN 才固定，
@@ -315,13 +289,11 @@ class FleetServer:
     def mcp_server(self):
         """编队能力 → MCP server（懒建、进程内单例）。
 
-        闸门给 `self.gate`：GUI 场景有审批中枢时，ask 档能力真的能过闸；
-        没有时注册表自己 fail-closed 拒绝——**默认不导出有副作用的能力**，
-        所以从手机侧最多只能「看」，动不了手。
+        默认不导出有副作用的能力，所以从手机侧最多只能「看」。
         """
         if self._mcp is None:
             from fleet.mcp.server import MCPServer
-            self._mcp = MCPServer(registry=self.registry, gate=self.gate)
+            self._mcp = MCPServer(registry=self.registry)
         return self._mcp
 
     # ---------------- 截图登记（W3 的屏幕预览）----------------
@@ -498,21 +470,9 @@ class FleetServer:
     def call(self, cap, args=None, device="", tag="", session=""):
         """走 registry.call。返回 DeviceResult 的字典形态。
 
-        闸门怎么来的（两种，互斥）：
-          · 给了 approval（审批中枢）→ 闸门就是它：注册表判定「这项要审批」时
-            把这次调用挂起，等主人在弹窗里点确认。判定权始终在注册表层，
-            UI 只能投「同意/不同意」这一票。
-          · 没给 approval → 用构造时传入的 gate；再没有就是 None，于是注册表
-            按 fail-closed 拒绝一切有副作用的能力，err 里写明原因。
-
-        `tag` / `session` 是**回显与归属**用的，不参与判定：
-          tag     —— UI 拿去把「这条待审批」认领回自己那次调用（客户端自己生成）。
-          session —— 归属哪个客户端会话；别的会话拿着同一个 request_id 回应会被拒。
+        `tag` / `session` 是回显与归属用的，不参与判定。
         """
-        gate = self.gate
-        if self.approval is not None:
-            gate = self.approval.gate_for(tag=tag, session=session)
-        r = self.executor.call(cap, device=device, args=args or {}, gate=gate)
+        r = self.executor.call(cap, device=device, args=args or {})
         self.calls.append({"cap": cap, "code": r.code, "ms": round(r.ms, 1),
                            "at": time.time()})
         return r.as_dict()
@@ -618,8 +578,7 @@ class FleetServer:
                 r = self.executor.call(
                     "ai.chat",
                     args={"prompt": prompt, "system": sys2,
-                          "backends": backends, "_on_line": _on_line},
-                    gate=self.chat_gate)
+                          "backends": backends, "_on_line": _on_line})
                 q.put({"type": "done", "result": r.as_dict()})
             except Exception as e:
                 q.put({"type": "error", "err": f"{type(e).__name__}: {e}"})
@@ -823,8 +782,6 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(self._memory())
         if path == "/api/roster":
             return self._json(self._roster())
-        if path == "/api/approvals":
-            return self._json(self._approvals())
         if path == "/api/host":
             return self._json(self._host_panel())
         if path == "/api/net":
@@ -910,8 +867,6 @@ class _Handler(BaseHTTPRequestHandler):
             return self._post_card_ingest(body)
         if path == "/api/audio/synth":
             return self._post_audio_synth(body)
-        if path == "/api/approval/respond":
-            return self._post_approval_respond(body)
         if path == "/api/memory/delete":
             return self._post_memory_delete(body)
         if path == "/api/skill/use":
@@ -976,13 +931,13 @@ class _Handler(BaseHTTPRequestHandler):
     # 域级能力靠 action 区分子动作，白名单必须把 action 一起钉死——否则远端传个
     # action 就能把「点击」变成别的动作，白名单等于没写。固定参数**强制覆盖**。
     REMOTE_CAPS = {
-        # 只读一档（approval=auto）：看不是改，不弹窗
+        # 只读一档：看不是改
         "screenshot": ("pcctl.screenshot", {}),
         "windows": ("pcctl.windows", {}),
         "sysinfo": ("pcctl.sysinfo", {}),
         "clipboard": ("pcctl.clipboard.read", {}),
         "procs": ("pcctl.proc.list", {}),
-        # 动手一档（approval=ask）：被控端审批弹窗不放行就 denied
+        # 动手一档：真点/真敲（需要会话令牌，白名单已钉死 action）
         "mouse": ("pcctl.mouse", {"action": "move"}),
         "click": ("pcctl.mouse", {"action": "click"}),
         "key": ("pcctl.input", {"action": "key"}),
@@ -1183,7 +1138,7 @@ class _Handler(BaseHTTPRequestHandler):
         reg = f.registry
         backends = []
         be_reason = ""
-        r = reg.call("ai.list", args={}, gate=f.gate)
+        r = reg.call("ai.list", args={})
         if r.ok:
             backends = [{"id": b.get("id"), "title": b.get("title"),
                          "protocol": b.get("protocol"), "model": b.get("model")}
@@ -1317,7 +1272,7 @@ class _Handler(BaseHTTPRequestHandler):
             phone["device"] = android_devs[0]["name"]
             phone["note"] = "手机不在线：%s" % (android_devs[0]["reason"] or "原因不明")
         else:
-            r = reg.call("state.read", args={}, gate=f.gate)
+            r = reg.call("state.read", args={})
             phone["device"] = next((d["name"] for d in android_devs if d["ok"]), "")
             if r.ok:
                 d = r.data or {}
@@ -1483,8 +1438,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---------------- 代码生成音频 ----------------
     #
-    # 🔴 合成是**副作用**（要写 WAV 文件）⇒ 走 registry.call ⇒ 会过审批闸门。
-    #    不许在这里直接调 audio_synth.synth 绕过闸门。
+    # 🔴 合成是**副作用**（要写 WAV 文件）⇒ 走 registry.call，
+    #    不许在这里直接调 audio_synth.synth 绕过设备层。
 
     def _audio_presets(self):
         """音频预设清单（只读）。
@@ -1800,22 +1755,6 @@ class _Handler(BaseHTTPRequestHandler):
             out["reason"] = active_reason
         return out
 
-    def _approvals(self):
-        """当前在等主人确认的清单（给 UI 显示「哪些能力在等审批」）。
-
-        没开审批中枢时也给答复（pending 为空），并说明为什么是空的——
-        不静默返回一个空数组让人以为「没人等审批」。
-        """
-        f = self.fleet
-        if f.approval is None:
-            return {"ok": True, "enabled": False, "count": 0, "pending": [],
-                    "reason": "这个服务没开审批中枢（没注入 approval），"
-                              "有副作用的能力一律被注册表拒成 denied"}
-        rows = f.approval.pending()
-        hist = f.approval.history()
-        return {"ok": True, "enabled": True, "count": len(rows), "pending": rows,
-                "history": hist, "reason": ""}
-
     # ---------------- W3 设备页（主机可视化）----------------
 
     def _net_panel(self, probe=False):
@@ -1827,9 +1766,8 @@ class _Handler(BaseHTTPRequestHandler):
 
         probe=True 会真的出网确认出口 IP（`?probe=1`），默认只读本地。
         """
-        gate = lambda *a: (True, "")     # 只读能力，不过闸门
         args = {"probe": True} if probe else {}
-        r = self.fleet.registry.call("net.status", args=args, gate=gate)
+        r = self.fleet.registry.call("net.status", args=args)
         return {"ok": r.ok, "err": r.err, "code": r.code, "ms": r.ms,
                 "data": r.data or {}}
 
@@ -1870,19 +1808,19 @@ class _Handler(BaseHTTPRequestHandler):
             return panel
 
         # 资源快照（host.monitor）——失败就明说，不给假 0
-        r = reg.call("host.monitor", args={}, gate=f.gate)
+        r = reg.call("host.monitor", args={})
         if r.ok:
             panel["monitor"] = r.data
         else:
             panel["notes"].append("取不到资源快照：%s" % (r.err or "原因不明"))
 
-        r = reg.call("host.apps", args={}, gate=f.gate)
+        r = reg.call("host.apps", args={})
         if r.ok:
             panel["apps"] = (r.data or {}).get("apps") or []
         else:
             panel["notes"].append("取不到进程清单：%s" % (r.err or "原因不明"))
 
-        r = reg.call("host.screen", args={}, gate=f.gate)
+        r = reg.call("host.screen", args={})
         if r.ok:
             d = r.data or {}
             panel["screen"] = {"path": d.get("path"),
@@ -1915,38 +1853,6 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
-
-    def _post_approval_respond(self, body):
-        """主人对一条待审批表态（同意 / 拒绝）。
-
-        只负责**送达一次表态**；判定（要不要审批、几级、要不要双确认）全在
-        注册表层与审批中枢里，这里不重做一遍。
-        """
-        f = self.fleet
-        if f.approval is None:
-            return self._err(409, "这个服务没开审批中枢，没有什么可回应的")
-        rid = (body.get("request_id") or "").strip()
-        if not rid:
-            return self._err(400, "缺少 request_id 字段（回应哪一条审批）")
-        if "approve" not in body:
-            return self._err(400, "缺少 approve 字段（true=同意，false=拒绝）")
-        approve = body.get("approve")
-        if not isinstance(approve, bool):
-            return self._err(400, "approve 必须是布尔值（true/false）")
-        double = bool(body.get("double"))
-        takeover = bool(body.get("takeover"))
-        reason = (body.get("reason") or "").strip()
-        session = body.get("session")
-        if session is not None and not isinstance(session, str):
-            return self._err(400, "session 必须是字符串")
-        ok, why = f.approval.respond(rid, approve, reason=reason,
-                                      session=session, double=double,
-                                      takeover=takeover)
-        if not ok:
-            # 409 = 「这条已经结束了/不属于你」；不是 500，也不是假装成功。
-            return self._err(409, why)
-        return self._json({"ok": True, "request_id": rid,
-                           "decision": "approved" if approve else "denied"})
 
     def _read_json_loose(self):
         """读请求体，允许**数组**（JSON-RPC 批请求）。

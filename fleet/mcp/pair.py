@@ -109,12 +109,14 @@ class PairMCPClient:
         return ""
 
     def _connect_socket(self):
-        """只建连接、起读线程，不握手。给 --serve-stdio 的裸转发用。"""
+        """只建连接、起读线程，不握手。给 --serve-stdio 的裸转发用。
+
+        每次重连都换一条新队列：旧连接遗留的行绝不能喂给新连接
+        （那会把上一次的响应当成这一次的，串包）。
+        """
         err = self._config_error()
         if err:
             raise MCPError(err)
-        if self._sock is not None:
-            return self._sock
         with self._conn_lk:
             if self._sock is not None:
                 return self._sock
@@ -126,14 +128,58 @@ class PairMCPClient:
                     f"连不上手机端 MCP server「{self.name}」：{self.url}"
                     f"（room={self.room[:12]}）：{type(e).__name__}: {e}")
             self._sock = sock
+            self._tools = None
+            self._server_info = {}
+            self.last_error = ""
             self._stop.clear()
+            q = queue.Queue()
+            self._q = q
             self._reader_t = threading.Thread(
-                target=self._reader_loop, args=(sock,), daemon=True)
+                target=self._reader_loop, args=(sock, q), daemon=True)
             self._reader_t.start()
             return sock
 
+    def _drop(self, sock=None, q=None, err=""):
+        """断开并复位连接状态：下一次调用会重新连，而不是永远撞在死连接上。"""
+        with self._conn_lk:
+            if sock is not None and sock is not self._sock:
+                return                      # 已经是另一条连接了，别误伤
+            if q is not None and q is not self._q:
+                return                      # 旧读线程的残留事件
+            cur = self._sock
+            cur_q = self._q
+            self._sock = None
+            self._reader_t = None
+            self._tools = None
+            self._stop.set()
+            if err:
+                self.last_error = err
+            # 唤醒还在等响应的调用方；队列随连接一起作废。
+            cur_q.put(None)
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+
+    def _invalidate(self, sock, q):
+        """在持有发送锁时断连：**不**去抢连接锁，避免与重连线程互等。"""
+        if self._sock is sock:
+            self._sock = None
+            self._tools = None
+            self._stop.set()
+        q.put(None)
+        try:
+            sock.close()
+        except Exception:
+            pass
+
     def _ensure(self):
-        """懒连接：第一次要工具/调工具时才连，并完成 initialize 握手。"""
+        """懒连接：第一次要工具/调工具时才连，并完成 initialize 握手。
+
+        连接已断（读线程退出、对端关闭）时先复位再重连——否则 `_sock`
+        一直非 None，重连分支永远进不去。
+        """
         if self._sock is not None:
             return self._sock
         with self._conn_lk:
@@ -147,13 +193,14 @@ class PairMCPClient:
                 raise
             return self._sock
 
-    def _reader_loop(self, sock):
+    def _reader_loop(self, sock, q):
         """把对端字节按 \\n 切成消息塞进队列。
 
         队列里放的是**原始行**而不是解析后的对象：解析失败时要能把原文
         报给调用方，否则只会看到一句「JSON 坏了」，不知道坏在哪。
         """
         buf = b""
+        err = ""
         try:
             while not self._stop.is_set():
                 data = sock.recv(65536)
@@ -164,11 +211,11 @@ class PairMCPClient:
                     line, _, buf = buf.partition(b"\n")
                     line = line.strip()
                     if line:
-                        self._q.put(line)
+                        q.put(line)
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}"
+            err = f"{type(e).__name__}: {e}"
         finally:
-            self._q.put(None)          # 唤醒还在等响应的调用方
+            self._drop(sock, q, err)
 
     # ---------------- JSON-RPC ----------------
 
@@ -197,9 +244,11 @@ class PairMCPClient:
             if params is not None:
                 msg["params"] = params
             raw = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
+            q = self._q
             try:
                 sock.sendall(raw)
             except Exception as e:
+                self._invalidate(sock, q)
                 raise MCPError(
                     f"手机端 MCP server「{self.name}」写不进去了"
                     f"（{method}）：{type(e).__name__}: {e}")
@@ -216,13 +265,13 @@ class PairMCPClient:
                         f"（{self.timeout:g}s，id={rid}，room={self.room[:12]}，"
                         f"url={self.url}；期间跳过 {skipped} 条非本请求的消息）")
                 try:
-                    item = self._q.get(timeout=remain)
+                    item = q.get(timeout=remain)
                 except queue.Empty:
                     raise MCPError(
                         f"手机端 MCP server「{self.name}」等 {method} 回应超时"
                         f"（{self.timeout:g}s，id={rid}）")
                 if item is None:
-                    self._q.put(None)      # 后面的调用也要能立刻知道断了
+                    self._invalidate(sock, q)    # 复位：下一次调用会重连
                     why = f"：{self.last_error}" if self.last_error else ""
                     raise MCPError(
                         f"手机端 MCP server「{self.name}」连接已断开，"
@@ -286,14 +335,7 @@ class PairMCPClient:
                     "tools": 0, "server_name": "", "protocol": ""}
 
     def close(self):
-        sock, self._sock = self._sock, None
-        self._tools = None
-        self._stop.set()
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
+        self._drop()
 
 
 # ---------------------------------------------------------------- CLI

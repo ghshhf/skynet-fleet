@@ -60,8 +60,6 @@ def _flags(cap):
         f.append("destructive")
     elif cap.side_effect:
         f.append("side_effect")
-    if cap.approval in ("ask", "deny"):
-        f.append("approval:" + cap.approval)
     return f
 
 
@@ -85,7 +83,6 @@ def _full(cap):
         "params": [p.as_dict() for p in cap.params],
         "side_effect": bool(cap.side_effect),
         "destructive": bool(cap.destructive),
-        "approval": cap.approval,
         "note": cap.note,
         "has_check": cap.check is not None,
     }

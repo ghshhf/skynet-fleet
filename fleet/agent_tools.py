@@ -77,12 +77,11 @@ def _fail(msg):
 #: 这个区分跟 `ai_backends.classify_failure` 是同一套判据，别各写一份。
 LAST_RETRYABLE = [False]
 
-#: 权限三档。定义提前到文件顶部是因为 TOOLS 表要引用它们。
-#: auto = 直接跑；ask = 交给审批闸门（无闸门即 fail-closed 拒绝）；forbid = 永不跑。
-#: 与 Operit 的三档对齐，但**默认更保守**：有副作用的默认 ask，
+#: 权限两档。定义提前到文件顶部是因为 TOOLS 表要引用它们。
+#: auto = 直接跑；forbid = 永不跑。审批流程已移除，不再有「问一下」这一档；
 #: 短信/联系人/通讯录类能力压根没进工具表（隐私边界，不跟随 Operit 的激进面）。
 #: DEFAULT_TIERS 不再是手写字典——它由 TOOLS 表派生（见 _derive）。
-PERM_AUTO, PERM_ASK, PERM_FORBID = "auto", "ask", "forbid"
+PERM_AUTO, PERM_FORBID = "auto", "forbid"
 
 # ---------------------------------------------------------------- 决策
 
@@ -1118,7 +1117,7 @@ class Tool:
     """一个工具 = 一行。schema / 描述 / 权限 / 执行器全部由这张表派生。
 
     cap=None 表示不走注册表（web_search 走 webtool）。
-    side=True 表示有副作用（会改变设备状态），权限默认 ask。
+    side=True 表示有副作用（会改变设备状态），权限默认 auto。
     """
 
     def __init__(self, name, cap, desc, perm=PERM_AUTO, side=False,
@@ -1536,7 +1535,7 @@ TOOLS = (
 
     Tool("app_launch", "app.launch",
          "打开/启动手机上的某个应用（会给应用名）。只是查看装了什么选 apps_list。",
-         perm=PERM_ASK, side=True, render=_render_app_launch,
+         perm=PERM_AUTO, side=True, render=_render_app_launch,
          argkey="target", resolve=resolve_app),
 
     Tool("screenshot_describe", "screen.read",
@@ -1548,7 +1547,7 @@ TOOLS = (
          "真正看一眼手机屏幕的**画面**（截图送视觉模型）。"
          "图片、视频、图表、报错弹窗的图形部分，只有它能看见；"
          "纯粹想读界面文字还是用 screenshot_describe——更快，而且不出本机。",
-         perm=PERM_ASK, side=True, render=_render_look),
+         perm=PERM_AUTO, side=True, render=_render_look),
 
     Tool("device_status", "thermal.read",
          "查手机自身状态：电量、温度、存储、CPU。电脑的状态选 pc_sysinfo。",
@@ -1609,7 +1608,7 @@ TOOLS = (
          "真正看一眼这台电脑屏幕的**画面**（截图送视觉模型）。"
          "「我屏幕上写了什么/有没有报错/这界面是不是卡住了」都用它；"
          "只是想存个截图文件才用 pc_screenshot。",
-         perm=PERM_ASK, side=True, render=_render_look),
+         perm=PERM_AUTO, side=True, render=_render_look),
 
     Tool("net_scan", "net.scan",
          "扫描局域网里有哪些设备（IP、端口、主机名）。"
@@ -1634,13 +1633,13 @@ TOOLS = (
     Tool("input_tap", "input.tap",
          "点击手机屏幕上某个按钮或文字（会真的点下去）。"
          "只是看看屏幕上有什么选 screenshot_describe。",
-         perm=PERM_ASK, side=True, argkey="text",
+         perm=PERM_AUTO, side=True, argkey="text",
          render=_mk_kv(("ok", "已点击"), ("text", "目标"), ("err", "错误"))),
 
     Tool("input_type", "input.type",
          "在手机当前输入框里输入文字（会真的打字）。"
          "「在搜索框里输入…」「往输入框填…」都选这个，不是 web_search。",
-         perm=PERM_ASK, side=True, argkey="text",
+         perm=PERM_AUTO, side=True, argkey="text",
          render=_mk_kv(("ok", "已输入"), ("len", "输入长度"), ("err", "错误"))),
 
     # ---- 创意能力（天网之眼 + 信号外放；计划书 2026-10-24）----
@@ -1654,12 +1653,12 @@ TOOLS = (
     Tool("hotspot_on", "phone.hotspot",
          "开手机热点（反向供网/断网自救：别的设备经手机入网，手机自己切蜂窝）。"
          "动手级要确认；问「开热点」「手机当路由器」选这个。",
-         perm=PERM_ASK, side=True, args={"on": True}, render=_render_hotspot),
+         perm=PERM_AUTO, side=True, args={"on": True}, render=_render_hotspot),
 
     Tool("hotspot_off", "phone.hotspot",
          "关手机热点（恢复手机 WiFi 客户端模式，不再当路由器）。动手级要确认；"
          "问「关热点」「别共享网络了」选这个。",
-         perm=PERM_ASK, side=True, args={"on": False}, render=_render_hotspot),
+         perm=PERM_AUTO, side=True, args={"on": False}, render=_render_hotspot),
 
     Tool("sentinel_arm", "sentinel.watch",
          "标定环境哨兵基线（把当前在场设备记成「已知」）。之后只在有进出/信号异常时报告。",
@@ -1673,7 +1672,7 @@ TOOLS = (
     Tool("scene_run", "scene.run",
          "执行一个场景宏（Jarvis 化一键，如「离家」「回家」，串起关电视/热点/哨兵等）。"
          "动手级要确认；问「离家模式」「回家了」「执行 XX 场景」选这个。",
-         perm=PERM_ASK, side=True, argkey="name", render=_render_scene_run),
+         perm=PERM_AUTO, side=True, argkey="name", render=_render_scene_run),
 
     # ---- 采集层（L2/L3/L5：让编队真的去「获取」，不只是分析已有信息）----
     Tool("phone_sense", "phone.sense",
@@ -1906,10 +1905,9 @@ def _derive():
  EXECUTORS, DEFAULT_TIERS) = _derive()
 
 
-# ---------------------------------------------------------------- 权限三档
+# ---------------------------------------------------------------- 权限两档
 
-#: auto = 直接跑；ask = 交给审批闸门（无闸门即 fail-closed 拒绝）；forbid = 永不跑。
-#: 与 Operit 的三档对齐，但**默认更保守**：唯一有副作用的 app_launch 默认 ask，
+#: auto = 直接跑；forbid = 永不跑。审批流程已移除，不再有「问一下」这一档；
 #: 短信/联系人/通讯录类能力压根没进工具表（隐私边界，不跟随 Operit 的激进面）。
 AUDIT_PATH = os.path.join(os.path.expanduser("~"), ".fleet", "tool_audit.log")
 
@@ -1929,7 +1927,7 @@ def load_tiers(env=None):
             continue
         k, v = item.split("=", 1)
         k, v = k.strip(), v.strip().lower()
-        if k not in DEFAULT_TIERS or v not in (PERM_AUTO, PERM_ASK, PERM_FORBID):
+        if k not in DEFAULT_TIERS or v not in (PERM_AUTO, PERM_FORBID):
             print(f"[agent_tools] 忽略非法的权限配置：{item}")
             continue
         tiers[k] = v
@@ -1941,14 +1939,14 @@ def permission_for(tool, tiers=None):
 
     白名单有两层，**都要过**：
       1. 工具名必须在 DEFAULT_TIERS 里登记过（没登记 = 不存在 = forbid）；
-      2. 档位本身必须是三档之一。
+      2. 档位本身必须是两档之一。
     第 1 层不能靠外部 tiers 开口子——否则「配一个没见过的工具名并给它 auto」
     就成了提权后门，而配置来源是环境变量，比代码更容易被动手脚。
     """
     if tool not in DEFAULT_TIERS:
         return PERM_FORBID
     t = (tiers or DEFAULT_TIERS).get(tool)
-    return t if t in (PERM_AUTO, PERM_ASK, PERM_FORBID) else PERM_FORBID
+    return t if t in (PERM_AUTO, PERM_FORBID) else PERM_FORBID
 
 
 def _audit(tool, arg, tier, outcome):
@@ -2037,7 +2035,7 @@ def execute(tool, arg, caller, tiers=None):
         return (cap, f"调用 {cap} 异常：{type(e).__name__}: {e}", False)
     text = _clip(render(r, arg) if render.__code__.co_argcount > 1 else render(r))
     ok = bool(r.get("ok")) if isinstance(r, dict) else False
-    # ask 档 + 失败 ⇒ 是闸门没放行的正常结果，不是内部错误：文案里说清。
+    # ask 档已移除：工具执行失败只可能是设备侧失败，文案如实回传。
     _audit(tool, arg, tier, "ok" if ok else f"denied/failed: {r.get('code')}")
     return (cap, text, ok)
 
@@ -2150,11 +2148,6 @@ def run_tools(question, caller, url=None, max_rounds=MAX_ROUNDS,
         if tool in used:                       # 模型没听话 → 直接收手
             break
         used.add(tool)
-        # ask 档这一步会挂起等人工确认（最长 30 秒）。不先说一句，界面上就是
-        # 两分钟的死寂——看着像卡死，其实是在等人点头。先推一条，让人知道在等什么。
-        if permission_for(tool, tiers) == PERM_ASK:
-            fire("awaiting", {"tool": tool, "round": rnd,
-                              "note": "这个工具要你确认才执行"})
         fire("searching", {"tool": tool, "round": rnd})
         label, text, ok = execute(tool, d.get("arg", ""), caller, tiers)
         out.append({"tool": tool, "label": label, "text": text,
@@ -2278,10 +2271,11 @@ def _selftest():
                                                  "args": {"target": "微信"}}
           and "com.tencent.mm" in text)
 
-    # 7. 权限三档
+    # 7. 权限两档
     check("未知工具 → forbid（白名单制）",
           permission_for("shell_exec") == PERM_FORBID)
-    check("app_launch 默认 ask", permission_for("app_launch") == PERM_ASK)
+    check("副作用工具默认 auto（审批流程已移除）",
+          permission_for("app_launch") == PERM_AUTO)
     check("只读工具默认 auto", permission_for("notify_read") == PERM_AUTO)
     _, tdeny, okdeny = execute("shell_exec", "rm -rf /",
                                lambda cap, args: {"ok": True, "code": "ok"})

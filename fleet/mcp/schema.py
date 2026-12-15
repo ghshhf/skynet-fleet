@@ -232,10 +232,8 @@ def tool_for(cap, include_unsafe=False, owners=None):
     `include_unsafe=False`（默认）时，**有副作用的能力不导出**。
     这不是功能缺失，是安全默认：
       · MCP 是「给别的机器用的口」，那边的模型拿到工具就能直接调；
-      · 而本仓的红线 3 是「动手能力必须过审批闸门」，
-        而 stdio 的 MCP server 进程**没有 GUI 弹窗可等**。
-      · 所以默认只给只读口。想开动手口必须显式 include_unsafe=True，
-        且那时 registry.call 没有 gate 会 fail-closed 拒绝（见 server.py）。
+      · 而 stdio 的 MCP server 进程**没有人在旁边守着**。
+      · 所以默认只给只读口。想开动手口必须显式 include_unsafe=True。
 
     `owners` 是这台设备（或这台 MCP server）支持的能力名集合；
     给了就只导出自己支持的那些（= 一台设备就是一个 MCP server）。

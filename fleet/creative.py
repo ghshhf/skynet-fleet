@@ -243,7 +243,7 @@ def hotspot(serial, on, ssid=None, password=None):
     诚实标注：开软 AP 会让手机的 WiFi 客户端链路断开——这台机器平时靠本机热点上网，
     开软 AP 是「反向供网」：别的设备经手机入网，手机自己切到蜂窝。
     这是计划书里的 failover 手段（宽带死了，控制面经手机存活），不是随便的开关。
-    cap 标 side_effect + approval=ask，必须过闸门才真执行。
+    cap 标 side_effect，调用方据此知道这是「反向供网」的真动作。
     """
     on = bool(on)
     if on:

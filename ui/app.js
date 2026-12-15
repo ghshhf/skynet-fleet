@@ -213,7 +213,6 @@
           row.appendChild(el("div", "nm", c.name));
           if (c.title) { row.appendChild(el("div", "tt", c.title)); }
           var tags = el("div", "tags");
-          tags.appendChild(el("span", "badge", "approval:" + (c.approval || "?")));
           if (c.side_effect) { tags.appendChild(el("span", "badge se", "副作用")); }
           if (c.destructive) { tags.appendChild(el("span", "badge deny", "破坏性")); }
           if (c.devices && c.devices.length) {
@@ -221,8 +220,7 @@
           }
           row.appendChild(tags);
           // 「执行」按钮：点它 → POST /api/call → 后端走 registry.call。
-          // 副作用/ask 档的能力会在闸门上挂起，等主人在审批弹窗里点确认
-          // （前端只是把「点了确认」这个信号回传，判定权在注册表层）。
+          // 审批流程已移除，能力调用直接执行。
           var go = el("button", "hbtn go", "执行");
           go.addEventListener("click", function () {
             runCap(c.name, {}, (c.devices && c.devices[0]) || "");
@@ -953,18 +951,13 @@
     fetchCardCap(it, btn);
   }
 
-  /* 下载一张卡（走能力调用，副作用 ⇒ 要审批）。
-     审批通过 ⇒ 后端把卡下到 cards/ ⇒ 刷新专家 Tab。 */
+  /* 下载一张卡（走能力调用，副作用 ⇒ 直接执行）。 */
   function fetchCardCap(it, btn) {
     if (!requireToken()) { return; }
-    APPR_TAG += 1;
-    var tag = "cardfetch-" + APPR_TAG;
     var body = { cap: "card.fetch", device: "cards:store",
-                 args: { source: STORE_STATE.source, id: String(it.id) },
-                 tag: tag, session: SESSION };
+                 args: { source: STORE_STATE.source, id: String(it.id) } };
     api("/api/call", { method: "POST", body: body }).then(function (res) {
       showResult(res);
-      pollApprovals();
       if (res && res.ok) {
         var data = res.data || {};
         var lint = data.lint || {};
@@ -979,20 +972,15 @@
       if (btn) { btn.disabled = false; btn.textContent = "下载"; }
     }).catch(function (e) {
       showResult({ ok: false, cap: "card.fetch", code: "error", err: e.message });
-      pollApprovals();
       if (btn) { btn.disabled = false; btn.textContent = "下载"; }
     });
   }
 
   function doIngest() {
     if (!requireToken()) { return; }
-    APPR_TAG += 1;
-    var tag = "cardingest-" + APPR_TAG;
-    var body = { cap: "card.ingest", device: "cards:store", args: {},
-                 tag: tag, session: SESSION };
+    var body = { cap: "card.ingest", device: "cards:store", args: {} };
     api("/api/call", { method: "POST", body: body }).then(function (res) {
       showResult(res);
-      pollApprovals();
       if (res && res.ok) {
         var items = (res.data && res.data.items) || [];
         var good = items.filter(function (i) { return i.ok; }).length;
@@ -1002,7 +990,6 @@
       }
     }).catch(function (e) {
       showResult({ ok: false, cap: "card.ingest", code: "error", err: e.message });
-      pollApprovals();
     });
   }
 
@@ -1383,19 +1370,15 @@
 
   function doSynth(p, btn, seed) {
     if (!requireToken()) { return; }
-    APPR_TAG += 1;
-    var tag = "audio-" + p.id + "-" + APPR_TAG;
     btn.disabled = true;
     btn.textContent = "合成中…";
     api("/api/audio/synth", {
       method: "POST",
       // 🔴 seed 从卡片输入框来（默认 fleet）。空种子回落到 "fleet"，
       //    后端按 spec+seed 命名文件：同种子覆盖同路径（可复现），换种子换新文件。
-      body: { spec: p.id, seed: (seed || "fleet").trim() || "fleet",
-              tag: tag, session: SESSION }
+      body: { spec: p.id, seed: (seed || "fleet").trim() || "fleet" }
     }).then(function (res) {
       showResult(res);
-      pollApprovals();
       if (res && res.ok) {
         var d = res.data || {};
         toast("「" + p.id + "」合成好了：" + (d.seconds || "?") + " 秒 / "
@@ -1410,7 +1393,6 @@
       btn.textContent = "合成";
     }).catch(function (e) {
       showResult({ ok: false, cap: "audio.synth", code: "error", err: e.message });
-      pollApprovals();
       btn.disabled = false;
       btn.textContent = "合成";
     });
@@ -1582,161 +1564,16 @@
     }
   }
 
-  /* ------------------------------------------------------------------ 审批（W2） */
-  // 这一段只做一件事：把「主人点了确认/拒绝」这个信号回传给后端。
-  //
-  // **前端不判定要不要审批**——那是注册表层的活（side_effect / approval=ask
-  // / destructive）。前端连「这项能力危不危险」都不自己算：
-  // 后端把待审批清单推过来，前端原样显示，点确认就回传 request_id。
-  // 这样换个前端、手敲一条 HTTP，也绕不过「要审批」的判定。
-  var SESSION = "";        // 本页面会话标识（只在内存里；刷新即换）
-  var APPR_TAG = 0;        // 自增标签：把待审批认领回自己发起的那次调用
-  var APPR_STEP = {};      // request_id -> 破坏性操作已点过第一次确认
-  var APPR_TIMER = null;   // 轮询待审批清单的定时器
-  var APPR_ROWS = [];      // 最近一次拉到的待审批清单
+  /* ------------------------------------------------------------------ 能力调用 */
 
-  function newSession() {
-    // 只是「这次页面会话」的标识，用来拒绝别的会话来回应我们的审批。
-    // 它不是凭据（凭据是 X-Fleet-Token），也不落盘。
-    return "ui-" + Math.random().toString(36).slice(2) +
-      "-" + Date.now().toString(36);
-  }
-
-  function renderApprovals(payload) {
-    var rows = (payload && payload.pending) || [];
-    APPR_ROWS = rows;
-    var list = $("apprList");
-    var flag = $("apprFlag");
-    var n = rows.length;
-    $("apprCount").textContent = String(n);
-    $("apprCount2").textContent = String(n);
-    flag.hidden = n === 0;
-    $("apprMask").hidden = n === 0;
-    list.textContent = "";
-    if (!n) {
-      list.appendChild(el("div", "apprnone", "（没有能力在等审批）"));
-      return;
-    }
-    rows.forEach(function (r) {
-      var row = el("div", "apprrow");
-      var head = el("div", "ah");
-      head.appendChild(el("span", "nm", r.cap || "?"));
-      if (r.title) { head.appendChild(el("span", "tt", r.title)); }
-      if (r.level >= 2) { head.appendChild(el("span", "badge deny", "二级审批")); }
-      if (r.destructive) { head.appendChild(el("span", "badge deny", "不可逆")); }
-      if (r.device) { head.appendChild(el("span", "badge", r.device)); }
-      if (r.session && r.session !== SESSION) {
-        head.appendChild(el("span", "badge warn", "接管"));
-      }
-      row.appendChild(head);
-      if (r.args_preview) { row.appendChild(el("div", "ap", r.args_preview)); }
-      row.appendChild(el("div", "ap",
-        "剩余 " + Math.max(0, Math.round(r.expires_in || 0)) + " 秒"));
-
-      var acts = el("div", "acts");
-      var no = el("button", "hbtn no", "拒绝");
-      no.addEventListener("click", function () { respondApproval(r, false); });
-      var ok = el("button", "hbtn yes",
-        (r.destructive && !APPR_STEP[r.request_id]) ? "确认（不可逆）" : "确认执行");
-      ok.addEventListener("click", function () { respondApproval(r, true); });
-      acts.appendChild(no);
-      acts.appendChild(ok);
-      row.appendChild(acts);
-      list.appendChild(row);
-    });
-    renderApprovalHistory((payload && payload.history) || []);
-  }
-
-  function respondApproval(r, approve) {
-    if (!requireToken()) { return; }
-    var double = false;
-    // 这条审批不是本页面会话发起的（比如另一个窗口/页面发起的），
-    // 带 takeover=true 让后端允许同 token 下的接管——收口 W2 已知限制 #2。
-    var takeover = !!(r.session && r.session !== SESSION);
-    if (approve && r.destructive) {
-      if (!APPR_STEP[r.request_id]) {
-        // 不可逆动作要点两次：第一次只是「我知道你要做什么」，
-        // 第二次才真发出去。判定仍在后端（后端也要求 double=true），
-        // 这里只是不把两次点击压成一次。
-        APPR_STEP[r.request_id] = true;
-        toast("这是不可逆动作，再点一次「确认执行」才生效");
-        renderApprovals({ pending: APPR_ROWS });
-        return;
-      }
-      double = true;
-    }
-    api("/api/approval/respond", {
-      method: "POST",
-      body: { request_id: r.request_id, approve: approve, double: double,
-              takeover: takeover,
-              session: SESSION, reason: approve ? "" : "主人拒绝了这次操作" }
-    }).then(function () {
-      delete APPR_STEP[r.request_id];
-      toast(approve ? "已确认：这次调用继续往下走" : "已拒绝：这次调用不做了");
-      pollApprovals();
-    }).catch(function (e) {
-      toast("回应没送达：" + e.message, true);
-      pollApprovals();
-    });
-  }
-
-  function renderApprovalHistory(hist) {
-    var box = $("apprHistList");
-    if (!box) { return; }
-    box.textContent = "";
-    if (!hist || !hist.length) {
-      box.appendChild(el("div", "apprnone", "（还没有审批记录）"));
-      return;
-    }
-    hist.forEach(function (h) {
-      var row = el("div", "ahrrow");
-      var dec = h.decision || "timeout";
-      var cls = dec === "approved" ? "yes" : (dec === "denied" ? "no" : "warn");
-      row.appendChild(el("span", "badge " + cls,
-        dec === "approved" ? "已批准" : (dec === "denied" ? "已拒绝" : "超时")));
-      row.appendChild(el("span", "nm", h.cap || "?"));
-      if (h.title) { row.appendChild(el("span", "tt", h.title)); }
-      if (h.device) { row.appendChild(el("span", "badge", h.device)); }
-      if (h.args_preview) { row.appendChild(el("div", "ap", h.args_preview)); }
-      if (h.closed_reason) { row.appendChild(el("div", "ap dim", h.closed_reason)); }
-      box.appendChild(row);
-    });
-  }
-
-  function pollApprovals() {
-    if (!TOKEN) { return; }
-    // 页面在后台就停表：浏览器会把定时器压到 1 次/分钟，但每压一次仍然
-    // 发一趟请求；手机上那就是「锁屏一小时、无线还热着」。回前台补一次
-    // （见 bind 里的 visibilitychange），这里只负责安静地停。
-    if (typeof document !== "undefined" && document.hidden) {
-      APPR_TIMER = null;
-      return;
-    }
-    api("/api/approvals").then(function (d) {
-      renderApprovals(d);
-    }).catch(function (e) {
-      // 拉不到清单要说清楚，但不许刷屏（轮询会一直重试）。
-      if (!APPR_TIMER) { toast("读不到待审批清单：" + e.message, true); }
-    });
-    // 手机端放宽到 2.5 秒：审批本来就有 120 秒窗口，1 秒一次只是白烧
-    // 手机的电和流量；桌面上仍保持 1 秒，主人盯着时不该变慢。
-    APPR_TIMER = setTimeout(pollApprovals, isMob() ? 2500 : 1000);
-  }
-
-  // 发起一次能力调用。后端会在闸门上挂起（等审批），所以这里的 promise
-  // 要过一会儿才 resolve —— 中间用户看到的是待审批弹窗。
+  // 发起一次能力调用。审批流程已移除，后端直接执行并返回结果。
   function runCap(cap, args, device) {
     if (!requireToken()) { return; }
-    APPR_TAG += 1;
-    var tag = "call-" + APPR_TAG;
-    var body = { cap: cap, args: args || {}, device: device || "",
-                 tag: tag, session: SESSION };
+    var body = { cap: cap, args: args || {}, device: device || "" };
     api("/api/call", { method: "POST", body: body }).then(function (res) {
       showResult(res);
-      pollApprovals();
     }).catch(function (e) {
       showResult({ ok: false, cap: cap, code: "error", err: e.message });
-      pollApprovals();
     });
   }
 
@@ -1744,7 +1581,6 @@
   function bootstrap() {
     var info = readTokenFromHash();
     TOKEN = info.token;
-    SESSION = newSession();
     if (info.theme === "dark" || info.theme === "light") { applyTheme(info.theme); }
     if (!TOKEN) {
       toast("这个页面必须从设备编队的窗口里打开（缺令牌）", true);
@@ -1800,9 +1636,6 @@
     // W3 设备页。手机上是右栏抽屉里的内容（默认看不见），开机就拉等于
     // 白花一次 /api/host 加一张屏幕大图 —— 第一次拉开抽屉时才取。
     if (!isMob()) { loadHost(); }
-
-    // 待审批清单：轮询。这是「界面上能看出哪些能力在等审批」的实现。
-    pollApprovals();
 
     renderSessions();
   }
@@ -2189,11 +2022,8 @@
     // 页面进后台就停审批轮询：手机放口袋里还在每秒发请求，纯耗电耗流量，
     // 而且没人看得见。回到前台立刻补一次 —— 等下一个间隔会白等 2.5 秒。
     document.addEventListener("visibilitychange", function () {
-      if (document.hidden) { return; }   // 光球下一帧会自己停，审批表也停
+      if (document.hidden) { return; }   // 光球下一帧会自己停
       orbKick();                          // 回到前台，语音页若可见就续画
-      if (!TOKEN) { return; }
-      clearTimeout(APPR_TIMER);
-      pollApprovals();
     });
     // 跨断点（转屏 / 桌面缩窗）：桌面留下的「左栏已收起」在手机上是一条空抽屉。
     if (typeof window !== "undefined" && window.matchMedia) {

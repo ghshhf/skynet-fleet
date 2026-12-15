@@ -39,8 +39,7 @@ function startServer() {
     const code = [
       "import sys; sys.path.insert(0, r'" + ROOT.replace(/\\/g, "\\\\") + "')",
       "from fleet.gui.server import FleetServer",
-      "from fleet.gui.approval import ApprovalBroker",
-      "s = FleetServer(approval=ApprovalBroker()); s.start()",
+      "s = FleetServer(); s.start()",
       "print('FLEET_URL=' + s.page_url(r'" + THEME + "'), flush=True)",
       "import time; time.sleep(600)",
     ].join("\n");

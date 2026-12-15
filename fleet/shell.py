@@ -162,9 +162,7 @@ class Watcher(threading.Thread):
 
 class FleetShell:
     def __init__(self, reg=None, interval=15.0, watch=True, console=None, emit=None):
-        self.reg = reg if reg is not None else build(gate=self.gate)
-        if reg is None:
-            self.reg.gate = self.gate
+        self.reg = reg if reg is not None else build()
         self.console = console or Console()
         # 输出去向：None=打到控制台（命令行版）；给了就转发（TUI 版写进它的日志窗）
         self.emit = emit
@@ -180,20 +178,12 @@ class FleetShell:
         # 每次调用的结果回调。只有 TUI 会挂它（攒「结果」页），命令行留空。
         self.result_hook = None
 
-    # ---- 闸门：只读直接过，动手告知，破坏性必须显式确认 ----
+    # ---- 安全底线：破坏性动作必须显式 --yes（审批流程已移除，只留这一道）----
 
-    def gate(self, cap, dev, args, level):
-        if level >= 2:
-            if self._confirm:                    # 命令行已写 --yes，不必再问
-                return True, ""
-            if self.blocking_confirm:            # TUI 不阻塞：它另有一套确认
-                return False, "未确认（在 TUI 里按 ctrl+y 确认此行）"
-            ans = input(f"  ⚠ {cap.name} @ {dev.name} 不可逆，输入 yes 继续: ").strip().lower()
-            return (ans == "yes", "主人没确认")
-        self.say(f"动手：{cap.name} @ {dev.name}", level="action")
-        return True, ""
-
-    blocking_confirm = True         # TUI 版置 False：它不许在事件循环里 input()
+    def _destructive_refusal(self, cap):
+        if not getattr(cap, "destructive", False) or self._confirm:
+            return None
+        return ("破坏性动作（%s 不可逆）要在这一行显式加 --yes 才执行" % cap.name)
 
     # ---- 输出：一切 renderable 都经由此口，命令行与 TUI 共用同一套渲染 ----
 
@@ -375,7 +365,11 @@ class FleetShell:
         # 行内写了 --yes 就不必再问一遍；TUI 的 ctrl+y 已预先置位，别把它冲掉
         pre = self._confirm
         self._confirm = pre or bool(kw.pop("yes", False))
-        res = self.reg.call(head, device=device, args=kw, gate=self.gate)
+        refuse = self._destructive_refusal(cap)
+        if refuse:
+            res = R.DeviceResult.denied(head, refuse, device=device)
+        else:
+            res = self.reg.call(head, device=device, args=kw)
         self._confirm = False
         self.show_result(res)
         return True

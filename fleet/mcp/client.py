@@ -22,9 +22,11 @@
 """
 import json
 import os
+import queue
 import subprocess
 import threading
 import time
+from collections import deque
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -57,6 +59,11 @@ class StdioMCPClient:
         self._proc = None
         self._id = 0
         self._lk = threading.Lock()
+        self._proc_lk = threading.RLock()   # 起进程/握手只许一个线程做
+        self._q = queue.Queue()             # stdout 行队列（读线程唯一出口）
+        self._reader_t = None
+        self._err_t = None
+        self._stderr_tail = deque(maxlen=20)
         self._server_info = {}
         self._tools = None
         self.last_error = ""
@@ -64,28 +71,60 @@ class StdioMCPClient:
     # ---------------- 进程 ----------------
 
     def _start(self):
-        if self._proc is not None and self._proc.poll() is None:
+        with self._proc_lk:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            self._cleanup_proc()
+            env = dict(os.environ)
+            env.update(self.env)
+            try:
+                self._proc = subprocess.Popen(
+                    [self.command] + self.args,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, cwd=self.cwd, env=env,
+                    text=True, encoding="utf-8", bufsize=1)
+            except FileNotFoundError:
+                raise MCPError(f"起不来 MCP server「{self.name}」：找不到命令 {self.command!r}")
+            except Exception as e:
+                raise MCPError(f"起不来 MCP server「{self.name}」：{type(e).__name__}: {e}")
+            # 读 stdout / 消费 stderr 各一条常驻线程：按请求起线程会读走下一次
+            # 的响应（串包），而 stderr 不读会写满 4KB 管道把子进程卡死。
+            self._q = queue.Queue()
+            self._reader_t = threading.Thread(
+                target=self._reader_loop, args=(self._proc, self._q),
+                daemon=True)
+            self._reader_t.start()
+            self._err_t = threading.Thread(
+                target=self._stderr_loop, args=(self._proc,), daemon=True)
+            self._err_t.start()
+            try:
+                self._initialize()
+            except Exception:
+                self.close()
+                raise
             return self._proc
-        env = dict(os.environ)
-        env.update(self.env)
-        try:
-            self._proc = subprocess.Popen(
-                [self.command] + self.args,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, cwd=self.cwd, env=env,
-                text=True, encoding="utf-8", bufsize=1)
-        except FileNotFoundError:
-            raise MCPError(f"起不来 MCP server「{self.name}」：找不到命令 {self.command!r}")
-        except Exception as e:
-            raise MCPError(f"起不来 MCP server「{self.name}」：{type(e).__name__}: {e}")
-        try:
-            self._initialize()
-        except Exception:
-            self.close()
-            raise
-        return self._proc
 
-    def close(self):
+    def _reader_loop(self, proc, q):
+        """常驻读线程：stdout 一行一个 JSON，读完把 None 放进队列表示进程结束。"""
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
+        finally:
+            q.put(None)
+
+    def _stderr_loop(self, proc):
+        """持续消费 stderr，只留最后几行用于报错（防止管道写满阻塞子进程）。"""
+        try:
+            for line in proc.stderr:
+                s = (line or "").strip()
+                if s:
+                    self._stderr_tail.append(s)
+        except Exception:
+            pass
+
+    def _cleanup_proc(self):
         p, self._proc = self._proc, None
         self._tools = None
         if p is None:
@@ -104,6 +143,11 @@ class StdioMCPClient:
             except Exception:
                 pass
 
+    def close(self):
+        """关掉子进程。读/收 stderr 的线程靠 EOF 自行退出。"""
+        with self._proc_lk:
+            self._cleanup_proc()
+
     # ---------------- JSON-RPC ----------------
 
     def _send(self, method, params=None, want_reply=True):
@@ -111,6 +155,13 @@ class StdioMCPClient:
         with self._lk:
             self._id += 1
             rid = self._id
+            # 上一次超时/被跳过的遗留行不能算进这一次：请求是串行的，
+            # 队列里此刻的任何东西都属于已经结束的请求。
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
             msg = {"jsonrpc": "2.0", "id": rid, "method": method}
             if params is not None:
                 msg["params"] = params
@@ -121,43 +172,54 @@ class StdioMCPClient:
                 raise MCPError(f"MCP server「{self.name}」写不进去了：{e}")
             if not want_reply:
                 return None
-            line = self._read_line()
-            if line is None:
-                raise MCPError(f"MCP server「{self.name}」没有回应 {method}")
+            skipped = 0
+            deadline = time.time() + self.timeout
+            while True:
+                line = self._read_line(deadline)
+                if line is None:
+                    raise MCPError(
+                        f"MCP server「{self.name}」没有回应 {method}"
+                        f"（id={rid}，期间跳过 {skipped} 条服务端通知）")
+                try:
+                    resp = json.loads(line)
+                except json.JSONDecodeError as e:
+                    raise MCPError(f"MCP server「{self.name}」回的不是合法 JSON：{e}")
+                if not isinstance(resp, dict):
+                    raise MCPError(
+                        f"MCP server「{self.name}」回的 JSON 不是对象："
+                        f"{str(resp)[:120]}")
+                # 通知（没有 id）是服务端主动推的，与本次请求无关 ⇒ 跳过。
+                if "id" not in resp:
+                    skipped += 1
+                    continue
+                if resp.get("id") != rid:
+                    raise MCPError(
+                        f"MCP server「{self.name}」回错了 id："
+                        f"期望 {rid}，收到 {resp.get('id')}")
+                if "error" in resp:
+                    err = resp["error"] or {}
+                    raise MCPError(
+                        f"MCP server「{self.name}」报错了 {method}："
+                        f"{err.get('code')} {err.get('message')}")
+                return resp.get("result")
+
+    def _read_line(self, deadline=None):
+        """从常驻读线程的队列里取一行（不会另起线程抢同一个 stdout）。"""
+        if deadline is None:
+            deadline = time.time() + self.timeout
+        while True:
+            remain = deadline - time.time()
+            if remain <= 0:
+                return None
             try:
-                resp = json.loads(line)
-            except json.JSONDecodeError as e:
-                raise MCPError(f"MCP server「{self.name}」回的不是合法 JSON：{e}")
-            if resp.get("id") != rid:
-                raise MCPError(
-                    f"MCP server「{self.name}」回错了 id：期望 {rid}，收到 {resp.get('id')}")
-            if "error" in resp:
-                err = resp["error"] or {}
-                raise MCPError(
-                    f"MCP server「{self.name}」报错了 {method}："
-                    f"{err.get('code')} {err.get('message')}")
-            return resp.get("result")
-
-    def _read_line(self):
-        proc = self._proc
-        if proc is None or proc.stdout is None:
-            return None
-        result = []
-        deadline = time.time() + self.timeout
-
-        def _read():
-            line = proc.stdout.readline()
-            result.append(line)
-
-        t = threading.Thread(target=_read, daemon=True)
-        t.start()
-        t.join(max(0.0, deadline - time.time()))
-        if not result:
-            return None
-        line = result[0].strip()
-        if not line:
-            return None
-        return line
+                line = self._q.get(timeout=remain)
+            except queue.Empty:
+                return None
+            if line is None:            # 子进程结束
+                return None
+            s = (line or "").strip()
+            if s:
+                return s
 
     def _initialize(self):
         res = self._send("initialize", {

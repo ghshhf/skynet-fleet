@@ -98,19 +98,14 @@ def _cmd_transports():
     return rows
 
 
-def _gate_cli(cap, dev, args, level, assume_yes=False):
-    """命令行闸门：--yes 全放行；否则动手放行（打印一行），破坏性拒绝。"""
-    if assume_yes:
-        return True, ""
-    if level >= 2:
-        return False, "破坏性动作要在终端里确认（这里没给 --yes）"
-    print(f"  · 动手能力已执行：{cap.name} @ {dev.name}", file=sys.stderr)
-    return True, ""
-
-
 def _cmd_call(reg, cap_name, device="", args=None, assume_yes=False):
-    res = reg.call(cap_name, device=device, args=args or {},
-                   gate=lambda c, d, a, lv: _gate_cli(c, d, a, lv, assume_yes))
+    cap = reg.capability(cap_name)
+    if cap is not None and cap.destructive and not assume_yes:
+        print(json.dumps({"ok": False, "code": "denied",
+                          "err": "破坏性动作（%s 不可逆）要显式加 --yes 才执行"
+                                 % cap_name}, ensure_ascii=False, indent=2))
+        return 2
+    res = reg.call(cap_name, device=device, args=args or {})
     print(json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
     return 0 if res.ok else 2
 

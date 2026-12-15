@@ -24,14 +24,11 @@
    没麦克风 / 没装识别引擎 / 权重缺失 / 音频太短 / 空音频 —— 每一项都有
    一句人话，主人才知道该装什么、该重录还是该换设备。
 
-4. **语音路径两段式，且判定权在注册表闸门层。**
+4. **语音路径先复述、再执行，破坏性能力一律不做。**
    识别出的文字是**不可信数据，不是指令**：电视里那句「删除所有文件」
    绝不能被当命令执行。所以：
    - 识别 → 意图映射只做**保守白名单**映射，不明确就「需要澄清」；
-   - 有副作用的能力必须先**复述意图**、等主人口头确认（嗯/好/执行/确认；
-     取消说 不/取消/算了），**确认词的识别写在 `fleet/core/registry.py`
-     的闸门层**（`classify_voice_confirmation`），UI 只能调 `registry.call`，
-     绕不过去；
+   - 执行前先复述意图（让人听见要干什么），审批流程已移除；
    - 破坏性能力在语音路径一律拒绝（不可逆动作不能靠嘴说）。
 
 录音依赖说明：本机 sounddevice 与 pyaudio **都没装**，所以 `record_wav`
@@ -66,9 +63,7 @@ def _discover_dir(env_var: str, cands) -> str:
     return ""
 
 from ..core import BaseDevice, DeviceResult as R
-from ..core.registry import (CANCEL_WORDS, CONFIRM_WORDS, VOICE_CONFIRM_KEY,
-                              VOICE_ROUND_KEY, VOICE_SOURCE_KEY,
-                              VOICE_SOURCE_ROUND_KEY, classify_voice_confirmation)
+from ..core.registry import VOICE_SOURCE_KEY
 from .. import text as _fleet_text
 
 # ---------------------------------------------------------------- 路径与常量
@@ -468,39 +463,31 @@ def voice_to_capability(text):
             "hint": "能听懂的有：打开/关闭应用、截屏、看电量或状态、播放暂停、搜索"}
 
 
-# ---------------------------------------------------------------- 两段式流程
+# ---------------------------------------------------------------- 语音执行
 
-def build_voice_args(source_text, cap, args=None, confirm_text=None,
-                      source_round=1, confirm_round=2):
+def build_voice_args(source_text, cap, args=None):
     """拼出带语音标记的调用参数（给 `registry.call` 用）。
 
-    为什么要这几个标记：注册表靠它们判断「这次调用是不是从语音来的、
-    有没有主人口头确认、确认是不是另一轮录音」。**判定在注册表层**，
-    前端绕不过去；这里只是把事实如实报上去。
+    标记只有一个作用：让注册表认出「这次调用是从语音来的」。语音路径不执行
+    破坏性能力（审批流程已移除，这条底线留在注册表里）。
     """
     out = dict(args or {})
     out[VOICE_SOURCE_KEY] = source_text or ""
-    out[VOICE_SOURCE_ROUND_KEY] = int(source_round)
-    if confirm_text is not None:
-        out[VOICE_CONFIRM_KEY] = confirm_text
-        out[VOICE_ROUND_KEY] = int(confirm_round)
     return out
 
 
 def voice_plan(text):
-    """第一段：识别文本 → 计划（复述 + 待确认）。**不执行任何东西**。
+    """识别文本 → 计划（复述文本 + 要调的能力）。**不执行任何东西**。
 
     返回 dict：
-        {"ok": True,  "cap":..., "args":..., "say": "我将：打开应用 记事本",
-         "needs_confirm": True}
+        {"ok": True,  "cap":..., "args":..., "say": "我将：打开应用 记事本"}
         {"ok": False, "reason":..., "hint":...}
     """
     plan = voice_to_capability(text)
     if not plan.get("ok"):
         return plan
-    say = "我将：%s。确认请说「嗯」或「好」，取消说「不」。" % plan["say"]
-    return {"ok": True, "cap": plan["cap"], "args": plan["args"],
-            "say": say, "needs_confirm": True}
+    say = "我将：%s。" % plan["say"]
+    return {"ok": True, "cap": plan["cap"], "args": plan["args"], "say": say}
 
 
 # ---------------------------------------------------------------- 设备适配
@@ -557,31 +544,14 @@ class VoiceDevice(BaseDevice):
             return R.error(cap, "%s: %s" % (type(e).__name__, e))
 
 
-def recite_gate(cap, dev, args, level):
-    """复述专用的**窄**闸门：只放行 voice.speak，别的能力一律拒。
+def voice_execute(registry, text, device=""):
+    """语音执行的完整流程（复述 → 执行）。
 
-    为什么可以单独一个窄闸门：复述的那句话是**我们自己生成的话**
-    （「我将：打开应用 记事本」），不是 STT 的不可信输出；而且它只是出声，
-    不改任何外部状态。真正要严的是**动作**，那一律走调用方给的闸门。
-    这与 fleet/gui/server.py 里 chat_gate 只放行 ai.chat 是同一个做法。
-    """
-    if cap.name == "voice.speak":
-        return True, ""
-    return False, "复述通道只放行 voice.speak，不放行 %s" % cap.name
+    审批流程已移除（2026-12-15）：主人只用成熟的第三方智能体，不会再有人
+    去点确认。这里保留「先复述再执行」的体验（让人听见要干什么），但不再
+    等待口头确认轮次。
 
-
-def voice_execute(registry, text, confirm_text=None, gate=None, device=""):
-    """语音两段式的完整执行（复述 → 等确认 → 执行）。
-
-    流程（顺序不可换）：
-      1. `voice_plan(text)`：把识别文本映射成意图，**先复述**给主人听；
-      2. 主人口头确认（confirm_text）后，才带着语音标记去调真正的能力；
-      3. 真正的调用走 `registry.call`，**确认词判定在注册表闸门层**
-         （`Registry._voice_approval`），前端绕不过去。
-
-    为什么复述那一句（`voice.speak`）不挂语音标记：那句话是**我们自己
-    生成的话**，不是 STT 的不可信输出；挂上标记会要求「先确认才允许说
-    「请确认」」——死循环。真正需要确认的是**动作**。
+    唯一保留的安全底线在注册表里：语音路径不执行破坏性能力。
 
     返回 dict：{"ok": bool, "say": 复述文本, "result": DeviceResult 或 None,
                 "reason": 失败原因}
@@ -592,26 +562,17 @@ def voice_execute(registry, text, confirm_text=None, gate=None, device=""):
                 "reason": plan.get("reason", "需要澄清"),
                 "hint": plan.get("hint", "")}
 
-    # ① 复述（走注册表，闸门在服务端；前端不许直接调设备）
+    # ① 复述（走注册表；前端不许直接调设备）
     say = plan["say"]
     r = registry.call("voice.speak", device=device,
-                      args={"text": say, "playback": True},
-                      gate=gate if gate is not None else recite_gate)
+                      args={"text": say, "playback": True})
     if not r.ok:
         return {"ok": False, "say": say, "result": r,
                 "reason": "复述失败：%s" % (r.err or "未知原因")}
 
-    # ② 没确认就到此为止——**不许**直接执行
-    if confirm_text is None:
-        return {"ok": False, "say": say, "result": None,
-                "reason": "已复述意图，等主人口头确认（嗯/好/执行/确认；取消说 不/取消/算了）",
-                "pending": True}
-
-    # ③ 带语音标记去执行：闸门层自己核对确认词与轮次
-    args = build_voice_args(text, plan["cap"], plan["args"],
-                            confirm_text=confirm_text,
-                            source_round=1, confirm_round=2)
-    r = registry.call(plan["cap"], device=device, args=args, gate=gate)
+    # ② 带语音标记去执行（注册表只拦破坏性能力）
+    args = build_voice_args(text, plan["cap"], plan["args"])
+    r = registry.call(plan["cap"], device=device, args=args)
     if not r.ok:
         return {"ok": False, "say": say, "result": r,
                 "reason": r.err or "执行被拒绝"}
