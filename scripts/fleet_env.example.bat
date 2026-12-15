@@ -31,6 +31,20 @@ set FLEET_LLM_URL=http://127.0.0.1:8080
 REM blank -> locate picks the newest *.gguf it can find
 set FLEET_LLM_MODEL=
 
+REM ---- local OpenAI-compatible aggregator (e.g. zen-gate on 8787) ----
+REM     Any OpenAI-compatible gateway works here. To make a gateway the
+REM     PRIMARY brain instead of a fallback, set all four lines:
+REM       FLEET_USE_FREE=0  -> llm.py stops trying pollinations/ovh/llm7 first
+REM       FLEET_LLM_URL     -> gateway base; /v1, /v1/chat/completions or bare host
+REM       FLEET_LLM_KEY     -> Bearer key; keep it in the ignored fleet_env.bat only
+REM       FLEET_LLM_MODEL   -> required: llm.py otherwise sends "default", which a
+REM                            gateway rejects as an unknown model (401, not 404)
+REM     Example (zen-gate keeps its key in %APPDATA%\zen-gate\config.json mainKey):
+REM       set FLEET_USE_FREE=0
+REM       set FLEET_LLM_URL=http://127.0.0.1:8787/v1
+REM       set FLEET_LLM_KEY=
+REM       set FLEET_LLM_MODEL=kilo-auto/free
+
 REM ---- voice ----
 set FLEET_WHISPER_LOCAL=1
 REM blank -> locate searches the usual whisper dirs
