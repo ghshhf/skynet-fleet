@@ -188,7 +188,7 @@ def _mk_page(release=True, with_slice=True, kind="slider"):
 
 
 def main():
-    reg = catalog.build(gate=_gate)
+    reg = catalog.build()
 
     # ---------------- 1. 正常链路
     page, tx = _mk_page(release=True)

@@ -11,6 +11,7 @@
 重点是证明「image.gen 已进 catalog 真能力表 → tools/list 能列出来（--unsafe 下）」，
 以及整体协议健壮（不静默、错误码正确）。
 """
+import json
 import os
 import sys
 
@@ -43,7 +44,7 @@ class FakeReg:
     def __init__(self):
         self._caps = [
             Capability("ai.list", "列出后端", side_effect=False),
-            Capability("ai.chat", "对话", side_effect=True, approval="auto"),
+            Capability("ai.chat", "对话", side_effect=True),
             Capability("image.gen", "出图", side_effect=True,
                        params=(Param("prompt", "str", True, "画面描述"),)),
         ]
@@ -51,7 +52,7 @@ class FakeReg:
     def capabilities(self):
         return list(self._caps)
 
-    def call(self, cap, device="", args=None, gate=None):
+    def call(self, cap, device="", args=None):
         if cap == "ai.list":
             return FakeResult(True, {"backends": [{"id": "pollinations"}]})
         if cap == "ai.chat":
@@ -108,8 +109,8 @@ check(r["result"].get("isError") is not True, "只读 ai_list 调用成功")
 check("pollinations" in r["result"]["content"][0]["text"], "回包含后端数据")
 
 r = rpc(srv, "tools/call", {"name": "image_gen", "arguments": {"prompt": "猫"}})
-check(r["result"].get("isError") is True, "默认未导出 image_gen → isError=True")
-check("没有导出" in r["result"]["content"][0]["text"], "未导出时明确说「没导出」而非假装成功")
+check(bool(r.get("error")), "默认未导出 image_gen → JSON-RPC 错误（不假装成功）")
+check("没有导出" in json.dumps(r, ensure_ascii=False), "未导出时明确说「没导出」而非假装成功")
 
 r = rpc(srv_u, "tools/call", {"name": "image_gen", "arguments": {"prompt": "猫"}})
 check(r["result"].get("isError") is True, "image_gen 调用失败（后端未配置）仍 isError=True")
@@ -122,8 +123,8 @@ check(r["error"]["code"] == S.METHOD_NOT_FOUND, "未知方法 → -32601")
 r = rpc(srv, "tools/call", {"arguments": {}})
 check(r["error"]["code"] == S.INVALID_PARAMS, "缺 name → -32602")
 r = rpc(srv, "tools/call", {"name": "nope_x", "arguments": {}})
-check(r["result"].get("isError") is True and "没有这个工具" in r["result"]["content"][0]["text"],
-      "未知工具带原因而非静默")
+check(bool(r.get("error")) and "没有这个工具" in json.dumps(r, ensure_ascii=False),
+      "未知工具 → JSON-RPC 错误且带原因（不静默）")
 r = rpc(srv, "notifications/initialized", {})
 check(r is None, "通知不回包")
 

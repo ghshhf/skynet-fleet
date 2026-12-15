@@ -52,7 +52,7 @@ class FakeReg:
     def availability(self):
         return [dict(r) for r in self._rows]
 
-    def call(self, cap, args=None, gate=None):
+    def call(self, cap, args=None):
         r = types.SimpleNamespace()
         r.ok = self.call_ok
         r.err = "" if self.call_ok else self.call_err
@@ -62,7 +62,7 @@ class FakeReg:
 
 def overview(rows=None, **kw):
     reg = FakeReg(rows if rows is not None else [], **kw)
-    shim = types.SimpleNamespace(fleet=types.SimpleNamespace(registry=reg, gate=None),
+    shim = types.SimpleNamespace(fleet=types.SimpleNamespace(registry=reg),
                                  _gateway_digest=_Handler._gateway_digest)
     return _Handler._fleet(shim)
 
@@ -180,13 +180,13 @@ calls = []
 
 
 class WatchReg(FakeReg):
-    def call(self, cap, args=None, gate=None):
+    def call(self, cap, args=None):
         calls.append(cap)
-        return FakeReg.call(self, cap, args, gate)
+        return FakeReg.call(self, cap, args)
 
 
 reg = WatchReg([d_row("phone:main", kind="android")], state={"brief": "电 55%"})
-shim = types.SimpleNamespace(fleet=types.SimpleNamespace(registry=reg, gate=None),
+shim = types.SimpleNamespace(fleet=types.SimpleNamespace(registry=reg),
                              _gateway_digest=_Handler._gateway_digest)
 o = _Handler._fleet(shim)
 check(calls == ["state.read"], "只调了 state.read：%s" % calls)

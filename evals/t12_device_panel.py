@@ -63,7 +63,7 @@ class _FakeReg:
     def availability(self, ttl=None):
         return self.avail
 
-    def call(self, cap, args=None, gate=None, device=""):
+    def call(self, cap, args=None, device=""):
         self.calls.append((cap, args or {}, device))
         if cap == "host.monitor":
             return _ok(cap, {"cpu": 12.5, "mem": 30.0, "mem_used": 100,
@@ -153,7 +153,7 @@ check(st == 401, "取截图也要鉴权（无 token → 401）")
 
 # ---------------------------------------------------------------- ④ 失败要说原因
 class _BadReg(_FakeReg):
-    def call(self, cap, args=None, gate=None, device=""):
+    def call(self, cap, args=None, device=""):
         self.calls.append((cap, args or {}, device))
         return _err(cap, "本机未装 psutil（pip install psutil）")
 

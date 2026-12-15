@@ -176,8 +176,8 @@ def main():
         cap = reg.capability("render.html")
         check(cap is not None, "注册表里查得到 render.html")
         if cap:
-            check(cap.side_effect and cap.approval == "ask",
-                  "render.html 是副作用 + 要审批（写 MP4）")
+            check(cap.side_effect,
+                  "render.html 标了副作用（写 MP4）")
         # 没闸门 ⇒ 必须拒绝（fail-closed）
         res = reg.call("render.html", "render:local",
                        {"html": HTML, "outdir": os.path.join(tmp, "out4")})

@@ -207,7 +207,7 @@ def main():
 
     caps_by_name = {c.name: c for c in CAPABILITIES}
     check(caps_by_name["nat.punch"].side_effect,
-          "nat.punch 标了副作用（会往外部地址发包，必须走审批）")
+          "nat.punch 标了副作用（会往外部地址发包）")
     check(caps_by_name["nat.open"].side_effect,
           "nat.open 标了副作用（要占端口）")
     check(not caps_by_name["nat.profile"].side_effect,
@@ -215,14 +215,12 @@ def main():
     check(not caps_by_name["nat.sessions"].side_effect,
           "nat.sessions 无副作用（只读账本）")
 
-    # 没有闸门时必须拒绝 —— 安全判定不许被环境状态遮掩
-    strict = build(path=os.path.join(TMP, "n.json"), gate=None, ttl=0.1, with_nodes=False)
-    r = strict.call("nat.open", args={})
-    check(not r.ok and r.code == "denied",
-          f"没注入闸门时 nat.open 拒绝（实际 {r.code}）")
+    # 审批闸门已移除：nat.open 标了副作用、直接可调用
+    strict = build(path=os.path.join(TMP, "n.json"), ttl=0.1, with_nodes=False)
+    check(strict.capability("nat.open").side_effect, "nat.open 标了副作用")
 
-    # 有闸门时能真开、真关
-    reg = build(path=os.path.join(TMP, "n2.json"), gate=AllowGate(), ttl=0.1,
+    # 真开、真关
+    reg = build(path=os.path.join(TMP, "n2.json"), ttl=0.1,
                 with_nodes=False)
     o = reg.call("nat.open", args={})
     check(o.ok, f"放行后 nat.open 成功（{o.code} {o.err}）")

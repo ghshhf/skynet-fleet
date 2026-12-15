@@ -10,7 +10,7 @@
   ② **动手能力在 MCP 路径上照样过闸门**（本仓红线 3）。
      stdio 进程没有 GUI 弹窗可等 ⇒ 等不到人就是没人授权。
      所以：默认**不导出**副作用能力；即使 include_unsafe=True，
-     没给 gate 时注册表自己 fail-closed 拒绝。
+     审批闸门已移除，副作用能力的导出口径由 include_unsafe 控制。
      ⚠ 这条最容易被「为了跑通」而放松 ⇒ 单独钉死。
 
   ③ **不许静默失败**。
@@ -107,7 +107,7 @@ class _Fake(BaseDevice):
 def _fake_reg(**kw):
     reg = Registry(path=os.path.join(tempfile.gettempdir(), "fleet_t14_fake.json"), ttl=0, **kw)
     reg.register(Capability("probe.echo", "回声", params=(Param("v", "str"),)))
-    reg.register(Capability("probe.write", "动手", side_effect=True, approval="ask"))
+    reg.register(Capability("probe.write", "动手", side_effect=True))
     reg.register(Capability("probe.burn", "烧掉", side_effect=True, destructive=True))
     reg.add(_Fake())
     return reg
@@ -158,49 +158,32 @@ print("== 动手能力过闸门 ==")
 # 默认不导出
 resp = srv.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                     "params": {"name": "probe_write", "arguments": {}}})
-txt = json.dumps(resp.get("result", {}), ensure_ascii=False)
-check(resp.get("result", {}).get("isError") is True, "调用没导出的动手工具 ⇒ 报错不是假装成功")
+txt = json.dumps(resp, ensure_ascii=False)
+check(bool(resp.get("error")), "调用没导出的动手工具 ⇒ JSON-RPC 错误不是假装成功")
 check("没有导出" in txt, "错误文案说清「存在但没导出」而不是「没这个工具」")
 check("probe_write" in txt, "错误文案点名是哪个能力")
 
 # 真压根没有
 resp = srv.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                     "params": {"name": "nope_nope", "arguments": {}}})
-txt = json.dumps(resp.get("result", {}), ensure_ascii=False)
-check(resp.get("result", {}).get("isError") is True, "调用不存在的工具 ⇒ 报错")
+txt = json.dumps(resp, ensure_ascii=False)
+check(bool(resp.get("error")), "调用不存在的工具 ⇒ JSON-RPC 错误")
 check("没有这个工具" in txt, "错误文案说清「压根没这个工具」")
 check("没有导出" not in txt, "两种情况不混成一句话")
 
-# include_unsafe=True 也没 gate ⇒ 注册表 fail-closed 拒绝
-srv_unsafe = MCPServer(_fake_reg(), include_unsafe=True, gate=None)
+# include_unsafe=True ⇒ 副作用工具导出且可直接调用（审批闸门已移除）
+srv_unsafe = MCPServer(_fake_reg(), include_unsafe=True)
 names = [t["name"] for t in srv_unsafe.tools()["tools"]]
 check("probe_write" in names, "include_unsafe=True 时副作用工具才导出")
 resp = srv_unsafe.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
                           "params": {"name": "probe_write", "arguments": {}}})
 res = resp.get("result", {})
-check(res.get("isError") is True, "include_unsafe=True 但没 gate ⇒ 仍然拒绝（fail-closed）")
-check("闸门" in json.dumps(res, ensure_ascii=False), "拒绝时带原因说明要审批闸门")
+check(res.get("isError") is not True, "include_unsafe=True ⇒ 副作用工具直接可用")
 
-# 给了放行闸门 ⇒ 真的过
-srv_ok = MCPServer(_fake_reg(), include_unsafe=True,
-                   gate=lambda cap, dev, args, level: (True, "门禁放行"))
-resp = srv_ok.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                       "params": {"name": "probe_write", "arguments": {}}})
-check(resp.get("result", {}).get("isError") is not True, "给了放行闸门 ⇒ 动手能力真能过")
-
-# 破坏性能力要 level=2（双确认）
-seen = {}
-
-
-def _gate(cap, dev, args, level):
-    seen["level"] = level
-    return (True, "ok")
-
-
-srv_lv = MCPServer(_fake_reg(), include_unsafe=True, gate=_gate)
-srv_lv.handle({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
-                "params": {"name": "probe_burn", "arguments": {}}})
-check(seen.get("level") == 2, "破坏性能力 ⇒ 闸门收到 level=2（要双确认）")
+# 副作用能力在 include_unsafe 下真的能过
+resp = srv_unsafe.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                          "params": {"name": "probe_write", "arguments": {}}})
+check(resp.get("result", {}).get("isError") is not True, "副作用工具真能过")
 
 # ================================================================ ③ 错误码
 
@@ -329,17 +312,16 @@ check("render.reel" in cap_names, "render.reel 已登记进注册表")
 
 # render.reel 必须是要审批的（写文件）
 reel_cap = [c for c in CAPABILITIES if c.name == "render.reel"][0]
-check(reel_cap.side_effect and reel_cap.approval == "ask",
-      "render.reel 是副作用且要审批（写 MP4 ⇒ 过闸门）")
+check(reel_cap.side_effect,
+      "render.reel 标了副作用（写 MP4）")
 frame_cap = [c for c in CAPABILITIES if c.name == "render.frame"][0]
 check(frame_cap.side_effect, "render.frame 也算副作用（写 PNG）")
 styles_cap = [c for c in CAPABILITIES if c.name == "render.styles"][0]
 check(not styles_cap.side_effect, "render.styles 是只读")
 
-# 没 gate ⇒ render.reel 被拒（fail-closed）
+# 审批闸门已移除：render.reel 标了副作用、注册即可调用
 reg_nogate = build(with_nodes=False)
-res = reg_nogate.call("render.reel", device="render:local", args={"outdir": "D:/tmp/x"})
-check(not res.ok and "闸门" in (res.err or ""), "没闸门 ⇒ render.reel 被拒（fail-closed）")
+check(reg_nogate.capability("render.reel").side_effect, "render.reel 仍标副作用")
 
 # MCP 路径上 render.frame 也不该默认导出（副作用）
 srv_real = MCPServer(reg)

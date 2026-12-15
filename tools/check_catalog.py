@@ -54,8 +54,8 @@ bad_name = [n for n in names if not PAT.match(n)]
 check(not bad_name, "名字都是 domain.verb 形状（越界：%s）" % (bad_name[:4] or "无"))
 
 # 字段自洽
-bad_ap = [c.name for c in caps if c.approval not in ("auto", "ask", "deny")]
-check(not bad_ap, "approval 只在 auto/ask/deny 里（越界：%s）" % (bad_ap[:4] or "无"))
+# approval 档 2026-12-15 整体移除；副作用/破坏性两个布尔标记是唯一口径。
+check(not hasattr(caps[0], "approval"), "approval 档已移除（不再有两套口径）")
 contra = [c.name for c in caps if c.destructive and not c.side_effect]
 check(not contra, "没有「不可逆却没副作用」的矛盾登记（%s）" % (contra[:4] or "无"))
 bad_params = [c.name for c in caps if not isinstance(c.params, tuple)]

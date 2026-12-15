@@ -47,7 +47,7 @@ def _gate(cap, dev, args, level):
 
 
 def main():
-    reg = catalog.build(gate=_gate)
+    reg = catalog.build()
 
     # ---------------- 1. NCC 数学正确性（造不了假的那条）
     rng = np.random.default_rng(0)

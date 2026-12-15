@@ -37,7 +37,7 @@ class _Reg:
     def availability(self, ttl=None):
         return []
 
-    def call(self, cap, args=None, gate=None, device=""):
+    def call(self, cap, args=None, device=""):
         raise AssertionError("遥控页不该调本机能力：" + cap)
 
 

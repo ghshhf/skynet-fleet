@@ -4,7 +4,8 @@
   ① ai.list 离线只读，pollinations 免 key 默认在（零配置开箱即用）
   ② ai.chat 流式回流 + 多后端并发（按 [id] 同屏）
   ③ ai.status 逐后端真探测（**探活的网络 I/O 也假掉**——见下）
-  ④ 审批档 approval：deny 永远拒绝（fail-closed），ask 即便非副作用也要闸门确认
+  ④ 审批闸门已于 2026-12-15 移除：副作用能力不再需要人点确认，注册表层直接放行；
+     destructive 能力仍带标记，语音路径一律拒（这条底线在别处单独钉）
 
 不连外网——pollinations 真连通性是另一回事，那条由真跑验证，不进门禁。
 
@@ -55,7 +56,7 @@ def fake_chat(b, prompt, system="", on_token=None, max_tokens=512, timeout=60):
 
 AB.chat = fake_chat
 
-reg = build(gate=lambda cap, dev, args, level: (True, ""))
+reg = build()
 
 
 # ① ai.list 离线只读，pollinations 免 key 默认在
@@ -245,7 +246,7 @@ urllib.request.urlopen = _orig_urlopen
 AB._resolve_model = _orig_resolve
 
 
-# ⑥ 审批档 approval：deny 永远拒绝；ask 即便非副作用也要闸门
+# ⑥ 审批闸门已移除：副作用/破坏性标记还在，但不再需要注入 gate
 class Mini(BaseDevice):
     kind = "mini"
 
@@ -253,25 +254,22 @@ class Mini(BaseDevice):
         return True, ""
 
     def caps(self):
-        return ("probe.deny_demo", "probe.ask_demo")
+        return ("probe.side_demo", "probe.burn_demo")
 
     def invoke(self, cap, args=None):
         return R.DeviceResult.success(cap, self.name, data={"x": 1})
 
 
 reg.add(Mini("mini:1"))
-reg.register(Capability("probe.deny_demo", "演示拒绝", approval="deny"))
-reg.register(Capability("probe.ask_demo", "演示需确认", approval="ask"))
+reg.register(Capability("probe.side_demo", "演示副作用", side_effect=True))
+reg.register(Capability("probe.burn_demo", "演示破坏性", destructive=True))
 
-r = reg.call("probe.deny_demo", args={})
-check(r.code == "denied", f"approval=deny 永远拒绝（got {r.code}）")
+r = reg.call("probe.side_demo", args={})
+check(r.ok, f"副作用能力无 gate 也放行（got {r.code}）")
 
-gate_no = lambda c, d, a, l: (False, "未确认")
-gate_yes = lambda c, d, a, l: (True, "")
-r = reg.call("probe.ask_demo", args={}, gate=gate_no)
-check(r.code == "denied", "approval=ask 无确认→拒绝")
-r = reg.call("probe.ask_demo", args={}, gate=gate_yes)
-check(r.ok, "approval=ask 有确认→放行")
+r = reg.call("probe.burn_demo", args={})
+check(r.ok, f"破坏性能力非语音路径也放行（got {r.code}）")
+check(reg.capability("probe.burn_demo").destructive, "destructive 标记仍在（供语音路径拦）")
 
 
 # ⑦ 失败分类 + 降级链 failover + 冷却（2026-10-23 新增；学 dsh-our-free-model）

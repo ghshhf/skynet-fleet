@@ -45,7 +45,7 @@ class FakeReg:
     def devices(self):
         return []
 
-    def call(self, name, args=None, gate=None, **kw):
+    def call(self, name, args=None, **kw):
         return types.SimpleNamespace(ok=True, data={}, err="")
 
 

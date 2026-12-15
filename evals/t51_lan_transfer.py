@@ -97,10 +97,10 @@ def main():
     names = {c.name: c for c in CAPABILITIES}
     for n in ("lan.links", "lan.probe", "lan.send", "lan.recv", "lan.recv.stop"):
         check(n in names, "能力表里有 %s" % n)
-    check(names["lan.send"].side_effect and names["lan.send"].approval == "ask",
-          "lan.send 有副作用且要审批（文件出本机）")
-    check(names["lan.recv"].side_effect and names["lan.recv"].approval == "ask",
-          "lan.recv 有副作用且要审批（能往本机写盘）")
+    check(names["lan.send"].side_effect,
+          "lan.send 有副作用（文件出本机）")
+    check(names["lan.recv"].side_effect,
+          "lan.recv 有副作用（能往本机写盘）")
     check(not names["lan.links"].side_effect, "lan.links 是只读，不用审批")
 
     dev = LT.LanTransfer()

@@ -221,13 +221,10 @@ CASES = [
     # ---- T8：语音输入链路（kind=voice）----
     # 必须完全离线：假录音器 + 假 STT 注入，绝不真开麦、绝不真跑模型。
     # 门禁红 = 代码坏了（识别失败没带原因 / 简体 prompt 没传 / token 预算没减
-    # / 两段式闸门松了 / STT 文本被当指令）。
+    # / 语音破坏性底线松了 / STT 文本被当指令）。
+    # 审批流程 2026-12-15 移除，t9_approval（审批弹窗）与 t29_approval_loop
+    # 一并删除；语音路径只剩「不执行破坏性能力」这条注册表底线。
     ("eval_t8_voice", ["evals/t8_voice.py"], HERE, 120),
-    # ---- W2：审批弹窗（真审批）----
-    # 必须完全离线：假设备 + 假注册表，网络 I/O 一律假掉。
-    # 门禁红 = 代码坏了（没确认就执行 / 确认信号能重放 / 超时没拒绝 /
-    # 并发互相堵死 / 401、403 分不清 / 审批记录能跨会话重放）。
-    ("eval_t9_approval", ["evals/t9_approval.py"], HERE, 180),
     # ---- T10：PC 端操控电脑（kind=pc_control）----
     # 必须完全离线：鼠标键盘注入、进程操作、屏幕抓取一律假掉，
     # **绝不真动用户桌面**。门禁红 = 代码坏了（审批档写错 / caps 返对象 /
@@ -334,7 +331,6 @@ CASES = [
     # 全部离线：不连网、不碰真机。
     ("eval_t27_decider_config", ["evals/t27_decider_config.py"], HERE, 90),
     ("eval_t28_link_selfheal", ["evals/t28_link_selfheal.py"], HERE, 90),
-    ("eval_t29_approval_loop", ["evals/t29_approval_loop.py"], HERE, 120),
     ("eval_t30_heartbeat", ["evals/t30_heartbeat.py"], HERE, 90),
     # T31：桌面两套主题的无障碍 + 对比度（P2-13，WCAG AA）
     # 两层判据：① axe 真实引擎，serious/critical 必须为 0；
@@ -554,6 +550,9 @@ CASES = [
     ("eval_t55_download", ["evals/t55_download.py"], HERE, 120),
     ("eval_t5_metrics", ["evals/t5_metrics.py"], HERE, 90),
     ("eval_t6_mcp", ["evals/t6_mcp.py"], HERE, 90),
+    # stdio MCP 客户端：读线程不串包 / _start 不重复起进程 / stderr 不阻塞 /
+    # id 校验。假 server 零外部依赖，钉死「连上了但偶尔没反应」那类难复现的坑。
+    ("eval_mcp_stdio_client", ["evals/test_mcp_stdio_client.py"], HERE, 90),
     ("eval_t7_memory", ["evals/t7_memory.py"], HERE, 90),
     ("eval_t8_relay", ["evals/t8_relay.py"], HERE, 90),
     ("eval_phone_pair", ["evals/test_device_pair.py"], HERE, 90),

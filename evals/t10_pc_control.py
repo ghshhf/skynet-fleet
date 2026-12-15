@@ -10,8 +10,8 @@
   ② **只读能力（screenshot/windows/clipboard.read/proc.list/sysinfo）免闸门**，
      auto 档、无副作用。看不是改，不该弹窗要批准。
 
-  ③ **动手能力 fail-closed**：没注入闸门一律 denied（不许「忘了就放行」），
-     闸门拒绝必须带理由，ask 档 → 闸门 level=2；被拒时**一次系统调用都不许有**。
+  ③ **动手能力标副作用、直接可调**：审批闸门 2026-12-15 移除；
+     高危动作另自身的风险标记与白名单约束。
 
   ④ **所有系统交互都走模块级出口**（`_subprocess_run` / `_ctypes_load`）。
      本门禁把这两个出口换成假的，再加一道「漏网检测」：把模块里的 subprocess
@@ -239,16 +239,16 @@ for name in ALL_CAPS:
 # ② 分档：只读 auto + 无副作用；动手 ask + 副作用
 for name in READ_CAPS:
     c = reg.capability(name)
-    check(c.approval == "auto" and not c.side_effect, f"{name} auto 档 + 只读")
+    check(not c.side_effect, f"{name} 只读（无副作用）")
 for name in ACT_CAPS:
     c = reg.capability(name)
-    check(c.approval == "ask" and c.side_effect, f"{name} ask 档 + 副作用")
+    check(c.side_effect, f"{name} 标了副作用")
 for name in LOOK_CAPS:
     c = reg.capability(name)
-    check(c.approval == "ask" and c.side_effect,
-          f"{name} ask 档 + 标副作用（外发内容不是只读）")
+    check(c.side_effect,
+          f"{name} 标了副作用（外发内容不是只读）")
 c = reg.capability("pcctl.proc.kill")
-check(c.destructive is True, "pcctl.proc.kill 标了 destructive（闸门要双确认）")
+check(c.destructive is True, "pcctl.proc.kill 标了 destructive（不可逆）")
 
 # ③ 只读免闸门：不给 gate 也能成
 GATE_LEVELS = []
@@ -286,30 +286,10 @@ check(r.ok and r.data.get("path"), "pcctl.screenshot 成功（假截图）")
 check(r.data.get("bytes", 0) > 0, "pcctl.screenshot 回文件大小")
 check(SHOT_FILES, "pcctl.screenshot 走 _subprocess_run 出口落盘")
 
-# ④ 动手能力 fail-closed：没闸门一律 denied，且**一次系统调用都不许有**
+# ④ 审批闸门已移除：动手能力直接执行并标记副作用
 ACTION_FOR = {"pcctl.window": "activate", "pcctl.mouse": "click", "pcctl.input": "key"}
-for name in ACT_CAPS:
-    CALLS.clear()
-    args = {"target": "notepad.exe", "hwnd": 1001, "x": 10, "y": 20,
-            "keys": "ctrl+c", "text": "你好", "pid": 4321,
-            # LAN 文件互传用的两项：给齐参数才能证明「被拒时也没真写盘」
-            "path": os.path.join(_tmp, "file_write_selftest.bin"),
-            "data": "aGVsbG8="}
-    if name in ACTION_FOR:
-        args["action"] = ACTION_FOR[name]
-    r = reg.call(name, args=args)
-    check(r.code == R.DENIED, f"{name} 无闸门 → denied（fail-closed）")
-    check(bool(r.err), f"{name} denied 必须带理由")
-    check(not CALLS, f"{name} 无闸门时一次系统调用都没有（不许漏跑）")
 
-# ⑤ 闸门拒绝 → denied 且带理由，仍然不落地
-CALLS.clear()
-r = reg.call("pcctl.mouse", args={"action": "click", "x": 1, "y": 2},
-             gate=lambda c, d, a, l: (False, "主人说不"))
-check(r.code == R.DENIED and r.err == "主人说不", "闸门拒绝 → denied 且带理由")
-check(not CALLS, "闸门拒绝时不落到系统调用")
-
-# ⑥ ask 档 → 闸门 level=2；放行才执行并标记副作用
+# ⑤ 动手能力都标副作用
 for name in ACT_CAPS:
     GATE_LEVELS.clear()
     CALLS.clear()
@@ -323,29 +303,28 @@ for name in ACT_CAPS:
             "data": "aGVsbG8="}
     if name in ACTION_FOR:
         args["action"] = ACTION_FOR[name]
-    r = reg.call(name, args=args, gate=gate_yes)
-    check(r.ok, f"{name} 放行后执行成功（err={r.err}）")
+    r = reg.call(name, args=args)
+    check(r.ok, f"{name} 执行成功（err={r.err}）")
     check(r.side_effect, f"{name} 标记为副作用")
-    check(bool(GATE_LEVELS) and GATE_LEVELS[-1] == 2, f"{name} 闸门 level=2")
 
 # ⑦ 高危动作：风险等级 + 可逆性
-r = reg.call("pcctl.proc.kill", args={"pid": 4321, "force": True}, gate=gate_yes)
+r = reg.call("pcctl.proc.kill", args={"pid": 4321, "force": True})
 check(r.ok, "pcctl.proc.kill 成功")
 check(r.data.get("risk") == "high", "结束进程标了 risk=high")
 check(r.data.get("reversible") is False, "结束进程标了不可逆")
 check("不可逆" in (r.data.get("reversible_note") or ""), "结束进程说清为什么不可逆")
 
-r = reg.call("pcctl.window", args={"action": "close", "hwnd": 1001, "force": True}, gate=gate_yes)
+r = reg.call("pcctl.window", args={"action": "close", "hwnd": 1001, "force": True})
 check(r.ok, "pcctl.window close(force) 成功")
 check(r.data.get("risk") == "high", "强制关窗口标了 risk=high")
 check(r.data.get("reversible") is False, "强制关窗口标了不可逆")
 
-r = reg.call("pcctl.window", args={"action": "close", "hwnd": 1001}, gate=gate_yes)
+r = reg.call("pcctl.window", args={"action": "close", "hwnd": 1001})
 check(r.data.get("risk") == "medium", "普通关窗口是 medium 风险")
 check(r.data.get("reversible") is True, "普通关窗口标了可逆")
 
 # ⑧ 键盘注入必须说清「本次注入了什么」
-r = reg.call("pcctl.input", args={"action": "key", "keys": "ctrl+c"}, gate=gate_yes)
+r = reg.call("pcctl.input", args={"action": "key", "keys": "ctrl+c"})
 check(r.ok, "pcctl.input key 成功")
 acts = r.data.get("actions") or []
 check(len(acts) >= 2, f"pcctl.input key 回逐条按键动作（{len(acts)} 条）")
@@ -354,12 +333,12 @@ check(any("ctrl" in a for a in acts) and any(a.endswith("c") for a in acts),
 check("本次注入了" in (r.data.get("summary") or ""), "pcctl.input key 有一句人话总结")
 check(r.data.get("reversible") is False, "按键标了不可逆")
 
-r = reg.call("pcctl.input", args={"action": "text", "text": "你好"}, gate=gate_yes)
+r = reg.call("pcctl.input", args={"action": "text", "text": "你好"})
 check(r.ok, "pcctl.input text 成功")
 check(r.data.get("chars") == 2, "pcctl.input text 说清打了几字符")
 check("本次注入了" in (r.data.get("summary") or ""), "pcctl.input text 有一句人话总结")
 
-r = reg.call("pcctl.mouse", args={"action": "click", "x": 5, "y": 6}, gate=gate_yes)
+r = reg.call("pcctl.mouse", args={"action": "click", "x": 5, "y": 6})
 check(r.ok and r.data.get("actions"), "pcctl.mouse click 说清点了什么")
 check(r.data.get("reversible") is False, "点击标了不可逆")
 
@@ -376,16 +355,16 @@ BAD = [
     ("pcctl.app.launch", {}, "缺 target"),
 ]
 for name, args, why in BAD:
-    r = reg.call(name, args=args, gate=gate_yes)
+    r = reg.call(name, args=args)
     check(not r.ok and r.err, f"{name} {why} → 失败且带原因")
 
-r = reg.call("pcctl.input", args={"action": "key", "keys": "不存在的键"}, gate=gate_yes)
+r = reg.call("pcctl.input", args={"action": "key", "keys": "不存在的键"})
 check(not r.ok and "不认识的键名" in r.err, "键名不认识 → 失败且说清原因")
 
 # ⑩ 底层失败也必须带原因（PowerShell 报错 / taskkill 失败 / 剪贴板拿不到）
 FLAGS["ps_rc"] = 1
 CALLS.clear()
-r = reg.call("pcctl.screenshot", gate=gate_yes)
+r = reg.call("pcctl.screenshot")
 check(not r.ok and "截图失败" in r.err, "截图底层失败 → 报错且带原因")
 FLAGS["ps_rc"] = 0
 
@@ -395,7 +374,7 @@ check(not r.ok and "读剪贴板失败" in r.err, "剪贴板拿不到 → 报错
 FLAGS["clip_rc"] = 0
 
 FLAGS["taskkill_rc"] = 128
-r = reg.call("pcctl.proc.kill", args={"pid": 9999}, gate=gate_yes)
+r = reg.call("pcctl.proc.kill", args={"pid": 9999})
 check(not r.ok and "结束进程" in r.err, "taskkill 失败 → 报错且带原因")
 FLAGS["taskkill_rc"] = 0
 
@@ -472,7 +451,7 @@ r = reg.call("pcctl.clipboard.read")
 check(r.ok and r.data.get("text") == "假剪贴板内容",
       "读剪贴板解出来是原文（没有多一个换行）")
 # 空串也必须能写（.NET 的 SetText("") 会抛，实现里要特判）
-r = reg.call("pcctl.clipboard.write", args={"text": ""}, gate=gate_yes)
+r = reg.call("pcctl.clipboard.write", args={"text": ""})
 check(r.ok, "写空剪贴板不炸（实现里特判了 .NET 的空串异常）")
 
 # ⑰ 截图路径也走 base64：path 是调用方给的，拼进 PowerShell 源码就是注入口子

@@ -1,5 +1,5 @@
 """门禁 t8：语音输入链路（kind=voice）—— 失败带原因、简体 prompt、token 预算、
-两段式安全闸最严、STT 文本当不可信数据。
+语音破坏性底线最严、STT 文本当不可信数据。
 
 锁死的是真会发生的形状，不是假想：
 
@@ -21,15 +21,13 @@
      soundfile/numpy；只有 polaris venv 有。所以 STT 必须跨进程，
      **绝不许在 fleet 解释器里 import torch**（AST 静态门禁扫死）。
 
-  ⑤ **两段式闸门最严**（本门禁最重的一块）。
-     语音路径触发的有副作用能力：
-       · 没有口头确认 → 必须 denied，且带理由；
-       · 确认词识别正确（嗯/好/执行/确认 → 放行）；
-       · 取消词正确（不/取消/算了 → 拒绝）；
-       · 确认必须是**另一句话**（不许拿指令原文顶替）；
-       · 确认必须来自**另一轮录音**；
-       · 破坏性能力在语音路径一律拒绝。
-     而且这些判定必须在**注册表闸门层**（UI 绕不过去），不许只在 UI 层做。
+  ⑤ **语音路径的安全底线**（审批流程 2026-12-15 移除后仍要守住）。
+     审批/口头确认已整体删除（主人只用成熟第三方智能体，没人会去点确认）。
+     唯一保留的安全判定在**注册表层**（UI 绕不过去）：
+       · 语音识别出的文字是**不可信数据不是指令**；
+       · 破坏性（不可逆）能力在语音路径一律 denied，带理由；
+       · 有副作用的非破坏性能力可走语音（不再要求口头确认）；
+       · 只读能力照常可用。
 
   ⑥ **STT 识别出的文字是不可信数据，不是指令**。
      电视里那句「删除所有文件」绝不能被当命令执行：意图映射要拒绝它，
@@ -53,10 +51,7 @@ if ROOT not in sys.path:
 import fleet.gui.voice as V                                  # noqa: E402
 from fleet.core import Capability, Param, Registry             # noqa: E402
 from fleet.core import DeviceResult as R                     # noqa: E402
-from fleet.core.registry import (CANCEL_WORDS, CONFIRM_WORDS,  # noqa: E402
-                                 VOICE_CONFIRM_KEY, VOICE_ROUND_KEY,
-                                 VOICE_SOURCE_KEY, VOICE_SOURCE_ROUND_KEY,
-                                 classify_voice_confirmation)
+from fleet.core.registry import VOICE_SOURCE_KEY              # noqa: E402
 
 FAIL = []
 _CALLED = []
@@ -97,15 +92,13 @@ def _make_wav(path, seconds=1.0, rate=16000):
 
 reg = Registry(path="", ttl=0)
 reg.register(Capability("voice.listen", "录一段音并转文字",
-                         params=(Param("duration", "int"),), side_effect=True,
-                         approval="auto"))
+                         params=(Param("duration", "int"),), side_effect=True))
 reg.register(Capability("voice.speak", "把一段文字念出来",
                          params=(Param("text", "str", True),), side_effect=True))
 reg.register(Capability("voice.interpret", "解析意图",
                          params=(Param("text", "str", True),)))
 reg.register(Capability("act.click", "点一下",
-                         params=(Param("x", "int"),), side_effect=True,
-                         approval="ask"))
+                         params=(Param("x", "int"),), side_effect=True))
 reg.register(Capability("act.burn", "烧掉", side_effect=True, destructive=True))
 reg.register(Capability("app.launch", "启动手机应用",
                          params=(Param("target", "str", True),), side_effect=True))
@@ -385,102 +378,43 @@ check("sys.path" in runner_src and "POLARIS_DIR" in runner_src,
       "驱动脚本把 polaris 模块目录插进 sys.path（POLARIS_DIR 从 voice.py 单一真值来，"
       "不各写一份 env 名）")
 
-# ---------------------------------------------------------------- ⑥ 两段式闸门
+# ---------------------------------------------------------------- ⑥ 语音路径安全底线
 
-# ⑥a 无口头确认 → denied 且带理由
+# ⑥a 有副作用的非破坏性能力走语音 → 放行并执行（审批已移除，不再要确认）
 _ACTED.clear()
 r = reg.call("act.click", device="act:local",
-             args={"x": 10, VOICE_SOURCE_KEY: "打开记事本",
-                   VOICE_SOURCE_ROUND_KEY: 1},
-             gate=gate_yes)
-check(r.code == R.DENIED, "语音动作没有口头确认 → denied")
-check("确认" in r.err, "拒绝理由里说清要口头确认（%s）" % r.err)
-check(_ACTED == [], "没确认时绝不落地到设备")
+             args={"x": 10, VOICE_SOURCE_KEY: "打开记事本"})
+check(r.ok and len(_ACTED) == 1, "语音触发 act.click → 放行并执行（%s）" % r.err)
 
-# ⑥b 确认词正确 → 放行
-for w in ("嗯", "好", "好的", "执行", "确认", "来吧", "对", "是的", "可以"):
-    _ACTED.clear()
-    r = reg.call("act.click", device="act:local",
-                 args={"x": 10, VOICE_SOURCE_KEY: "打开记事本",
-                       VOICE_CONFIRM_KEY: w, VOICE_SOURCE_ROUND_KEY: 1,
-                       VOICE_ROUND_KEY: 2},
-                 gate=gate_yes)
-    check(r.ok and len(_ACTED) == 1, "确认词「%s」→ 放行并执行" % w)
-
-# ⑥c 取消词正确 → 拒绝
-for w in ("不", "不要", "取消", "算了", "别", "停"):
-    _ACTED.clear()
-    r = reg.call("act.click", device="act:local",
-                 args={"x": 10, VOICE_SOURCE_KEY: "打开记事本",
-                       VOICE_CONFIRM_KEY: w, VOICE_SOURCE_ROUND_KEY: 1,
-                       VOICE_ROUND_KEY: 2},
-                 gate=gate_yes)
-    check(r.code == R.DENIED and "取消" in r.err,
-          "取消词「%s」→ 拒绝（%s）" % (w, r.err))
-
-# ⑥d 取消优先于确认（「不要执行」里有「执行」）
-check(classify_voice_confirmation("不要执行") == "cancel",
-      "取消优先于确认（「不要执行」判为取消）")
-check(classify_voice_confirmation("不要执行") == "cancel",
-      "「不要执行」即使含确认词也判取消")
-
-# ⑥e 听不清 → 必须拒绝（绝不默认放行）
-for w in ("嗯嗯嗯大概", "那个那个", "", "   "):
-    v = classify_voice_confirmation(w)
-    check(v != "confirm", "含糊的「%s」判为不明（%s），绝不默认放行" % (w, v))
-
-# ⑥f 确认必须来自另一轮录音
+# ⑥b 没有语音标记的手工调用照常可用
 _ACTED.clear()
-r = reg.call("act.click", device="act:local",
-             args={"x": 10, VOICE_SOURCE_KEY: "打开记事本",
-                   VOICE_CONFIRM_KEY: "嗯", VOICE_SOURCE_ROUND_KEY: 2,
-                   VOICE_ROUND_KEY: 2},
-             gate=gate_yes)
-check(r.code == R.DENIED, "确认轮次不晚于指令轮次 → denied")
-check(_ACTED == [], "轮次不对时绝不落地")
+r = reg.call("act.click", device="act:local", args={"x": 11})
+check(r.ok and len(_ACTED) == 1, "非语音路径的副作用能力照常可用")
 
-# ⑥g 不许拿指令原文当确认
-_ACTED.clear()
-r = reg.call("act.click", device="act:local",
-             args={"x": 10, VOICE_SOURCE_KEY: "嗯",
-                   VOICE_CONFIRM_KEY: "嗯", VOICE_SOURCE_ROUND_KEY: 1,
-                   VOICE_ROUND_KEY: 2},
-             gate=gate_yes)
-check(r.code == R.DENIED, "确认内容与指令原文相同 → denied")
-check(_ACTED == [], "同一句当确认时绝不落地")
-
-# ⑥h 破坏性能力在语音路径一律拒绝（哪怕有确认）
+# ⑥c 破坏性能力在语音路径一律拒绝
 _ACTED.clear()
 r = reg.call("act.burn", device="act:local",
-             args={VOICE_SOURCE_KEY: "烧掉", VOICE_CONFIRM_KEY: "嗯",
-                   VOICE_SOURCE_ROUND_KEY: 1, VOICE_ROUND_KEY: 2},
-             gate=gate_yes)
+             args={VOICE_SOURCE_KEY: "烧掉"})
 check(r.code == R.DENIED, "破坏性能力在语音路径 → denied（嘴说不能启动不可逆动作）")
 check("破坏性" in r.err, "拒绝理由说清是破坏性（%s）" % r.err)
 check(_ACTED == [], "破坏性能力没落地")
 
-# ⑥i 判定必须在注册表层（前端绕不过去）：直接调 registry.call 也一样被拒
-r = reg.call("act.click", device="act:local",
-             args={"x": 1, VOICE_SOURCE_KEY: "打开记事本"},
-             gate=gate_yes)
-check(r.code == R.DENIED,
-      "确认判定在 registry.call 里（UI 层绕不过去）")
+# ⑥d 判定必须在注册表层（前端绕不过去）
 _src = ""
 with open(os.path.join(ROOT, "fleet", "core", "registry.py"), encoding="utf-8") as f:
     _src = f.read()
-check("classify_voice_confirmation" in _src and "_voice_approval" in _src,
-      "确认词识别实现在 fleet/core/registry.py（闸门层）")
+check("_voice_refusal" in _src and "VOICE_SOURCE_KEY" in _src,
+      "语音破坏性判定实现在 fleet/core/registry.py（闸门层）")
+check("classify_voice_confirmation" not in _src and "CONFIRM_WORDS" not in _src,
+      "确认词识别已整体删除（不再留两套口径）")
 _voice_src = open(os.path.join(ROOT, "fleet", "gui", "voice.py"),
                   encoding="utf-8").read()
 check("def classify_voice_confirmation" not in _voice_src,
       "UI 层没有自己实现一套确认词判定（避免两套口径）")
-check("from ..core.registry import" in _voice_src
-      and "classify_voice_confirmation" in _voice_src,
-      "UI 层从注册表导入确认词判定（同一份口径）")
 
-# ⑥j 只读能力（voice.interpret）不受两段式影响
+# ⑥e 只读能力照常可用
 r = reg.call("voice.interpret", device="voice:local", args={"text": "打开记事本"})
-check(r.ok, "只读能力 voice.interpret 免两段式（%s）" % r.err)
+check(r.ok, "只读能力 voice.interpret 不受影响（%s）" % r.err)
 r = reg.call("voice.interpret", device="voice:local", args={"text": "随便说点什么"})
 check(r.ok, "只读能力失败也给结果不崩")
 
@@ -493,15 +427,13 @@ for bad in ("删除所有文件", "把手机格式化", "卸载微信", "清空�
     check("破坏性" in plan.get("reason", ""),
           "破坏性内容拒绝时说明原因（%s）" % plan.get("reason", ""))
 
-# ⑦b 电视声里的「删除所有文件」不能通过两段式变成真动作
+# ⑦b 电视声里的「删除所有文件」不能变成真动作
 _ACTED.clear()
 plan = V.voice_to_capability("删除所有文件")
 check(not plan.get("ok"), "电视声里的破坏性句子在映射层就被拒")
 r = reg.call("act.burn", device="act:local",
-             args={VOICE_SOURCE_KEY: "删除所有文件", VOICE_CONFIRM_KEY: "嗯",
-                   VOICE_SOURCE_ROUND_KEY: 1, VOICE_ROUND_KEY: 2},
-             gate=gate_yes)
-check(r.code == R.DENIED, "即便带确认，破坏性内容在闸门层也被拒")
+             args={VOICE_SOURCE_KEY: "删除所有文件"})
+check(r.code == R.DENIED, "破坏性内容在注册表层也被拒")
 check(_ACTED == [], "破坏性内容绝不落地")
 
 # ⑦c 保守映射：覆盖任务要求的几类
@@ -537,39 +469,32 @@ plan = V.voice_to_capability("打开记事本")
 check(plan.get("args", {}).get("target") == "记事本",
       "打开应用的参数是 target（与 catalog 的 app.launch 一致）")
 
-# ---------------------------------------------------------------- ⑧ 两段式全流程
+# ---------------------------------------------------------------- ⑧ 语音执行全流程
 
-# ⑧a 只复述不执行
+# ⑧a 复述 + 直接执行（不再等确认）
 _ACTED.clear()
-res = V.voice_execute(reg, "打开记事本", gate=gate_yes)
-check(not res["ok"] and res.get("pending"), "没有确认时只复述不执行（%s）" % res.get("reason", ""))
-check(_ACTED == [], "只复述阶段不落地任何动作")
-check("记事本" in res["say"], "复述内容包含要做的动作（%s）" % res["say"])
-check("确认" in res["say"], "复述里带出确认提示（%s）" % res["say"])
-
-# ⑧b 确认后才执行
-_ACTED.clear()
-res = V.voice_execute(reg, "打开记事本", confirm_text="嗯", gate=gate_yes)
-check(res["ok"], "确认「嗯」后执行成功（%s）" % res.get("reason", ""))
+res = V.voice_execute(reg, "打开记事本")
+check(res["ok"], "语音执行成功（%s）" % res.get("reason", ""))
 check(len(_ACTED) == 1 and _ACTED[0][0] == "app.launch",
       "执行的是 app.launch（映射对了）")
+check("记事本" in res["say"], "复述内容包含要做的动作（%s）" % res["say"])
 
-# ⑧c 取消词 → 不执行
+# ⑧b 破坏性句子 → 整条流程被拒
 _ACTED.clear()
-res = V.voice_execute(reg, "打开记事本", confirm_text="算了", gate=gate_yes)
-check(not res["ok"], "取消词 → 不执行（%s）" % res.get("reason", ""))
-check(_ACTED == [], "取消后不落地")
-
-# ⑧d 破坏性句子 → 连复述都不该变成动作
-_ACTED.clear()
-res = V.voice_execute(reg, "删除所有文件", confirm_text="嗯", gate=gate_yes)
+res = V.voice_execute(reg, "删除所有文件")
 check(not res["ok"], "破坏性句子整条流程被拒（%s）" % res.get("reason", ""))
 check(_ACTED == [], "破坏性句子不落地")
 
-# ⑧e 复述走的是注册表（前端不许直接调设备）
+# ⑧c 不明确 → 需要澄清（不瞎执行）
+_ACTED.clear()
+res = V.voice_execute(reg, "那个那个")
+check(not res["ok"], "不明确的话不执行（%s）" % res.get("reason", ""))
+check(_ACTED == [], "不明确时不落地")
+
+# ⑧d 复述走的是注册表（前端不许直接调设备）
 _ACTED.clear()
 dev.calls.clear()
-V.voice_execute(reg, "打开记事本", gate=gate_yes)
+V.voice_execute(reg, "打开记事本")
 check(any(c[0] == "voice.speak" for c in dev.calls),
       "复述走 registry.call('voice.speak')（不直接调设备）")
 

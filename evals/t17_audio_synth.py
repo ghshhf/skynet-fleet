@@ -21,7 +21,7 @@
   ⑤ **零第三方依赖。** 引入 Tone.js / SDL / numpy 这些是给浏览器/游戏用的，
      本仓是后端进程。⇒ 本文件不许 import 任何第三方音频库。
 
-  ⑥ **audio.synth 写文件 ⇒ 副作用 ⇒ 没闸门时 fail-closed。**
+  ⑥ **audio.synth 写文件 ⇒ 副作用标记；闸门已移除，直接可调。**
 
 **全离线**：不联网、不装任何东西，合成全在内存与临时目录里完成。
 """
@@ -142,22 +142,17 @@ def main():
     check(len((r.get("data") or {}).get("presets") or []) >= 5,
           "audio.presets 返回了预设清单")
 
-    # 没闸门 ⇒ fail-closed
+    # 审批闸门已移除：audio.synth 直接可调并落盘
     dest = os.path.join(tmp, "out.wav")
     r = reg.call("audio.synth", args={"spec": "chime", "seed": "x", "out": dest})
-    check(r.get("ok") is False, "audio.synth 没闸门时被拒绝")
-    check(r.get("code") == "denied", "拒绝码是 denied")
-    check(not os.path.exists(dest), "被拒时没有偷偷写文件")
-
-    # 有闸门 ⇒ 放行并落盘
-    r = reg.call("audio.synth", args={"spec": "chime", "seed": "x", "out": dest},
-                 gate=lambda c, d, a_, l: (True, ""))
+    check(r.get("ok") is True, "audio.synth 无 gate 也能执行")
+    r = reg.call("audio.synth", args={"spec": "chime", "seed": "x", "out": dest})
     check(r.get("ok") is True, "audio.synth 有闸门时放行（err=%r）" % r.get("err"))
     check(os.path.exists(dest) and os.path.getsize(dest) > 1000,
           "放行后 WAV 真的落盘了")
 
     # 能力层报错也要带原因（不许静默失败）
-    r = reg.call("audio.synth", args={"spec": "nope"}, gate=lambda c, d, a_, l: (True, ""))
+    r = reg.call("audio.synth", args={"spec": "nope"})
     check(r.get("ok") is False, "陌生预设在能力层报错")
     check("只认这几种" in (r.get("err") or ""),
           "能力层的错误里带原因（说清只认哪几种）")
@@ -166,8 +161,7 @@ def main():
     # 不给 out 时也必须落进仓库内 audio_out（不是 %TEMP%），且结果里
     # side_effect 恒为 True——它**每次都写文件**，原来 `bool(out)` 会在
     # out 为空时谎报 False，骗过上层「有没有副作用」判定。
-    r = reg.call("audio.synth", args={"spec": "chime", "seed": "t17-default"},
-                 gate=lambda c, d, a_, l: (True, ""))
+    r = reg.call("audio.synth", args={"spec": "chime", "seed": "t17-default"})
     check(r.get("ok") is True, "audio.synth 不给 out 也能合成（err=%r）" % r.get("err"))
     out_path = (r.get("data") or {}).get("path") or ""
     check(bool(out_path) and "audio_out" in out_path,

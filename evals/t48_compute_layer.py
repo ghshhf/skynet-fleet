@@ -327,10 +327,9 @@ def main():
         section("⑧ GUI 端点：带上真实 HTTP 层")
         import urllib.error
         import urllib.request
-        from fleet.gui.approval import ApprovalBroker
         from fleet.gui.server import FleetServer
 
-        srv = FleetServer(port=0, approval=ApprovalBroker())
+        srv = FleetServer(port=0)
         port = srv.start()
         token = srv.page_url("light").split("#t=", 1)[1].split("&")[0]
         base = srv.base_url

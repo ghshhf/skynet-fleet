@@ -18,8 +18,8 @@
   ③ **内核不在 ⇒ 能力不可用，且必须说清怎么装。**
      不许静默降级成「搜不了就返回空」——空回是最阴的失败。
 
-  ④ **副作用能力没闸门时必须 fail-closed。**
-     `web.download` 要写本地文件 ⇒ 没注入 gate 必须是 denied，不是「先写了再说」。
+  ④ **副作用能力注册了就能调。**
+     审批闸门 2026-12-15 移除，`web.download` 写本地文件不再需要 gate。
 
   ⑤ **`check` 判定的是「内核在不在」，不是「netforce 在不在」。**
      netforce 仓库装了不代表 `skynet/` 子包装上了（它可以是老版本）。
@@ -335,20 +335,13 @@ def main():
         r = reg.call("web.structure", args={"url": "https://fake.example"})
         check(r.get("ok") is True, "web.structure 能调通（err=%r）" % r.get("err"))
 
-        # ---------- ⑧ 副作用能力没闸门 ⇒ fail-closed ----------
+        # ---------- ⑧ 副作用能力不再需要闸门 ----------
         dest = os.path.join(tmp, "out.bin")
         r = reg.call("web.download", args={"url": "https://fake.example/f",
                                           "dest": dest})
-        check(r.get("ok") is False, "web.download 没闸门时被拒绝")
-        check(r.get("code") == "denied", "拒绝码是 denied（不是普通失败）")
-        check(not os.path.exists(dest), "被拒时没有偷偷写文件")
-
-        # 有闸门 ⇒ 放行
-        r = reg.call("web.download", args={"url": "https://fake.example/f",
-                                          "dest": dest},
-                     gate=lambda c, d, a, l: (True, ""))
-        check(r.get("ok") is True, "web.download 有闸门时放行（err=%r）" % r.get("err"))
-        check(os.path.exists(dest), "放行后文件真的落盘了")
+        check(r.get("ok") is True, "web.download 无 gate 也能执行")
+        check(capd.side_effect is True, "web.download 仍标副作用（供 UI 提示）")
+        check(os.path.exists(dest), "执行后文件真的落盘了")
 
         # ---------- ⑨ 缺 url ⇒ 说清缺什么，不许静默 ----------
         r = reg.call("web.fetch", args={})

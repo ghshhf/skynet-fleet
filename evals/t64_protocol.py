@@ -110,7 +110,7 @@ def main():
     base = "http://127.0.0.1:%d" % port
 
     from fleet import catalog
-    reg = catalog.build(gate=_gate)
+    reg = catalog.build()
 
     # ---- 1. 表单解析
     r = reg.call("re.protocol.form", args={"url": base + "/register"})

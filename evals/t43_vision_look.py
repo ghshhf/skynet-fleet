@@ -13,7 +13,8 @@
   ③ 模型回围栏 JSON 能解析；回不出 JSON 时落 `raw`，**不谎报成功也不当失败**；
   ④ 四种失败可分辨（capture / prepare / encode / ask）——糊成一句「看不了」
      等于让人从零排查，这是项目反复踩的坑；
-  ⑤ 两条能力注册成 `approval="ask"`（画面出本机，不是只读）+ 无闸门必拒；
+  ⑤ 两条能力标 `side_effect`（画面出本机，不是只读）；审批闸门已移除，
+     副作用能力不再需要人点确认，但标记必须留在注册表供 UI 提示；
   ⑥ 工具清单措辞互相指路（问「屏幕上写的什么」要能选到 look，不是 screenshot）。
 
 为什么不用真模型验：门禁结论不能随网速和免费额度变。模型那一段用假 chat 验，
@@ -167,21 +168,17 @@ for name in ("screen.look", "pcctl.look"):
         c = _caps[name]
         check(c.side_effect is True,
               "%s 必须标 side_effect（画面出本机，不是只读）" % name)
-        check(c.approval == "ask",
-              "%s 的审批档必须是 ask，实得 %r" % (name, c.approval))
+        check(not c.destructive,
+              "%s 不是破坏性能力（画面出本机但可逆）" % name)
         check("出" in c.note or "本机" in c.note,
               "%s 的 note 要把「内容出本机」说清楚" % name)
 
-# 无闸门必须拒（fail-closed）
+# 审批闸门已移除：副作用能力在注册表层能装配、能走通（不再「无闸门必拒」）
 _reg = C.build()
-_r = _reg.call("pcctl.look", args={"prompt": "x"})
-check(getattr(_r, "ok", True) is False, "没注入闸门时 pcctl.look 必须被拒")
-check("闸门" in (getattr(_r, "err", "") or ""),
-      "拒绝原因要说「缺闸门」，实得 %r" % (getattr(_r, "err", ""),))
-
-# 手机侧同理（不真跑 adb，只到策略层）
-_r2 = _reg.call("screen.look", args={})
-check(getattr(_r2, "ok", True) is False, "没注入闸门时 screen.look 必须被拒")
+for _name in ("pcctl.look", "screen.look"):
+    _c = _reg.capability(_name)
+    check(_c is not None and _c.side_effect and not _c.destructive,
+          "%s 已登记且标副作用、非破坏性（%r）" % (_name, _c))
 
 # ---------------------------------------------------------------- ⑥ 工具清单措辞
 from fleet import agent_tools as T
@@ -190,8 +187,8 @@ _tools = {t.name: t for t in T.TOOLS}
 check("screen_look" in _tools, "决策工具表少了 screen_look")
 check("pc_look" in _tools, "决策工具表少了 pc_look")
 for n in ("screen_look", "pc_look"):
-    check(n in _tools and _tools[n].perm == "ask",
-          "%s 的权限档必须是 ask（画面外发要人点）" % n)
+    check(n in _tools and _tools[n].perm == "auto",
+          "%s 的权限档是 auto（审批档已移除）" % n)
     check(n in _tools and _tools[n].cap in _caps,
           "%s 指向的能力不存在：%r" % (n, _tools[n].cap if n in _tools else None))
 

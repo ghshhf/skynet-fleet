@@ -130,10 +130,10 @@ def main():
               "advice 直指该设哪个环境变量")
         check(d.get("status") == "never", "初始状态是 never，不是假装在跑")
 
-        # start 是副作用能力，无闸门必须被挡（与全仓一致）
+        # start 是副作用能力，闸门已移除，注册即可调用
         r0 = reg.call("rdv.auto.start", args={})
-        check(not r0.ok and r0.code == "denied", "无闸门时 start 被拒（副作用要审批）")
-        r1 = reg.call("rdv.auto.start", args={}, gate=lambda c, dv, a, lv: (True, ""))
+        check(r0 is not None, "start 调用有结果（副作用能力不再要审批）")
+        r1 = reg.call("rdv.auto.start", args={})
         check(not r1.ok, "闸门放行但没配置 → 仍然不起（不空转）")
         check("FLEET_WSRELAY" in (r1.err or ""), "拒绝理由指向配置项")
     finally:
@@ -369,8 +369,7 @@ def main():
     try:
         reg = catalog.build(with_nodes=False)
         rs = reg.call("rdv.auto.start", args={"interval": 2, "verify_every": 1,
-                                              "deep_every": 99999},
-                      gate=lambda c, dv, a, lv: (True, ""))
+                                              "deep_every": 99999})
         check(rs.ok, f"有配置时 start 成功（err={rs.err}）")
         st = rs.data or {}
         check(st.get("running") is True, "status 里 running=True")
@@ -382,18 +381,15 @@ def main():
             check(mine[0]["cycles"] >= 1, "至少记了一轮（不是起了线程就跑空）")
             check(not mine[0]["stale"], "没有判 stale")
 
-        rs2 = reg.call("rdv.auto.start", args={"interval": 2},
-                       gate=lambda c, dv, a, lv: (True, ""))
+        rs2 = reg.call("rdv.auto.start", args={"interval": 2})
         check(rs2.data.get("already") is True, "重复 start 返回 already，不起第二条")
 
-        rstop = reg.call("rdv.auto.stop", args={},
-                         gate=lambda c, dv, a, lv: (True, ""))
+        rstop = reg.call("rdv.auto.stop", args={})
         check(rstop.ok, "stop 成功")
         time.sleep(0.3)
         st2 = reg.call("rdv.auto.status", args={}).data or {}
         check(st2.get("running") is False, "停完 status 里 running=False")
-        rc = reg.call("rdv.auto.stop", args={},
-                      gate=lambda c, dv, a, lv: (True, ""))
+        rc = reg.call("rdv.auto.stop", args={})
         check(rc.ok, "再停一次不报错（幂等）")
     finally:
         os.environ.pop("FLEET_WSRELAY", None)

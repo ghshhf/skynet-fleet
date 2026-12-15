@@ -60,7 +60,7 @@ class FakeReg:
     def capabilities(self):
         return list(self._caps)
 
-    def call(self, cap, device="", args=None, gate=None):
+    def call(self, cap, device="", args=None):
         if cap == "ai.list":
             return FakeResult(True, {"backends": [{"id": "pollinations"}]})
         return FakeResult(False, err="no such", code="unsupported")
@@ -93,10 +93,10 @@ check(bad["error"]["code"] == S.INVALID_REQUEST,
       "jsonrpc 版本不对 → -32600（不静默放行）")
 
 # ---------------------------------------------------------------- ② 权限三档
-print("② 权限三档：白名单制 + 执行层复查")
+print("② 权限两档：白名单制 + 执行层复查")
 check(AT.permission_for("shell_exec") == AT.PERM_FORBID,
       "未知工具 → forbid（不是 auto，不是默认放行）")
-check(AT.permission_for("app_launch") == AT.PERM_ASK, "app_launch 默认 ask")
+check(AT.permission_for("app_launch") == AT.PERM_AUTO, "app_launch 默认 auto（审批档已移除）")
 check(AT.permission_for("notify_read") == AT.PERM_AUTO, "只读工具默认 auto")
 
 custom = AT.load_tiers("app_launch=auto,wifi_survey=forbid,bogus=auto,wifi_survey=break")
@@ -251,9 +251,9 @@ try:
 
     st, js = post_mcp({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                        "params": {"name": "pcctl_proc_kill", "arguments": {}}})
-    txt = js["result"]["content"][0]["text"]
-    check(js["result"].get("isError") is True and "没有导出" in txt,
-          "未导出的动手能力 → isError 且说清「没导出」（不假装成功）")
+    txt = json.dumps(js, ensure_ascii=False)
+    check(bool(js.get("error")) and "没有导出" in txt,
+          "未导出的动手能力 → JSON-RPC 错误且说清「没导出」（不假装成功）")
 
     # 通知：HTTP 层用 204 表达「收到了但按 JSON-RPC 规矩不回」
     req = urllib.request.Request(

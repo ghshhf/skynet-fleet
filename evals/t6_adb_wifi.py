@@ -10,8 +10,8 @@
   ② **只读能力（list/scan/info）免闸门**，auto 档、无副作用。
      「看这一侧有什么」不是动手，不该弹窗要批准。
 
-  ③ **动手能力 fail-closed**：没注入闸门一律 denied（不许「忘了就放行」），
-     闸门拒绝必须带理由，ask 档 → 闸门 level=2。
+  ③ **动手能力标副作用**：审批闸门 2026-12-15 移除，注册即可调用；
+     副作用标记仍留在注册表供 UI 提示。
 
   ④ **shell 白名单是代码级硬边界**：写操作（rm / pm uninstall / settings put /
      am start / reboot …）一律 denied 且带理由，**闸门放行也没用**——
@@ -201,12 +201,12 @@ for name in ALL_CAPS:
 # ② 只读能力：auto 档 + 无副作用
 for name in READ_CAPS:
     c = reg.capability(name)
-    check(c.approval == "auto" and not c.side_effect, f"{name} auto 档 + 只读")
+    check(not c.side_effect, f"{name} 只读（无副作用）")
 
 # ③ 动手能力：ask 档 + 副作用
 for name in ACT_CAPS:
     c = reg.capability(name)
-    check(c.approval == "ask" and c.side_effect, f"{name} ask 档 + 副作用")
+    check(c.side_effect, f"{name} 标了副作用")
 
 
 # ---------------------------------------------------------------- 闸门
@@ -350,27 +350,8 @@ check("预算" in (r.data.get("note") or ""),
 check(r.data.get("seconds_budget") == 1, "墙钟预算值如实回传")
 AW._probe_tcp = fake_probe_tcp          # 换回快探针，后面的断言还要用它
 
-# ⑤ 动手能力 fail-closed：没闸门一律 denied，且**一条 adb 都不发**
+# ⑤ 审批闸门已移除：动手能力注册表层直接调用并标副作用
 for name in ACT_CAPS:
-    CALLS.clear()
-    args = {"target": "192.168.1.50:5555", "addr": "192.168.1.50:5555",
-            "code": "123456", "cmd": "ls /sdcard", "package": "com.ads.evil",
-            "apk": "x.apk"}
-    r = reg.call(name, args=args)
-    check(r.code == R.DENIED, f"{name} 无闸门 → denied（fail-closed）")
-    check(bool(r.err), f"{name} denied 必须带理由")
-    check(not CALLS, f"{name} 无闸门时一条 adb 都不发（不许漏跑）")
-
-# ⑥ 闸门拒绝 → denied 且带理由
-CALLS.clear()
-r = reg.call("adb.wifi.connect", args={"addr": "192.168.1.50:5555"},
-             gate=lambda c, d, a, l: (False, "主人说不"))
-check(r.code == R.DENIED and r.err == "主人说不", "闸门拒绝 → denied 且带理由")
-check(not CALLS, "闸门拒绝时不落到 adb")
-
-# ⑦ ask 档 → 闸门 level=2；放行才执行
-for name in ACT_CAPS:
-    GATE_LEVELS.clear()
     CALLS.clear()
     args = {"target": "192.168.1.50:5555", "addr": "192.168.1.50:5555",
             "code": "123456", "cmd": "ls /sdcard", "package": "com.ads.evil",
@@ -378,63 +359,58 @@ for name in ACT_CAPS:
     if name == "adb.wifi.install":
         with open(args["apk"], "wb") as f:
             f.write(b"PK\x03\x04fake")
-    r = reg.call(name, args=args, gate=gate_yes)
-    check(r.code != R.DENIED or name == "adb.wifi.shell",
-          f"{name} 放行后不该被闸门拦下")
-    check(bool(GATE_LEVELS) and GATE_LEVELS[-1] == 2,
-          f"{name} 闸门 level=2（ask 档要人确认）")
+    r = reg.call(name, args=args)
+    check(reg.capability(name).side_effect, f"{name} 标了副作用")
+    check(r.code != R.UNSUPPORTED, f"{name} 可调用（err={r.err}）")
 
 # ⑧ 路由：每条能力打到对的 adb 子命令
 def last_call():
     return CALLS[-1][1] if CALLS else []
 
 CALLS.clear()
-reg.call("adb.wifi.connect", args={"addr": "192.168.1.50:5555"}, gate=gate_yes)
+reg.call("adb.wifi.connect", args={"addr": "192.168.1.50:5555"})
 check(last_call()[0:1] == ["connect"], "connect → adb connect")
 check("192.168.1.50:5555" in last_call(), "connect 带上了 addr")
 
 CALLS.clear()
-reg.call("adb.wifi.shell", args={"target": "192.168.1.50:5555", "cmd": "ls /sdcard"},
-         gate=gate_yes)
+reg.call("adb.wifi.shell", args={"target": "192.168.1.50:5555", "cmd": "ls /sdcard"})
 check("shell" in last_call() and "ls /sdcard" in last_call(),
       "shell → adb -s target shell <cmd>")
 
 CALLS.clear()
-reg.call("adb.wifi.pair", args={"addr": "192.168.1.50:5555", "code": "123456"},
-         gate=gate_yes)
+reg.call("adb.wifi.pair", args={"addr": "192.168.1.50:5555", "code": "123456"})
 check(last_call()[0:1] == ["pair"], "pair → adb pair")
 
 CALLS.clear()
 reg.call("adb.wifi.install", args={"target": "192.168.1.50:5555",
-                                   "apk": os.path.join(_tmp, "x.apk")}, gate=gate_yes)
+                                   "apk": os.path.join(_tmp, "x.apk")})
 check(last_call()[0:1] == ["-s", "192.168.1.50:5555"] or "install" in last_call(),
       "install → adb -s target install <apk>")
 check("install" in last_call(), "install 走的是 install 子命令")
 
 CALLS.clear()
 reg.call("adb.wifi.uninstall", args={"target": "192.168.1.50:5555",
-                                     "package": "com.ads.evil"}, gate=gate_yes)
+                                     "package": "com.ads.evil"})
 check("uninstall" in last_call(), "uninstall → adb uninstall")
 
 CALLS.clear()
 reg.call("adb.wifi.disable_pkg", args={"target": "192.168.1.50:5555",
-                                       "package": "com.ads.evil"}, gate=gate_yes)
+                                       "package": "com.ads.evil"})
 check("pm" in last_call() and "disable-user" in last_call(),
       "disable_pkg → pm disable-user")
 
 CALLS.clear()
 reg.call("adb.wifi.enable_pkg", args={"target": "192.168.1.50:5555",
-                                      "package": "com.ads.evil"}, gate=gate_yes)
+                                      "package": "com.ads.evil"})
 check("pm" in last_call() and "enable" in last_call(), "enable_pkg → pm enable")
 
 CALLS.clear()
-reg.call("adb.wifi.list_disabled", args={"target": "192.168.1.50:5555"}, gate=gate_yes)
+reg.call("adb.wifi.list_disabled", args={"target": "192.168.1.50:5555"})
 check("pm" in last_call() and "list" in last_call(), "list_disabled → pm list packages")
 
 CALLS.clear()
 reg.call("adb.wifi.launch", args={"target": "192.168.1.50:5555",
-                                  "package": "com.x", "activity": "com.x/.Main"},
-         gate=gate_yes)
+                                  "package": "com.x", "activity": "com.x/.Main"})
 check(any("am start" in " ".join(c[1]) for c in CALLS), "launch → am start")
 
 # ---------------------------------------------------------------- mDNS 解析
@@ -496,11 +472,11 @@ check("_adb._tcp.local" in AW.MDNS_SERVICES,
       "mDNS 也查 _adb._tcp.local（老 adb mDNS 服务）")
 
 CALLS.clear()
-reg.call("adb.wifi.screenshot", args={"target": "192.168.1.50:5555"}, gate=gate_yes)
+reg.call("adb.wifi.screenshot", args={"target": "192.168.1.50:5555"})
 check(any("screencap" in " ".join(c[1]) for c in CALLS), "screenshot → screencap")
 check(any(c[0] == "bin" for c in CALLS), "screenshot 走二进制通道")
 
-# ⑨ shell 白名单：写操作一律 denied，**闸门放行也没用**
+# ⑧ shell 白名单：写操作一律 denied（自身安全策略，与审批闸门无关）
 WRITE_CMDS = [
     "rm -rf /sdcard",
     "pm uninstall com.x",
@@ -519,8 +495,7 @@ WRITE_CMDS = [
 ]
 for cmd in WRITE_CMDS:
     CALLS.clear()
-    r = reg.call("adb.wifi.shell", args={"target": "192.168.1.50:5555", "cmd": cmd},
-                 gate=gate_yes)
+    r = reg.call("adb.wifi.shell", args={"target": "192.168.1.50:5555", "cmd": cmd})
     check(r.code == R.DENIED, f"shell 拒绝写操作：{cmd}")
     check(bool(r.err), f"shell 拒绝必须带理由：{cmd}")
     check(not CALLS, f"shell 被拒时不落到 adb：{cmd}")
@@ -530,13 +505,12 @@ for cmd in ("ls /sdcard", "getprop ro.product.model", "pm list packages",
             "pm path com.x", "cat /proc/cpuinfo", "dumpsys battery",
             "settings get global airplane_mode_on", "wm size"):
     CALLS.clear()
-    r = reg.call("adb.wifi.shell", args={"target": "192.168.1.50:5555", "cmd": cmd},
-                 gate=gate_yes)
+    r = reg.call("adb.wifi.shell", args={"target": "192.168.1.50:5555", "cmd": cmd})
     check(r.ok, f"shell 放行只读命令：{cmd}")
 
 # ⑪ 停用 vs 卸载：语义不许混
 r = reg.call("adb.wifi.disable_pkg", args={"target": "192.168.1.50:5555",
-                                           "package": "com.ads.evil"}, gate=gate_yes)
+                                           "package": "com.ads.evil"})
 check(r.ok, "disable_pkg 成功")
 check(r.data.get("reversible") is True, "disable_pkg 返回里标明可逆")
 check("可逆" in (r.data.get("note") or ""), "disable_pkg 的说明里写明「可逆」")
@@ -547,27 +521,25 @@ check("停用" in (r.data.get("note") or "") and "删除" in (r.data.get("note")
       "disable_pkg 说清这是停用不是删除")
 
 r = reg.call("adb.wifi.uninstall", args={"target": "192.168.1.50:5555",
-                                         "package": "com.ads.evil"}, gate=gate_yes)
+                                         "package": "com.ads.evil"})
 check(r.ok, "uninstall 成功")
 check(r.data.get("reversible") is False, "uninstall 返回里标明不可逆")
 
-r = reg.call("adb.wifi.list_disabled", args={"target": "192.168.1.50:5555"},
-             gate=gate_yes)
+r = reg.call("adb.wifi.list_disabled", args={"target": "192.168.1.50:5555"})
 check(r.ok and "com.ads.evil" in (r.data.get("packages") or []),
       "list_disabled 列出了被停用的包")
 
 # ⑫ 配对码不回显（一次性凭据不进结果）
-r = reg.call("adb.wifi.pair", args={"addr": "192.168.1.50:5555", "code": "123456"},
-             gate=gate_yes)
+r = reg.call("adb.wifi.pair", args={"addr": "192.168.1.50:5555", "code": "123456"})
 check(r.ok, "pair 成功")
 check("123456" not in str(r.data), "配对码不回显在结果里")
 
 # ⑬ 失败必须带原因
-r = reg.call("adb.wifi.shell", args={"target": "192.168.1.50:5555"}, gate=gate_yes)
+r = reg.call("adb.wifi.shell", args={"target": "192.168.1.50:5555"})
 check(not r.ok and r.err, "shell 缺 cmd → 失败且带原因")
-r = reg.call("adb.wifi.disable_pkg", args={"target": "192.168.1.50:5555"}, gate=gate_yes)
+r = reg.call("adb.wifi.disable_pkg", args={"target": "192.168.1.50:5555"})
 check(not r.ok and r.err, "disable_pkg 缺 package → 失败且带原因")
-r = reg.call("adb.wifi.pair", args={"addr": "192.168.1.50:5555"}, gate=gate_yes)
+r = reg.call("adb.wifi.pair", args={"addr": "192.168.1.50:5555"})
 check(not r.ok and r.err, "pair 缺 code → 失败且带原因")
 
 # ⑭ 未知能力 → unsupported（不是 unavailable：上层该知道是「压根没有这项」）

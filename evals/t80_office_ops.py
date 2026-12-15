@@ -57,7 +57,7 @@ def main():
         return 1
 
     from fleet.catalog import build
-    reg = build(gate=lambda *a: (True, ""))
+    reg = build()
     names = {d.name for d in reg.devices()}
 
     for dev in devs:

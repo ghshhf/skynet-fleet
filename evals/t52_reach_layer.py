@@ -98,7 +98,7 @@ def main():
     # ---- 5. 🔴 结构边界：可达层不产生可执行设备 ----
     from fleet.catalog import CAPABILITIES
     from fleet.core import Registry
-    reg = Registry(path=os.path.join(TMP, "devices.json"), gate=None, ttl=0.05)
+    reg = Registry(path=os.path.join(TMP, "devices.json"), ttl=0.05)
     reg.register_all(CAPABILITIES)
     reg.add(rl)
     reg.add(LanTransfer())

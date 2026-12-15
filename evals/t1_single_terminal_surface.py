@@ -81,7 +81,7 @@ def main():
 
     # ③ 真实能力表仍能装配（不 probe，只算装配）
     from fleet.catalog import build
-    real = build(gate=lambda *a: (True, ""))
+    real = build()
     n_caps = len(real.cap_names())
     if n_caps < 400:
         fails.append(f"真实能力表只剩 {n_caps} 条，装配塌了")
