@@ -807,3 +807,263 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .phone-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
 .phone-row .cin{flex:1 1 220px}
 .phone-legend{font-size:11px;color:var(--fg-3);margin-top:8px;line-height:1.7}
+
+/* ==========================================================================
+   手机端（2026-12-15）
+   --------------------------------------------------------------------------
+   这一页不只在 Windows 窗口里跑：`--lan` 局域网模式、`--link` 的 adb reverse
+   都会让**手机浏览器**直接打开它。三栏 212 + 296 是桌面尺寸，手机上物理装不下，
+   所以这一层只回答一个问题：**装不下时谁让位、让到哪去**。
+
+     ① 左栏（导航/任务/设备/会话）→ 左侧抽屉，☰ 拉出，遮罩或 ✕ 收回
+     ② 右栏（设备页：CPU/内存/进程）→ 右侧抽屉，底部导航「设备」拉出
+     ③ 中栏吃满屏宽；「切视图」这件最常做的事下沉到底部导航（拇指够得着）
+
+   配套的四件硬约束（不是审美）：
+     · 触控目标 ≥44px —— 桌面 7px 行高的导航项在手机上点不中
+     · 输入框 ≥16px —— iOS 小于 16px 聚焦会自动放大整页，且退不回去
+     · env(safe-area-inset-*) —— 刘海与小白条会盖住顶栏/底栏的最后一行
+     · 100dvh —— 手机浏览器地址栏收起/展开时 100vh 会跳，dvh 跟着视口走
+
+   颜色一个都不新增：全部沿用上面两套主题变量，深色/浅色自动跟着走，
+   对比度也就仍然沿用 t31 已经验过的那一套口径。
+   ========================================================================== */
+
+/* 手机端专属元素：桌面端一律不参与布局 */
+.tb-mob,.sb-close,.dp-close,.mobnav,.scrim{display:none}
+.sb-brand .grow{flex:1}
+
+/* 断点不只看宽度：手机横屏（例如 844×390）宽度超过 820，但高度只剩 390，
+   桌面三栏 + 7px 行高的导航在那种屏上点不中、一屏也显示不了几行。
+   (pointer:coarse) 把它限定在触摸设备上——桌面把窗口拉矮不会误进手机壳。 */
+@media (max-width:820px), (max-height:520px) and (pointer:coarse){
+  html{-webkit-text-size-adjust:100%}   /* 横屏时别自作主张放大正文 */
+  body{overflow:hidden;overscroll-behavior:none}
+  .app{height:100vh;height:100dvh}
+
+  /* ---------- 顶栏：菜单 + 标题 + 主题，其余收掉 ---------- */
+  .titlebar{
+    height:auto;flex:0 0 auto;min-height:52px;gap:4px;
+    padding:calc(4px + env(safe-area-inset-top)) 8px 4px 4px;
+  }
+  .tb-mob{
+    display:grid;place-items:center;width:44px;height:44px;flex:0 0 44px;
+    border-radius:9px;font-size:19px;color:var(--fg-2);
+    -webkit-tap-highlight-color:transparent;touch-action:manipulation;
+  }
+  .tb-mob:active{background:var(--panel-2)}
+  /* Ctrl+F / Ctrl+E 这些快捷键在手机上不存在；窗口三键在浏览器里也没意义 */
+  .tb-menu,.tb-win{display:none}
+  .tb-logo{font-size:14px;padding-right:4px}
+  .tb-theme{width:44px;height:44px;font-size:16px}
+  /* 悬浮助手会压住语音页的「免手」和对话页的模型选择器（实测 390/320 都压住），
+     手机上先收掉：人格入口在左栏抽屉底部，同一件事不用两个入口抢拇指。 */
+  .pet{display:none}
+
+  /* ---------- 左栏 → 左侧抽屉 ---------- */
+  .sidebar{
+    position:fixed;top:0;bottom:0;left:0;z-index:44;
+    width:min(84vw,320px);flex:0 0 auto;
+    padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom);
+    transform:translateX(-100%);transition:transform .22s ease;
+    box-shadow:0 0 0 1px var(--line),0 12px 40px rgba(16,20,28,.3);
+    overscroll-behavior:contain;
+  }
+  .sidebar.mob-open{transform:none}
+  .sb-close{
+    display:grid;place-items:center;width:44px;height:44px;flex:0 0 44px;
+    border-radius:9px;font-size:15px;color:var(--fg-3);
+    -webkit-tap-highlight-color:transparent;touch-action:manipulation;
+  }
+  .sb-close:active{background:var(--panel-2);color:var(--fg)}
+
+  /* ---------- 右栏（设备页）→ 右侧抽屉 ---------- */
+  .devpanel{
+    display:flex;                     /* 覆盖 780 断点的 display:none —— 手机上它是抽屉，不是删除 */
+    position:fixed;top:0;right:0;bottom:0;z-index:44;
+    width:min(88vw,340px);flex:0 0 auto;
+    padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom);
+    transform:translateX(100%);transition:transform .22s ease;
+    box-shadow:0 0 0 1px var(--line),0 12px 40px rgba(16,20,28,.3);
+    overscroll-behavior:contain;
+  }
+  .devpanel.mob-open{transform:none}
+  .dp-close{
+    display:grid;place-items:center;width:44px;height:44px;flex:0 0 44px;
+    border-radius:9px;font-size:15px;color:var(--fg-3);
+  }
+  .dp-close:active{background:var(--panel-2);color:var(--fg)}
+
+  /* ---------- 抽屉遮罩 ---------- */
+  .scrim{
+    display:block;position:fixed;inset:0;z-index:43;
+    background:rgba(16,20,28,.42);-webkit-tap-highlight-color:transparent;
+  }
+  .scrim[hidden]{display:none}
+
+  /* ---------- 底部导航 ---------- */
+  .mobnav{
+    display:flex;flex:0 0 auto;align-items:stretch;
+    background:var(--panel);border-top:1px solid var(--line);
+    padding-bottom:env(safe-area-inset-bottom);
+  }
+  .mb{
+    flex:1;min-height:52px;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;gap:2px;
+    font-size:11.5px;color:var(--fg-3);padding:6px 2px;
+    -webkit-tap-highlight-color:transparent;touch-action:manipulation;
+  }
+  .mb .i{font-size:18px;line-height:1}
+  .mb.on{color:var(--accent-text);font-weight:600}
+  .mb:active{background:var(--panel-2)}
+
+  /* ---------- 中栏 ---------- */
+  .main-head{height:50px;flex:0 0 50px;padding:0 8px 0 12px;gap:6px}
+  .main-head h1{font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* registry 那串等宽字在手机上是纯噪音（同一份数据在「设备」抽屉里） */
+  .main-head .sub{display:none}
+  .main-head .apprflag{font-size:11px;padding:2px 7px}
+  /* 44×44 且不许被搜索框挤扁：曾经 .hsearch 写 width:100%，打开搜索时
+     三个 40px 图标被 flex 压到 24px（实测），拇指点不中。 */
+  .hbtn{width:44px;height:44px;flex:0 0 44px;font-size:16px}
+
+  /* ---------- 触控目标：一律 ≥44px ---------- */
+  .sb-item{min-height:46px;font-size:15px;gap:10px;padding:8px 10px}
+  .sb-item .ic{width:18px;height:18px;flex:0 0 18px}
+  .sb-conv{min-height:44px;font-size:14px}
+  .sb-foot{min-height:54px;font-size:14px}
+  .cbtn{min-height:44px;padding:0 11px;font-size:13.5px}
+  .cbtn.mic{width:44px}
+  .cbtn .kbd{display:none}            /* 「⌄」「Ctrl+*」提示在手机上只会挤占输入区 */
+  .tab{padding:12px 13px;font-size:14px;white-space:nowrap}
+
+  /* Tab 条在窄屏上横向滚动，而不是把「声音/体检」折成第二行。
+     🔴 滚动的是 .tablist 自己，不是整条 .tabbar：整条滚动会把右侧的刷新按钮
+     也一起推到屏幕外（44px 按钮实测 R404 > 390），而且它原来会被 flex 压到
+     30px。现在按钮钉在右边，只有 tab 可滚。 */
+  .tabbar{padding:6px 8px 0;overflow:visible}
+  .tabbar .tablist{
+    flex:1 1 auto;min-width:0;overflow-x:auto;overflow-y:hidden;
+    -webkit-overflow-scrolling:touch;scrollbar-width:none;
+  }
+  .tabbar .tablist::-webkit-scrollbar{display:none}
+
+  /* ---------- 小屏可读性 ---------- */
+  .stream{padding:14px 0 6px}
+  .stream-in{padding:0 14px}
+  .msg{margin-bottom:20px}
+  .msg.bot .txt{font-size:15px;line-height:1.75}
+  .msg.user .bubble{font-size:15px;max-width:88%}
+  .msg.bot .who{font-size:13px}
+  .msg.bot .txt pre{font-size:12.5px}
+  .voicebar,.resbar{margin:0 14px 8px}
+  .comp-in{padding:0 12px}
+  .composer{padding:8px 0 8px}
+  .tabbody{padding:12px 12px 20px}
+  .wall,.cgrid{grid-template-columns:1fr}
+  .fl-grid{grid-template-columns:repeat(2,1fr);padding:10px;gap:8px}
+  /* 搜索结果与进程表在手机上是会被手指点的密集列表：行高和字号一起放大，
+     11.5px/23px 在 6 寸屏上点不中也读不清（进程表在右栏抽屉里）。 */
+  .searchres .srow{font-size:13px;padding:8px 2px}
+  .prow{min-height:40px;padding:8px 6px;font-size:13px}
+  .prow .ppid,.prow .pcpu{font-size:11px}
+
+  /* iOS 聚焦不缩放：小于 16px 的输入框一定会被自动放大 */
+  input,textarea,select{font-size:16px}
+  .comp-ph textarea{font-size:16px}
+  /* 搜索框吃掉剩余宽度，而不是 width:100% 去和图标抢（会把图标压到 24px） */
+  .hsearch{width:auto;flex:1 1 auto;min-width:0;height:44px;font-size:16px}
+
+  /* ---------- 语音视图 ---------- */
+  .vv-wrap{padding:10px 16px 2px;gap:14px}
+  .vv-orb{width:min(64vw,240px);height:min(64vw,240px)}
+  .vv-sub{font-size:15px;min-height:3em}
+  .vv-bar{padding:8px 10px 10px;gap:8px}
+  .vv-mic{width:46px;height:46px;flex:0 0 46px;font-size:19px}
+  .vv-input{height:46px;font-size:16px;padding:0 12px}
+  .vv-send,.vv-hands{height:46px;padding:0 14px;font-size:14px}
+
+  /* ---------- 浮层：手机上盖满屏，别在窄边上留缝 ---------- */
+  .capwrap{width:100%;top:0;bottom:0;z-index:46}
+  .apprmask{align-items:stretch}
+  .apprbox,.apprbox.drawer{
+    width:auto;max-width:none;max-height:none;height:100%;
+    border-radius:0;border:0;
+    padding:calc(12px + env(safe-area-inset-top)) 14px
+            calc(12px + env(safe-area-inset-bottom));
+  }
+  .apprrow .acts .hbtn{width:auto;min-width:56px;height:44px;padding:0 18px;font-size:14px}
+  .toast{
+    left:10px;right:10px;transform:none;max-width:none;text-align:center;
+    top:calc(58px + env(safe-area-inset-top));
+  }
+  .searchres{
+    left:8px;right:8px;width:auto;
+    top:calc(50px + env(safe-area-inset-top));max-height:56vh;
+  }
+  /* 遥控手机：竖屏比例，别撑出滚动条 */
+  .phone-screen{height:auto;aspect-ratio:9/19;min-height:0;max-height:62vh}
+
+  /* 通用：一切按钮都不该有 300ms 点击延迟或双击缩放 */
+  button,.hbtn,.cbtn,.sb-item,.sb-conv,.tab,.prow,.card,.vv-send,.vv-hands{
+    touch-action:manipulation;-webkit-tap-highlight-color:transparent;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   手机横屏：宽度够了，高度只剩 390 上下。顶栏(53)+标题(50)+底部导航(53) 拿走
+   156，语音页还要留输入条(65)，光球和字幕只剩 ~170。这里按**高度**再收一档：
+   光球缩到 32vh、字幕减一行、横屏下模型名让位给消息区（模型选择在竖屏和桌面
+   仍在，不是删功能）。不处理的话光球会顶出语音条，字幕被压到输入框底下。
+   -------------------------------------------------------------------------- */
+@media (max-height:520px) and (pointer:coarse){
+  .vv-wrap{gap:8px;padding:4px 16px 0}
+  .vv-orb{width:min(32vh,150px);height:min(32vh,150px)}
+  .vv-sub{font-size:14px;line-height:1.5;min-height:2.2em}
+  .vv-hint{display:none}
+  .vv-bar{padding:6px 10px 8px}
+  .composer{padding:4px 0}
+  .comp-model{display:none}
+  .main-head{height:44px;flex:0 0 44px}
+  .titlebar{min-height:48px}
+  .tb-mob,.tb-theme{width:40px;height:40px;flex-basis:40px}
+}
+
+/* --------------------------------------------------------------------------
+   触摸设备没有 hover。「点完手指抬起、样式却停在 hover 态」是手机上最典型的
+   假选中：看起来像被选中了，其实只是残余态。所以触摸下把 hover 效果关掉，
+   换成 :active 的真反馈。
+   -------------------------------------------------------------------------- */
+@media (hover:none){
+  .sb-item:hover{background:none;color:var(--fg-2)}
+  .sb-item.on:hover{background:var(--accent-soft);color:var(--accent-text)}
+  .sb-conv:hover{background:none}
+  .hbtn:hover,.tb-theme:hover,.tb-mob:hover{background:none;color:var(--fg-3)}
+  .cbtn:hover{background:none;color:var(--fg-2)}
+  .tab:hover{background:none;color:var(--fg-2)}
+  .tab.on:hover{color:var(--accent-text)}
+  .card:hover{border-color:var(--line-soft)}
+  .prow:hover{background:none}
+  .comp-model:hover{background:none}
+  .sb-item:active,.sb-conv:active,.cbtn:active,.hbtn:active,
+  .tab:active,.prow:active,.comp-model:active{background:var(--panel-2)}
+  .card:active{background:var(--panel)}
+  .tb-win i.close:hover{background:none;color:var(--fg-3)}
+}
+
+/* 极窄屏（<380px，例如 5.4 寸旧机 / 分屏一半）：再让一档，只保命不保样式 */
+@media (max-width:380px){
+  .tb-logo{font-size:13px}
+  .tb-mark{width:16px;height:16px}
+  .mb{font-size:11px}
+  .vv-send,.vv-hands{padding:0 10px;font-size:13px}
+  .apprrow .acts .hbtn{padding:0 12px}
+  .fl-grid{grid-template-columns:1fr}
+}
+
+/* 系统开了「减少动态效果」：光环呼吸/审批闪烁这些装饰动画一律停掉。
+   语音光球是状态机本身（不是装饰），JS 那边跟着 prefers-reduced-motion 降帧。 */
+@media (prefers-reduced-motion:reduce){
+  *{animation-duration:.001ms!important;animation-iteration-count:1!important;
+    transition-duration:.001ms!important}
+}

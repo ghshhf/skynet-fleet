@@ -20,6 +20,7 @@
   var TOKEN = "";            // 运行时注入，内存里
   var SESSIONS = [];         // 本地会话列表（真数据：随对话追加）
   var BUSY = false;          // 有请求在飞时禁掉发送
+  var VIEW_NOW = "voice";    // 当前视图名（手机端底部导航靠它回到高亮）
 
   /* ------------------------------------------------------------------ 小工具 */
   function $(id) { return document.getElementById(id); }
@@ -92,6 +93,10 @@
   /* ------------------------------------------------------------------ 主题 */
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
+    // 手机浏览器的地址栏/状态栏底色跟着主题走：只换页面不换那条栏，
+    // 深色主题下顶栏会是白的一条，像没加载完。
+    var m = document.getElementById ? document.getElementById("themeColor") : null;
+    if (m) { m.setAttribute("content", theme === "dark" ? "#15171a" : "#f7f8fa"); }
   }
   function currentTheme() {
     return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
@@ -281,26 +286,19 @@
   // 只填空值，不覆盖已加载的缓存——避免把用户刚刷新的结果又盖回旧数据。
   function refreshTabCounts() {
     var jobs = [];
-    if (!ASSET_CACHE.fleet) {
-      jobs.push(api("/api/fleet").then(function (d) { ASSET_CACHE.fleet = d; })
-        .catch(function () { /* 单源失败不连坐：其余徽标照常亮 */ }));
+    // 谁先回来谁先亮：/api/fleet 在真机上要 7 秒（编队总览要扫设备），
+    // 若等 Promise.all 再画，卡/技能/连接器/声音四个徽标会被它一起拖住。
+    function grab(key, promise) {
+      jobs.push(promise.then(function (d) {
+        ASSET_CACHE[key] = d;
+        paintTabCounts();
+      }).catch(function () { /* 单源失败不连坐：其余徽标照常亮 */ }));
     }
-    if (!ASSET_CACHE.cards) {
-      jobs.push(api("/api/cardstore").then(function (d) { ASSET_CACHE.cards = d; })
-        .catch(function () {}));
-    }
-    if (!ASSET_CACHE.skills) {
-      jobs.push(api("/api/skills").then(function (d) { ASSET_CACHE.skills = d; })
-        .catch(function () {}));
-    }
-    if (!ASSET_CACHE.conns) {
-      jobs.push(api("/api/connectors").then(function (d) { ASSET_CACHE.conns = d; })
-        .catch(function () {}));
-    }
-    if (!ASSET_CACHE.audio) {
-      jobs.push(api("/api/audio/presets").then(function (d) { ASSET_CACHE.audio = d; })
-        .catch(function () {}));
-    }
+    if (!ASSET_CACHE.fleet) { grab("fleet", api("/api/fleet")); }
+    if (!ASSET_CACHE.cards) { grab("cards", api("/api/cardstore")); }
+    if (!ASSET_CACHE.skills) { grab("skills", api("/api/skills")); }
+    if (!ASSET_CACHE.conns) { grab("conns", api("/api/connectors")); }
+    if (!ASSET_CACHE.audio) { grab("audio", api("/api/audio/presets")); }
     if (!jobs.length) { paintTabCounts(); return Promise.resolve(); }
     return Promise.all(jobs).then(paintTabCounts);
   }
@@ -313,6 +311,11 @@
       // aria-selected 必须跟 .on 同步：只有 class 变了而 ARIA 没变，
       // 屏幕阅读器会一直念「第一个 tab 选中着」——视觉换了、语义没换。
       b.setAttribute("aria-selected", on ? "true" : "false");
+      // 手机上的 tab 条是横向滚动的，记住的页签可能在屏幕外；切回资产页时
+      // 只把高亮画在屏幕外，看起来就像「没选中」。滚到能看见为止。
+      if (on && typeof b.scrollIntoView === "function") {
+        try { b.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (e) { /* 老壳不支持参数就跳过 */ }
+      }
     });
     loadAssetTab(tab);
   }
@@ -1702,13 +1705,22 @@
 
   function pollApprovals() {
     if (!TOKEN) { return; }
+    // 页面在后台就停表：浏览器会把定时器压到 1 次/分钟，但每压一次仍然
+    // 发一趟请求；手机上那就是「锁屏一小时、无线还热着」。回前台补一次
+    // （见 bind 里的 visibilitychange），这里只负责安静地停。
+    if (typeof document !== "undefined" && document.hidden) {
+      APPR_TIMER = null;
+      return;
+    }
     api("/api/approvals").then(function (d) {
       renderApprovals(d);
     }).catch(function (e) {
       // 拉不到清单要说清楚，但不许刷屏（轮询会一直重试）。
       if (!APPR_TIMER) { toast("读不到待审批清单：" + e.message, true); }
     });
-    APPR_TIMER = setTimeout(pollApprovals, 1000);
+    // 手机端放宽到 2.5 秒：审批本来就有 120 秒窗口，1 秒一次只是白烧
+    // 手机的电和流量；桌面上仍保持 1 秒，主人盯着时不该变慢。
+    APPR_TIMER = setTimeout(pollApprovals, isMob() ? 2500 : 1000);
   }
 
   // 发起一次能力调用。后端会在闸门上挂起（等审批），所以这里的 promise
@@ -1736,6 +1748,10 @@
     if (info.theme === "dark" || info.theme === "light") { applyTheme(info.theme); }
     if (!TOKEN) {
       toast("这个页面必须从设备编队的窗口里打开（缺令牌）", true);
+    }
+    // 手机上没有 Enter / Shift+Enter：桌面那句提示既会被裁掉，也是错的。
+    if (isMob() && $("input")) {
+      $("input").placeholder = "在这里输入，或点麦克风说话…";
     }
 
     api("/api/health").then(function (h) {
@@ -1777,10 +1793,13 @@
     });
 
     // Tab 徽标不点也要亮：五个只读端点各拉一次，数全部来自后端。
-    refreshTabCounts();
+    // 手机上先不拉：开机在语音页，五个徽标一个都看不见，等真正进资产页再补
+    // （见 .sb-item 的 assets 分支）——少 5 个请求，手机冷启动更快。
+    if (!isMob()) { refreshTabCounts(); }
 
-    // W3 设备页
-    loadHost();
+    // W3 设备页。手机上是右栏抽屉里的内容（默认看不见），开机就拉等于
+    // 白花一次 /api/host 加一张屏幕大图 —— 第一次拉开抽屉时才取。
+    if (!isMob()) { loadHost(); }
 
     // 待审批清单：轮询。这是「界面上能看出哪些能力在等审批」的实现。
     pollApprovals();
@@ -1939,6 +1958,10 @@
     });
 
     // ---- W3 设备页 ----
+    // 手机端：右栏是抽屉，头部这颗 ✕ 是唯一的显式关闭入口（桌面端 CSS 隐藏）。
+    if ($("dpClose")) {
+      $("dpClose").addEventListener("click", function () { openDev(false); });
+    }
     $("dpRefresh").addEventListener("click", function () {
       // 🔴 点击必须**立刻**有反馈：loadHost() 是异步的，
       // 等它回来才 toast 的话，中间那几百毫秒页面毫无变化 ⇒
@@ -1973,6 +1996,8 @@
       item.addEventListener("click", function () {
         var view = item.getAttribute("data-view");
         var act = item.getAttribute("data-act");
+        // 手机端：选了导航项就把抽屉收回去，否则主区被抽屉盖着，点了像没反应。
+        if (isMob()) { openSide(false); }
         Array.prototype.forEach.call(document.querySelectorAll(".sb-item"), function (o) {
           o.classList.toggle("on", o === item);
         });
@@ -1983,6 +2008,9 @@
         }
         if (view === "assets") {
           showView("assets", "专家 · 技能 · 连接器");
+          // 手机上徽标是延迟到这一刻才拉的（见 bootstrap）：进资产页先补一次，
+          // 否则除当前页外其余徽标会一直是空的。桌面开机已拉过，这里直接返回缓存。
+          if (isMob()) { refreshTabCounts(); }
           setAssetTab(ASSET_TAB);
           return;
         }
@@ -2126,6 +2154,60 @@
     bindWinBtn("tbClose", function () {
       toast("浏览器里关不掉这一页（关标签页才行）——真桌面版才有真关闭", true);
     });
+
+    // ---- 手机端：抽屉、底部导航、后台暂停轮询 ----
+    // 桌面上这些按钮被 CSS 藏起来了，但必须照样绑好：同一份页面转屏/缩窗
+    // 就变成手机形态，不需要刷新（也不需要两套前端）。
+    if ($("mobMenu")) {
+      $("mobMenu").addEventListener("click", function () {
+        openSide(!drawerOpen("side"));
+      });
+    }
+    if ($("sbClose")) {
+      $("sbClose").addEventListener("click", function () { openSide(false); });
+    }
+    if ($("scrim")) {
+      $("scrim").addEventListener("click", closeDrawers);
+    }
+    if ($("mobNav")) {
+      Array.prototype.forEach.call($("mobNav").querySelectorAll(".mb"), function (b) {
+        b.addEventListener("click", function () {
+          var v = b.getAttribute("data-view");
+          if (v === "device") { openDev(!drawerOpen("dev")); return; }
+          // 复用左栏那条既有逻辑（.click() 触发它），不复制一份视图切换：
+          // 复制出来的第二份迟早跟第一份走岔，而这里的分支（语音/资产/算力/
+          // 遥控/未做页面）已经写了 40 行。
+          var item = sbItemFor(v);
+          if (item) { item.click(); }
+          else { toast("「" + b.textContent.trim() + "」还没做（不假装）", true); }
+        });
+      });
+    }
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") { closeDrawers(); }
+    });
+    // 页面进后台就停审批轮询：手机放口袋里还在每秒发请求，纯耗电耗流量，
+    // 而且没人看得见。回到前台立刻补一次 —— 等下一个间隔会白等 2.5 秒。
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) { return; }   // 光球下一帧会自己停，审批表也停
+      orbKick();                          // 回到前台，语音页若可见就续画
+      if (!TOKEN) { return; }
+      clearTimeout(APPR_TIMER);
+      pollApprovals();
+    });
+    // 跨断点（转屏 / 桌面缩窗）：桌面留下的「左栏已收起」在手机上是一条空抽屉。
+    if (typeof window !== "undefined" && window.matchMedia) {
+      try {
+        var mq = window.matchMedia(MOB_MQ);
+        var onMq = function () {
+          var side = qSide();
+          if (side) { side.classList.remove("collapsed"); }
+          if (!mq.matches) { closeDrawers(); }
+        };
+        if (mq.addEventListener) { mq.addEventListener("change", onMq); }
+        else if (mq.addListener) { mq.addListener(onMq); }
+      } catch (e) { /* 没有 matchMedia 的壳：跳过，不影响主流程 */ }
+    }
   }
 
   /* ==================================================================
@@ -2368,7 +2450,9 @@
     var cv = $("orbCanvas");
     if (!cv || !cv.getContext) { return; }
     var ctx = cv.getContext("2d");
-    var dpr = window.devicePixelRatio || 1;
+    // DPR 封顶 2：3x 屏上画布像素是 3×3 倍，手机上每帧要填 780×780 个点，
+    // 而光球本身只有 240px 大 —— 封顶到 2 肉眼看不出差别，填充量少一半以上。
+    var dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 2);
     var w = cv.clientWidth || 260, h = cv.clientHeight || 260;
     var pw = Math.round(w * dpr), ph = Math.round(h * dpr);
     // 只在尺寸真变了才重设（重设会清空画布，每帧都设会闪）
@@ -2427,16 +2511,48 @@
     ctx.beginPath(); ctx.arc(cx, cy, r0, 0, Math.PI * 2); ctx.fill();
   }
 
-  function orbLoop() {
-    // 视图不可见就不画（rAF 空转开销极小，但画布不白画）
+  // 系统开「减少动态效果」时不要空转 60 帧/秒：手机上有这类设置的人不少，
+  // 而连续呼吸/波纹正是最该让的那一类动画。问一次就记住（这个值不常变）。
+  var ORB_MOTION = null;
+
+  function orbMotionOK() {
+    if (ORB_MOTION !== null) { return ORB_MOTION; }
+    var reduce = false;
+    try {
+      reduce = !!(typeof window !== "undefined" && window.matchMedia &&
+        window.matchMedia("(prefers-reduced-motion:reduce)").matches);
+    } catch (e) { reduce = false; }
+    ORB_MOTION = !reduce;
+    return ORB_MOTION;
+  }
+
+  function orbKick() {
+    // 只在「语音视图可见 + 页面在前台」时才让 rAF 转起来。
+    // 以前是永远 60 帧/秒地空转（视图不可见时只是不画），手机上等于切到
+    // 别的 tab 后还在后台叫醒渲染器 —— 看不见的动画不该继续吃电。
     var v = $("viewVoice");
-    if (v && v.classList.contains("on")) {
-      // 画布不可用（离线 canvas mock / 极小窗口）时只跳过这一帧，
-      // 绝不让光球把整个视图带崩——语音功能不依赖它。
-      try { orbDraw(); } catch (e) { /* 跳过本帧 */ }
+    var on = !!(v && v.classList.contains("on"));
+    var hidden = typeof document !== "undefined" && document.hidden;
+    if (!on || hidden) { return; }
+    if (typeof requestAnimationFrame !== "function" || !orbMotionOK()) {
+      try { orbDraw(); } catch (e) { /* 画布不可用就只画这一帧 */ }
+      return;
     }
+    if (!VV.raf) { VV.raf = requestAnimationFrame(orbLoop); }
+  }
+
+  function orbLoop() {
+    VV.raf = 0;
+    var v = $("viewVoice");
+    var on = !!(v && v.classList.contains("on"));
+    var hidden = typeof document !== "undefined" && document.hidden;
+    // 不可见就停在最后一帧；切回语音页 / 回到前台由 orbKick 重新点火。
+    if (!on || hidden) { return; }
+    // 画布不可用（离线 canvas mock / 极小窗口）时只跳过这一帧，
+    // 绝不让光球把整个视图带崩——语音功能不依赖它。
+    try { orbDraw(); } catch (e) { /* 跳过本帧 */ }
     // 门禁的模拟 DOM 里没有 requestAnimationFrame：不循环，也不抛
-    if (typeof requestAnimationFrame === "function") {
+    if (typeof requestAnimationFrame === "function" && orbMotionOK()) {
       VV.raf = requestAnimationFrame(orbLoop);
     }
   }
@@ -2445,6 +2561,8 @@
     VV.state = s;
     var hint = $("vvHint");
     if (hint && !hint.dataset.err) { hint.textContent = ORB_LABEL[s] || s; }
+    // 静态模式下状态变了要补画一帧：否则「听/想/说」的弧线永远停在第一帧。
+    if (!orbMotionOK()) { try { orbDraw(); } catch (e) { /* 画布不可用 */ } }
   }
 
   function vvSub(text) {
@@ -2756,11 +2874,13 @@
       vvHint(VV.hands ? "免手已开：说完自动再听" : "免手已关");
       if (VV.hands && VV.state === "idle") { vvStartRec(); }
     });
-    orbLoop();
+    orbKick();
   }
 
   /* ------------------------------------------------------------------ 视图切换 */
-  function showView(name, title) {    $("viewChat").classList.toggle("on", name === "chat");
+  function showView(name, title) {
+    VIEW_NOW = name;
+    $("viewChat").classList.toggle("on", name === "chat");
     $("viewAssets").classList.toggle("on", name === "assets");
     $("viewCrew").classList.toggle("on", name === "crew");
     if ($("viewCompute")) { $("viewCompute").classList.toggle("on", name === "compute"); }
@@ -2770,6 +2890,105 @@
     // 连接本身保留（不动 PHONE.connected），回来接着用。
     if (name !== "phone") { phoneStream(false); }
     if (title) { $("viewTitle").textContent = title; }
+    mobNavMark(name);
+    // 光球在离开语音页时会停表（见 orbLoop），切回来要重新点火。
+    if (name === "voice") { orbKick(); }
+  }
+
+  /* ==================================================================
+     手机端外壳（2026-12-15）
+     ------------------------------------------------------------------
+     这一页会被手机浏览器直接打开（`--lan` 局域网模式、`--link` 的 adb reverse
+     都是给手机用的入口）。三栏在 412px 宽的手机上装不下，CSS 只能决定
+     「装不下时怎么摆」，决定不了「什么时候拉开、点哪里收回」。这一层管这件事：
+
+       · ☰ 拉出左栏抽屉；遮罩 / ✕ / 选中某个导航项 —— 三种都能收回
+       · 底部导航「设备」拉出右栏抽屉，再点一下收回
+       · 抽屉开着时遮罩挡住主区（手机上误触主区比多一次点击难受得多）
+       · 转屏 / 桌面缩窗跨过断点时把抽屉状态清干净，不留半开的栏
+
+     状态全落在 CSS 类（.mob-open / hidden）上，没有内联样式：样式仍只有一份。
+     桌面上这些类不产生任何效果（位移规则写在媒体查询里），所以不用分支判断。
+     ================================================================== */
+  // 与 app.css 的手机壳断点保持一致：横屏手机（844×390）宽度超过 820，
+  // 但 app.css 用「(max-height:520px) and (pointer:coarse)」也进了手机壳；
+  // 这里若只认宽度，CSS 已成手机形态、JS 却仍按桌面跑（不省 /api/host、
+  // 跨断点也不收抽屉）。两处必须同一条件。
+  var MOB_MQ = "(max-width:820px), (max-height:520px) and (pointer:coarse)";
+
+  function isMob() {
+    // 门禁的假 DOM 里没有 window：这里自己判存在，不靠调用方兜底。
+    if (typeof window === "undefined" || !window.matchMedia) { return false; }
+    try { return !!window.matchMedia(MOB_MQ).matches; } catch (e) { return false; }
+  }
+
+  function qSide() { return document.querySelector(".sidebar"); }
+
+  function drawerOpen(which) {
+    var n = (which === "dev") ? $("devPanel") : qSide();
+    return !!(n && n.classList.contains("mob-open"));
+  }
+
+  function mobScrim() {
+    var s = $("scrim");
+    if (!s) { return; }
+    s.hidden = !(drawerOpen("side") || drawerOpen("dev"));
+  }
+
+  function mobNavMark(view) {
+    var nav = $("mobNav");
+    if (!nav) { return; }
+    Array.prototype.forEach.call(nav.querySelectorAll(".mb"), function (b) {
+      var on = !!view && b.getAttribute("data-view") === view;
+      b.classList.toggle("on", on);
+      if (on) { b.setAttribute("aria-current", "page"); }
+      else { b.removeAttribute("aria-current"); }
+    });
+  }
+
+  function openSide(on) {
+    var side = qSide();
+    if (!side) { return; }
+    side.classList.toggle("mob-open", !!on);
+    // 手机上的「收起左栏」就是抽屉本身：桌面留下的 collapsed 必须清掉，
+    // 否则抽屉拉开是一条空栏（collapsed 把所有子元素 display:none 了）。
+    if (on) { side.classList.remove("collapsed"); }
+    var menu = $("mobMenu");
+    if (menu) { menu.setAttribute("aria-expanded", on ? "true" : "false"); }
+    mobScrim();
+  }
+
+  function openDev(on) {
+    var d = $("devPanel");
+    if (!d) { return; }
+    d.classList.toggle("mob-open", !!on);
+    if (on) {
+      // 手机开机时不拉设备页（见 bootstrap）：第一次拉开抽屉才去取真数据，
+      // 省一次 /api/host 和一张屏幕大图。
+      loadHost();
+      mobNavMark("device");
+    } else {
+      mobNavMark(VIEW_NOW);
+    }
+    mobScrim();
+  }
+
+  function closeDrawers() {
+    var side = qSide();
+    if (side) { side.classList.remove("mob-open"); }
+    if ($("devPanel")) { $("devPanel").classList.remove("mob-open"); }
+    var menu = $("mobMenu");
+    if (menu) { menu.setAttribute("aria-expanded", "false"); }
+    mobScrim();
+    mobNavMark(VIEW_NOW);
+  }
+
+  function sbItemFor(view) {
+    var all = document.querySelectorAll(".sb-item"), i;
+    for (i = 0; i < all.length; i++) {
+      if (all[i].getAttribute("data-view") === view) { return all[i]; }
+    }
+    return null;
   }
 
   /* ------------------------------------------------------------------ 算力

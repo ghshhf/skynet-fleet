@@ -2,6 +2,15 @@
 <html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
+<!-- 手机端（2026-12-15）：这一页也会被手机浏览器打开（--lan 局域网 / adb reverse）。
+     没有 viewport 时手机按 980px 虚拟宽度渲染，三栏挤成一团、正文 12px 看不见——
+     加这一行是「手机上能用」的前提，不是装饰。viewport-fit=cover 是为了让
+     env(safe-area-inset-*) 拿得到刘海/小白条的真实值。 -->
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f7f8fa" id="themeColor">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>设备编队 · Windows 图形版</title>
 <!-- 纯本地资源：无 CDN、无外部字体、无框架。断网可用，也不外传任何东西。 -->
 <link rel="stylesheet" href="/app.css">
@@ -11,6 +20,9 @@
 
   <!-- 顶栏 -->
   <div class="titlebar">
+    <!-- 手机端：左栏收进抽屉，靠这一键拉出来（桌面端 CSS 里 display:none） -->
+    <button class="tb-mob" id="mobMenu" aria-label="打开菜单" aria-expanded="false"
+            aria-controls="sidebar">☰</button>
     <div class="tb-logo"><span class="tb-mark">F</span>设备编队</div>
     <div class="tb-menu">
       <span>文件<span class="kbd">Ctrl+F</span></span>
@@ -30,10 +42,13 @@
 
   <div class="body">
     <!-- 左栏 -->
-    <aside class="sidebar">
+    <aside class="sidebar" id="sidebar">
       <div class="sb-brand">
         <div class="sb-mark">编</div>
         <div><b>设备编队</b><small id="verline">v0.1 · W1</small></div>
+        <span class="grow"></span>
+        <!-- 手机端抽屉的关闭键（桌面端不显示）：抽屉盖满时不能只靠猜「点空白处」 -->
+        <button class="sb-close" id="sbClose" aria-label="关闭菜单">✕</button>
       </div>
 
       <div class="sb-discover">
@@ -234,6 +249,9 @@
         <span class="dp-title">设备</span>
         <span class="grow"></span>
         <span class="dp-dev" id="dpDevice">—</span>
+        <!-- 手机端抽屉的关闭键（桌面端不显示）：抽屉盖住了底部导航，
+             只剩左侧 50px 遮罩可点，没有 ✕ 就只能靠猜。 -->
+        <button class="hbtn dp-close" id="dpClose" aria-label="关闭设备面板">✕</button>
         <button class="hbtn" id="dpRefresh" title="刷新">↻</button>
       </div>
 
@@ -274,6 +292,20 @@
       <div class="dp-notes" id="dpNotes"></div>
     </aside>
   </div>
+
+  <!-- 手机端遮罩：抽屉拉出时盖住主区，点一下收回（桌面端不显示也不参与布局） -->
+  <div class="scrim" id="scrim" hidden></div>
+
+  <!-- 手机端底部导航（桌面端 CSS 隐藏）。手机上三栏物理不存在，所以把
+       「切视图」这件最常做的事放到拇指够得着的底边；其余入口（任务/设备/
+       会话/人格抽屉）仍在左栏抽屉里，一键「☰」拉出来。 -->
+  <nav class="mobnav" id="mobNav" aria-label="手机端导航">
+    <button class="mb on" data-view="voice" aria-current="page"><span class="i">◎</span>语音</button>
+    <button class="mb" data-view="chat"><span class="i">◉</span>对话</button>
+    <button class="mb" data-view="assets"><span class="i">⌘</span>专家</button>
+    <button class="mb" data-view="crew"><span class="i">◐</span>助理</button>
+    <button class="mb" data-view="device"><span class="i">▣</span>设备</button>
+  </nav>
 </div>
 
 <!-- 能力面板（可折叠）：让用户看得见哪些动作要过闸门 -->
