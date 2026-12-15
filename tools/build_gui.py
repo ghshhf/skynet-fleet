@@ -19,7 +19,8 @@
   --exclude-module    刻意排除：torch（属 polaris STT 子进程，fleet 解释器绝不
                       import torch）、skynet（外部 netforce 仓库，经 NETFORCE_HOME
                       指路，不 vendoring）、listen/speak（polaris 模块）、
-                      rules_relay（可选广告跳过中继）。
+                      rules_relay（仓库内 ui_automation/rules_relay.py，纯 stdlib，
+                      只有 commander 交互式发令用，GUI 不走它）。
   --add-data ui:ui    前端静态资源整目录打进冻扁包（server.py 从 ROOT/ui 读）。
   --runtime-hook      冻扁后把只读的 MEIPASS 状态路径重定向到 %APPDATA%/fleet。
 """
@@ -59,12 +60,9 @@ HIDDEN = [
     # 结果：冻扁包里 TTS 只剩 edge_tts（联网）一路，voice.say() 会自动回落。
     # 要离线 kokoro，得让语音走子进程（用系统 Python），不是把它塞进这个包。
     # 设备/通道依赖的第三方
-    "adb_shell", "adb_shell.adb_device", "adb_shell.adb_message",
-    "adb_shell.auth.sign_pycryptodome", "adb_shell.auth.sign_cryptography",
-    "adb_shell.auth.sign_pythonrsa", "adb_shell.auth.keygen",
-    "cryptography", "pycryptodome",
-    "PIL", "mss", "numpy", "psutil", "pyautogui", "rule_engine",
-    "rich", "textual", "prompt_toolkit", "webview",
+    "cryptography",
+    "PIL", "mss", "numpy", "psutil", "pyautogui",
+    "rich", "prompt_toolkit", "webview",
     # ---- 托盘常驻（2026-10-29）----
     # pystray 的平台后端是**运行时按平台动态导**的（pystray/__init__.py 里
     # 通过 importlib 选 `pystray._win32`），静态分析看不到，只列 "pystray"
@@ -73,6 +71,8 @@ HIDDEN = [
 ]
 
 # 刻意排除（不在 fleet 解释器里出现：架构规定 / 外部仓库 / 可选模块）
+# rules_relay 不是外部包：它在仓库里（ui_automation/rules_relay.py），
+# 只是只有 commander 的交互式发令会惰性 import 到，GUI 进程不碰。
 EXCLUDES = ["torch", "skynet", "listen", "speak", "rules_relay"]
 
 args = [

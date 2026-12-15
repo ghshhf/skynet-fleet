@@ -468,10 +468,8 @@ def _sense_stop():
 
 
 # ---- 多控制面仲裁：发令闸门 ----
-
-GATED_OPS = ("exec", "broadcast", "push", "pull", "compute", "computemap", "ui",
-             "rules_put", "rules_rollback", "enroll", "enroll_revoke", "token",
-             "intent", "cap批准", "discover", "sweep")
+# 发令类动作的名单只有一份：accounts.ORDER_OPS。别在这里再抄一份——
+# 抄出来的那份必然漂移（旧 GATED_OPS 写成 "cap批准"，还漏了 nearby/phone/ir）。
 
 
 def _gate(op, role=None):
@@ -2418,7 +2416,7 @@ def self_test(host, port, password):
     print(f"  未知角色   -> {a_ghost}（应 False，fail-closed）")
     assert a_sub is False and a_owner is True and a_ghost is False
     # 权限矩阵必须覆盖闸门清单：漏一个动作就等于给自己留了一道后门
-    leaked = [o for o in GATED_OPS if accounts.can("sub", o)]
+    leaked = [o for o in accounts.ORDER_OPS if accounts.can("sub", o)]
     print(f"  分号还能触碰的闸门动作: {leaked}（应为空）")
     assert not leaked, f"权限矩阵漏了这些动作：{leaked}"
     print(f"  分号可见范围: {accounts.nodes_of.__name__} 只返回自己名下节点"

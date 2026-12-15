@@ -9,7 +9,8 @@
 #                      架构铁律：fleet 解释器绝不 import torch
 #      skynet       —— 外部 netforce 仓库，经 NETFORCE_HOME 指路，不 vendoring
 #      listen/speak —— polaris 模块（同上，跨进程）
-#      rules_relay  —— 可选广告跳过中继（commander 用，GUI 不依赖）
+#      rules_relay  —— 仓库内模块（ui_automation/rules_relay.py，纯 stdlib），
+#                      只有 commander 的交互式发令用，GUI 不走它，故不收集
 #
 # 这些子进程需要的 torch/polaris 环境，在各自独立的 Python 里单独装，
 # 不进本仓库的依赖树。
@@ -25,17 +26,20 @@ pystray>=0.19
 
 # —— 设备能力依赖的第三方 ——
 edge-tts>=6.1
-adb-shell>=0.4
 cryptography>=42
-pycryptodome>=3.20
 Pillow>=10
 mss>=9
 numpy>=1.26
 psutil>=5.9
 pyaudio>=0.2.11
 pyautogui>=0.9
-rule_engine>=3
 sounddevice>=0.4
+
+# —— 技能系统 / 代理订阅解析 ——
+# fleet/proxymgr.py 里 `import yaml` 是函数内惰性用的（缺了就退化成自写 mini 解析），
+# fleet/deps.py 也把 pyyaml 记为技能系统依赖。缺它不报错、只是静默降级，
+# 所以更得明写在这张清单上。
+pyyaml>=6
 
 # —— 对话语音（语音对话视图 + /api/voice/*）——
 # 🔴 这两个必须在这里。2026-10-22 实测：CI 只装本文件，「语音对话」进了冻扁包
@@ -60,7 +64,6 @@ av==12.3.0
 
 # —— 终端版（TUI）依赖，这里一并列出，便于单文件安装 ——
 rich>=13
-textual>=0.50
 prompt_toolkit>=3.0
 
 # —— 采集层（L2/L4；信息获取层 2026-10-24）——

@@ -142,12 +142,10 @@ def main():
           "或删掉它" % (len(orph), "、".join(orph)))
 
     # ---------- ⑤ 口径自洽（防止把某一层当全部） ----------
+    # `own <= declared` / `gated <= owned` 这两条等式断言留在 t54（它管代码 ↔ 数字），
+    # 这里只管两者之间的提示，不重复红。
     dec, own, gat = (st.get("capabilities_declared"), st.get("capabilities_owned"),
                      st.get("capabilities_gated"))
-    if isinstance(dec, int) and isinstance(own, int):
-        check(own <= dec, "有主 %s > 声明 %s，口径串了" % (own, dec))
-    if isinstance(gat, int) and isinstance(own, int):
-        check(gat <= own, "有门禁 %s > 有主 %s，门禁在测不存在的能力？" % (gat, own))
     # gated 是「正文/门禁里被点名」的下限，不是全覆盖。这条只做提示，不红。
     if isinstance(gat, int) and isinstance(own, int) and gat < own:
         warn("有门禁 %d / 有主 %d：`gated` 是**下限**（只认门禁里出现完整能力名的），"

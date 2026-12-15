@@ -10,7 +10,6 @@
     python tools/gen_stats.py --json          # 只打印 JSON
     python tools/gen_stats.py --probe         # 额外探测「此刻能跑」数（慢、随环境漂移）
     python tools/gen_stats.py --write-docs    # 刷新 README/总纲 里的自动块
-    python tools/gen_stats.py --check         # 只校验文档自动块是否与代码一致（给门禁用）
 
 --- 为什么口径改了（2026-11-02）---
 
@@ -485,17 +484,6 @@ def check_docs(st):
 def main():
     probe = "--probe" in sys.argv
     st = collect(probe=probe)
-
-    if "--check" in sys.argv:
-        bad = check_docs(st)
-        if bad:
-            print("文档自动块与代码不一致（改代码后忘了刷新，或有人手改）：")
-            for b in bad:
-                print(f"  - {b}")
-            print("修：python tools/gen_stats.py --write-docs")
-            return 1
-        print("文档自动块与代码一致。")
-        return 0
 
     if "--json" in sys.argv:
         print(json.dumps(st, ensure_ascii=False, indent=2))
