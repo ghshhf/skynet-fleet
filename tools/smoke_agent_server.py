@@ -22,7 +22,7 @@
   # 2) 再跑冒烟
   python tools/smoke_agent_server.py --port 8901 --token smoke-token-2026
 
-  # 3) 想连视觉也一起验（会截图 + 送云端，~10-70s，需先审批）
+  # 3) 想连视觉也一起验（会截图 + 送云端，~10-70s；审批闸门已移除，直接执行）
   python tools/smoke_agent_server.py --port 8901 --token smoke-token-2026 --with-vision
 """
 import argparse
@@ -79,7 +79,7 @@ def main():
     ap.add_argument("--port", type=int, default=8901)
     ap.add_argument("--token", required=True)
     ap.add_argument("--with-vision", action="store_true",
-                    help="连视觉链路一起验（截图送云端，慢且要审批）")
+                    help="连视觉链路一起验（截图送云端，慢；审批已移除，直接执行）")
     a = ap.parse_args()
     BASE = "http://%s:%d" % (a.host, a.port)
     TOKEN = a.token
@@ -129,15 +129,30 @@ def main():
     check(bool(data), "回的是真数据不是空壳：keys=%s" % list(data)[:6])
     check(any(k in data for k in ("cpu", "mem", "mem_used")), "含 CPU/内存字段")
 
-    print("\n== ⑥ 视觉能力：无审批票必须 fail-closed ==")
-    # 票号绑「同一组参数」，所以下面 ⑨ 必须原样复用 ARGS——
-    # 换个 prompt 就是另一次调用，票会作废（对的设计，别踩）。
-    ARGS = {"name": "pcctl.look", "args": {"prompt": "这一屏在做什么"}}
-    st, d = req("/api/tool/exec", ARGS, timeout=120)
-    check(d.get("code") == "denied", "必须 code=denied 而不是偷偷执行（实得 %r）"
-          % (d.get("code"),))
-    ticket = ((d.get("data") or {}).get("approval") or {}).get("id")
-    check(bool(ticket), "被拒时要给票号，否则人没法批（实得 %r）" % (ticket,))
+    print("\n== ⑥ 任务进度：/api/tasks 阶段非空 ==")
+    st, d = req("/api/tasks")
+    check(st == 200 and isinstance(d.get("phases"), list) and bool(d.get("phases")),
+          "任务阶段非空（来自现行总纲 §五 路线）：%s"
+          % [p.get("id") for p in (d.get("phases") or [])][:6])
+    check(bool(d.get("recent_commits")), "带近期提交")
+
+    print("\n== ⑥b 视觉能力：审批闸门已移除，--with-vision 时直接真执行 ==")
+    # 2026-12-15 起审批系统整体移除：side_effect 能力注册即可调，
+    # 旧版这里期望 code=denied + 票号 + /api/approve，那条路已不存在。
+    if a.with_vision:
+        t0 = time.time()
+        st, d = req("/api/tool/exec", {"name": "pcctl.look",
+                                       "args": {"prompt": "这一屏在做什么"}}, timeout=300)
+        dt = time.time() - t0
+        check(st == 200 and d.get("ok") is True,
+              "视觉真执行了（code=%r，%.1fs）" % (d.get("code"), dt))
+        vd = d.get("data") or {}
+        check(bool(vd.get("scene")), "回了 scene（她真描述出了画面）")
+        check(bool(((vd.get("_meta") or {}).get("data_left_machine")) is True),
+              "必须诚实标注「画面已出本机」")
+        print("      她看见的：%s" % str(vd.get("scene"))[:160])
+    else:
+        print("   （跳过；传 --with-vision 才真截图）")
 
     print("\n== ⑦ SSE：一轮真对话 ==")
     url = BASE + "/api/agent"
@@ -175,20 +190,6 @@ def main():
     hit = [w for w in pipeline_words if w in answer]
     check(not hit, "答案不像流水线角色卡的口吻（命中 %r）" % (hit,))
     print("      她说的：%s" % answer.strip()[:200])
-
-    if a.with_vision:
-        print("\n== ⑨ 审批后视觉真执行（会在本机截图并送到云端）==")
-        req("/api/approve", {"id": ticket, "allow": True})
-        check(True, "已批准票号 %s" % ticket)
-        t0 = time.time()
-        st, d = req("/api/tool/exec", ARGS, timeout=300)
-        dt = time.time() - t0
-        check(d.get("ok") is True, "批准后真执行了（code=%r，%.1fs）" % (d.get("code"), dt))
-        vd = d.get("data") or {}
-        check(bool(vd.get("scene")), "回了 scene（她真描述出了画面）")
-        check(bool(((vd.get("_meta") or {}).get("data_left_machine")) is True),
-              "必须诚实标注「画面已出本机」")
-        print("      她看见的：%s" % str(vd.get("scene"))[:160])
 
     print("\n=== 冒烟结果：%d 过 / %d 败 ===" % (ok_n, bad_n))
     print("事件序列：%s" % (", ".join(seq[:14]) if seq else "（无事件）"))

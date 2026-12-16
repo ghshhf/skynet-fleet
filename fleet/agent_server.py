@@ -488,17 +488,40 @@ class FleetAgentServer:
         }
 
     def tasks(self):
-        """项目进度：阶段（计划书 §六 的 P0-P4 ✅/❌）+ 近期提交 + 分支。
-        手机端「任务」页的数据源——开发时能在手机上看整体进度。"""
+        """项目进度：路线阶段（总纲 §五）+ 近期提交 + 分支。
+        手机端「任务」页的数据源——开发时能在手机上看整体进度。
+
+        2026-12-16 修：原来读的是已删除的 `计划书_手机端与网络层融合_2026-10-25.md`
+        （docs 收敛后只剩总纲 + 网络层计划书），文件不在 ⇒ phases 永远是空列表，
+        手机任务页只剩提交。改为解析现行唯一真源「总纲」的 §五「路线」表：
+        每行一条线，states 里还带 ⬜ 就是未完成。
+        """
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         phases = []
-        plan = os.path.join(root, "docs",
-                           "计划书_手机端与网络层融合_2026-10-25.md")
+        doc = os.path.join(root, "docs", "总纲_唯一推进依据_2026-10-25.md")
         try:
-            txt = open(plan, encoding="utf-8").read()
-            for m in re.finditer(r"\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|\s*(✅|❌)", txt):
-                phases.append({"id": "P" + m.group(1), "name": m.group(2).strip(),
-                               "done": m.group(3) == "✅"})
+            txt = open(doc, encoding="utf-8").read()
+            m = re.search(r"^##[^\n]*路线[^\n]*$\n([\s\S]*?)(?=^##\s|\Z)", txt, re.M)
+            block = m.group(1) if m else ""
+            started = False
+            for line in block.splitlines():
+                s = line.strip()
+                if not s.startswith("|"):
+                    if started:
+                        break
+                    continue
+                cells = [c.strip() for c in s.strip("|").split("|")]
+                if len(cells) < 3:
+                    continue
+                head = cells[0]
+                if head in ("线", "路线") or set(head) <= set("-: "):
+                    continue
+                started = True
+                phases.append({
+                    "id": head,
+                    "name": cells[1][:160],
+                    "done": "⬜" not in cells[2],
+                })
         except Exception:
             pass
 
@@ -762,6 +785,11 @@ def _selftest():
     srv = FleetAgentServer(host="127.0.0.1", port=0, token="selftest-token", build=False)
     srv._reg = regmod.Registry()        # 能力表在，但不探测设备（自测快、不依赖本机）
     srv._reg.register_all(catalog.CAPABILITIES)
+    # 门禁必须离线、与机器现状无关：health/providers 会调 probe_all/snapshot，
+    # 而本机若真起了大清单网关（/models ~10s），冷探测会把 5s 的断言拖红。
+    _real_probe_all, _real_snapshot = P.probe_all, P.snapshot
+    P.probe_all = lambda *a, **k: []
+    P.snapshot = lambda *a, **k: ("", {"at": time.time(), "providers": [], "models": []})
     t = threading.Thread(target=srv.start, daemon=True)
     t.start()
     time.sleep(0.4)
@@ -843,6 +871,12 @@ def _selftest():
     if "ok" not in te:
         fails.append("tool/exec 形状不对: %r" % te)
 
+    # 7) /api/tasks：阶段来自现行总纲 §五 路线（旧计划书删了以后这里曾是永远空）
+    c, tk = get("/api/tasks")
+    if c != 200 or not tk.get("phases"):
+        fails.append("tasks 阶段列表为空或端点异常: %r" % (tk,))
+
+    P.probe_all, P.snapshot = _real_probe_all, _real_snapshot
     srv.stop()
     if fails:
         print("agent_server selftest: FAIL")
