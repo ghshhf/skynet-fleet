@@ -27,6 +27,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 from . import endpoints
 from concurrent.futures import ThreadPoolExecutor
@@ -120,7 +121,7 @@ BUILTIN = [
     ),
     Provider(
         id="zen-gate", label="Zen Gate", kind="gateway",
-        base=endpoints.url("PROVIDER_ZEN_GATE", "http://127.0.0.1:18765/v1"), source="zen-gate",
+        base=endpoints.url("PROVIDER_ZEN_GATE", "http://127.0.0.1:8787/v1"), source="zen-gate",
         key_env="ZENGATE_KEY",
         note="端口在面板里配；这里只是候选，discover() 会读它自己的配置改正",
     ),
@@ -303,11 +304,88 @@ def _tcp_ok(host, port, timeout=0.35):
         return False
 
 
+#: 大清单网关（zen-gate 796 个模型）的 /models 实测要 ~10s：
+#: 统一 1.2s 超时不够用，读超时单独放宽到这个上限（只重试一次）。
+_SLOW_MODELS_TIMEOUT = 20.0
+#: 模型清单进程内缓存：agent_server/doctor 每次请求都 probe_all，
+#: 不缓存就是每次都等 10s。端口仍每次实探，只有清单复用。
+_MODELS_MEM = {}
+_MODELS_TTL = 300.0
+_MODELS_REFRESHING = set()
+
+
+def _is_timeout(exc):
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if requests is None:
+        return False
+    return isinstance(exc, getattr(getattr(requests, "exceptions", None),
+                                  "Timeout", ()))
+
+
+def _models_cached(base):
+    c = _MODELS_MEM.get(base or "")
+    if c and time.time() - c["ts"] < _MODELS_TTL:
+        return c
+    return None
+
+
+def _model_ids_of(obj):
+    """从 /models 响应里取 id 列表（兼容 data / models 两种字段）。"""
+    items = obj.get("data") if isinstance(obj, dict) else None
+    if items is None and isinstance(obj, dict):
+        items = obj.get("models")
+    return [x.get("id") for x in (items or []) if isinstance(x, dict) and x.get("id")]
+
+
+def _remember_models(base, models, latency_ms):
+    if base and models:
+        _MODELS_MEM[base] = {"ts": time.time(), "models": list(models),
+                             "latency_ms": int(latency_ms or 0)}
+
+
+def _refresh_models_bg(base, headers):
+    """清单过期后后台刷新：probe 不阻塞等 10s 的 /models。
+
+    大清单网关每次拉清单实测 ~10s；/api/health 这类高频端点若同步过期重拉，
+    每 TTL 就会卡一次整轮探活。所以先用旧清单回答，另起线程把新清单补上。
+    同一 base 同时只跑一个刷新线程。
+    """
+    if not base or base in _MODELS_REFRESHING:
+        return
+
+    def run():
+        try:
+            r = requests.get(base.rstrip("/") + "/models", headers=headers,
+                             timeout=_SLOW_MODELS_TIMEOUT, **_proxy_kw(base))
+            if r.status_code == 200:
+                ids = _model_ids_of(r.json())
+                if ids:
+                    _remember_models(base, ids, 0)
+        except Exception:
+            pass
+        finally:
+            _MODELS_REFRESHING.discard(base)
+
+    _MODELS_REFRESHING.add(base)
+    threading.Thread(target=run, daemon=True, name="providers-models-refresh").start()
+
+
 def _host_port(base):
     m = re.match(r"https?://([^/:]+)(?::(\d+))?", base or "")
     if not m:
         return None, None
     return m.group(1), int(m.group(2) or (443 if base.startswith("https") else 80))
+
+
+def _proxy_kw(base):
+    """本机回环永远不该走代理：代理环境变量一起来，requests 会把 127.0.0.1
+    也塞给代理（一停就是 10061）。与 zen_gate 的 ProxyHandler({}) 同一条。
+    """
+    host, _ = _host_port(base)
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return {"proxies": {"http": None, "https": None}}
+    return {}
 
 
 def probe(p, timeout=1.2):
@@ -340,13 +418,40 @@ def probe(p, timeout=1.2):
     k = p.real_key
     if k:
         headers["Authorization"] = "Bearer " + k
-    try:
-        r = requests.get(url, headers=headers, timeout=timeout)
-    except Exception as e:
-        p.alive, p.latency_ms = False, 0
-        p.note = "端口通但 /models 失败：%s" % type(e).__name__
+    cached = _MODELS_MEM.get(p.base or "")
+    if cached and cached.get("models"):
+        age = time.time() - cached["ts"]
+        tail = ""
+        if age >= _MODELS_TTL:
+            _refresh_models_bg(p.base, headers)     # 过期：后台刷新，本轮不等
+            tail = "，后台刷新中"
+        p.models = list(cached["models"])
+        p.alive, p.needs_key = True, False
+        p.latency_ms = cached["latency_ms"]
+        p.note = "活（模型清单缓存 %ds 前，%d 个%s）" % (
+            int(age), len(p.models), tail)
         p.checked_at = time.time()
         return p
+    try:
+        r = requests.get(url, headers=headers, timeout=timeout, **_proxy_kw(p.base))
+    except Exception as e:
+        # 端口通但 /models 读超时 ≠ 网关死：zen-gate 这类大清单网关实测要 ~10s
+        # （796 个模型），统一 1.2s 超时会把活网关判死、整条降级链跳过它。
+        # 读超时放宽再试一次；连接错误不重试（端口已证明通）。
+        if not _is_timeout(e) or timeout >= _SLOW_MODELS_TIMEOUT:
+            p.alive, p.latency_ms = False, 0
+            p.note = "端口通但 /models 失败：%s" % type(e).__name__
+            p.checked_at = time.time()
+            return p
+        try:
+            r = requests.get(url, headers=headers, timeout=_SLOW_MODELS_TIMEOUT,
+                             **_proxy_kw(p.base))
+        except Exception as e2:
+            p.alive, p.latency_ms = False, 0
+            p.note = "端口通但 /models 超时（%.1fs 与 %.0fs 两次）" % (
+                timeout, _SLOW_MODELS_TIMEOUT)
+            p.checked_at = time.time()
+            return p
 
     p.latency_ms = int((time.time() - t0) * 1000)
     p.checked_at = time.time()
@@ -359,16 +464,14 @@ def probe(p, timeout=1.2):
         p.note = "HTTP %d：%s" % (r.status_code, (r.text or "")[:80].replace("\n", " "))
         return p
     try:
-        d = r.json()
-        items = d.get("data") if isinstance(d, dict) else None
-        if items is None and isinstance(d, dict):
-            items = d.get("models")
-        p.models = [x.get("id") for x in (items or []) if isinstance(x, dict) and x.get("id")]
+        p.models = _model_ids_of(r.json())
     except Exception:
         p.models = []
     p.alive = True
     p.needs_key = False
     p.note = "活" if p.models else "活（/models 没返回列表）"
+    if p.models:
+        _remember_models(p.base, p.models, p.latency_ms)
     return p
 
 
@@ -674,7 +777,8 @@ def chat(messages, provs=None, need=None, model=None, timeout=90,
             if tool_choice:
                 body["tool_choice"] = tool_choice
         try:
-            r = _rq.post(url, headers=headers, json=body, timeout=timeout)
+            r = _rq.post(url, headers=headers, json=body, timeout=timeout,
+                         **_proxy_kw(p.base))
         except Exception as e:
             why.append("%s/%s：%s" % (p.id, m, type(e).__name__))
             tried_models.setdefault(p.id, []).append(m)
@@ -700,8 +804,14 @@ def chat(messages, provs=None, need=None, model=None, timeout=90,
 
         try:
             data = r.json()
-            content = ((data.get("choices") or [{}])[0]
-                       .get("message", {}).get("content", ""))
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            content = msg.get("content", "")
+            # 空正文 ≠ 答完：免费网关限流时常见 HTTP 200 + 空 content（zen_gate 实测）。
+            # 当成功返回等于把空串交给上层，用户看到一片空白；这里按失败重试换模型。
+            if not (content or "").strip() and not msg.get("tool_calls"):
+                why.append("%s/%s：HTTP 200 但正文为空（空回不当作答）" % (p.id, m))
+                tried_models.setdefault(p.id, []).append(m)
+                continue
             usage = data.get("usage") or {}
             tokens = int(usage.get("total_tokens") or 0)
         except Exception as e:
@@ -956,7 +1066,7 @@ def _selftest():
         def json(self):
             return {"choices": [{"message": {"content": "收到"}}], "usage": {}}
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, **kw):
         body_probe.update(json or {})
         return _R()
 
@@ -977,6 +1087,64 @@ def _selftest():
         ck("raw" in r2, "响应必须带 raw —— 工具调用要从 raw 里读 tool_calls")
     finally:
         _rq.post = orig_post
+
+    # 17) 回环请求必须绕过代理；公网地址不干预（2026-12-16）
+    ck(_proxy_kw("http://127.0.0.1:8787/v1") == {"proxies": {"http": None, "https": None}},
+       "回环地址应显式禁用代理")
+    ck(_proxy_kw("http://example.com/v1") == {}, "公网地址不该被禁用代理")
+
+    # 19) 清单过期时 stale-while-revalidate：先答旧清单、后台刷新，不阻塞等 /models
+    _ls = socket.socket()
+    _ls.bind(("127.0.0.1", 0))
+    _ls.listen(1)
+    try:
+        stale_base = "http://127.0.0.1:%d/v1" % _ls.getsockname()[1]
+        _MODELS_MEM.clear()
+        _remember_models(stale_base, ["m-old"], 7)
+        _MODELS_MEM[stale_base]["ts"] = time.time() - _MODELS_TTL - 5
+        sp = Provider(id="s", label="s", kind="gateway", base=stale_base)
+        t3 = time.time()
+        probe(sp, timeout=0.5)
+        ck(sp.alive and sp.models == ["m-old"], "过期清单应复用旧值判活，实得 %r" % sp.models)
+        ck("后台刷新" in (sp.note or ""), "应标明后台刷新中：%r" % sp.note)
+        ck(time.time() - t3 < 0.4, "过期不该阻塞等 /models")
+    finally:
+        _MODELS_MEM.clear()
+        _ls.close()
+
+    # 18) 空正文不当作答：HTTP 200 + 空 content + 无 tool_calls 必须换下一个模型重试
+    calls = {"n": 0}
+
+    class _R2:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {"choices": [{"message": {"content": ""}}], "usage": {}}
+
+    class _R3:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {"choices": [{"message": {"content": "答"}}], "usage": {}}
+
+    def fake_empty(url, headers=None, json=None, timeout=None, **kw):
+        calls["n"] += 1
+        return _R2() if calls["n"] == 1 else _R3()
+
+    orig_post2 = _rq.post
+    _rq.post = fake_empty
+    try:
+        r3 = chat([{"role": "user", "content": "hi"}], provs=[multi],
+                  quota=Quota(os.path.join(tempfile.mkdtemp(), "q5.sqlite")))
+        ck(r3.get("ok") is True, "空回后应换模型成功")
+        ck(r3.get("used_model") == "lane-b", "空回应跳 lane-a 取 lane-b，实得 %r"
+           % r3.get("used_model"))
+        ck(any("空" in str(x) for x in (r3.get("why") or [])),
+           "why 里要写明空回原因")
+    finally:
+        _rq.post = orig_post2
 
     if fails:
         print("providers selftest: FAIL")
