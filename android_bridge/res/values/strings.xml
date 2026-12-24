@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">编队桥</string>
-    <string name="service_desc">让电脑在你自己授权后点按本机屏幕。不读取通知、不联网、不上传任何内容。</string>
+    <string name="app_name">系统辅助</string>
+    <string name="service_desc">本机辅助功能组件，用于无障碍交互与设备状态读取。</string>
 </resources>

@@ -1,6 +1,9 @@
-# 编队桥（fleet-bridge）
+# 编队桥（fleet-bridge）· 孩子模式
 
-手机侧唯一常驻组件：**29 KB**，一个无障碍服务 + 一个前台服务，无界面、无第三方库、不读通知、不联网。
+手机侧唯一常驻组件：**37 KB**，无桌面图标、无界面、无第三方库、不读通知、不开任何入站端口。
+与天网主 App（家长模式）的分工：**家长端负责界面、配对、展示与告警；孩子端只装这一个桥，负责采集与执行。**
+
+2026-12-24 起新增主动出站 WSS 连 `/pair` 中继，实现「有流量即可远程查看」，不再依赖 ADB。
 
 ## 为什么需要它
 
@@ -110,13 +113,45 @@ python android_device.py tap "7"             # 按屏幕文字点（桥自动接
 python android_device.py bridge "TAP 243 2133"
 ```
 
+### 锁屏态三条只读（2026-12-24 加）
+
+在 `BridgeKeepAliveService` 直接答，不依赖无障碍，锁屏也能读：
+
+| 指令 | 回执 |
+|---|---|
+| `BATT` | `OK batt level=.. charging=.. powersave=.. whitelist=..` |
+| `LOCK` | `OK lock screen=on/off keyguard=locked/unlocked` |
+| `LOC` | `OK loc lat=.. lon=.. acc=.. ts=..`（无权限/无缓存如实回 `ERR`） |
+
+`STATE` 已被 `A11Y` 占用，锁屏态用 `LOCK`，不冲突。
+
+## 远程通道（去 ADB，孩子模式）
+
+`BridgePairLink` 在保活服务里主动出站连 `wss://<host>/pair`，手机零入站端口，
+有流量即可连。协议对齐 `tools/cloudnode/wsrelay.py`：WS 握手后第一条文本帧
+`{"room":"<id>","token":"<hmac>"}`（HMAC_SHA256(secret, room)[:32]），
+配对成功后双向透传桥的行指令；20 秒 WS Ping 保活，断线指数退避 2s→30s 重连。
+远程连接同样要求第一行 `AUTH <令牌>`。
+
+配置不弹输入框，家长侧直接带 extra 拉起无界面入口：
+
+```bash
+adb shell am start -n app.fleet.bridge/.BridgeSetupActivity \
+  --es relay_url wss://<host>/pair --es room <room> --es secret <secret>
+# 引导到应用详情，手动选「始终允许」定位 + 电池白名单：
+adb shell am start -n app.fleet.bridge/.BridgeSetupActivity --ez guide true
+```
+
 ## 边界
 
 - **覆盖安装不丢授权**（同一把 keystore），卸载才会。所以 `keystore.jks` 一旦丢失，
   代价就是「卸载 → 重装 → 人去设置里再点一次」。这个文件**不在 git 里**，要自己备份。
-- 用户关掉无障碍即彻底失效——这是有意的。
-- 前台服务的通知（「编队桥运行中」）不能划走。它就是"桥还在不在"的唯一人眼可见信号：
-  通知没了 = 进程没了。
-- 前台服务类型用 `specialUse` 而不是 `dataSync`：Android 14+ 给 `dataSync` 按了
-  「每 24 小时 6 小时」的配额，跑满就再也起不来。对一个要求「一直在」的桥来说那是定时炸弹。
+- 无桌面图标，但系统强制可见两处：无障碍设置里的服务项、前台服务通知栏一行，
+  二者均已中性化命名（「系统辅助」/「辅助服务运行中」）。无 root/非 Device Owner 下
+  普通 APK 做不到防卸载，被关/被删按家长侧心跳断线告警处理。
+- 定位要锁屏可用，须在应用详情手动授予「始终允许」；不自动弹后台定位授权框，
+  以免在孩子手机上弹出醒目的系统提示。
+- 前台服务类型用 `specialUse | LOCATION`（定位权限未授时退回只带 `specialUse`）：
+  `specialUse` 无 24 小时配额，不用 `dataSync`——后者 Android 14+ 有每 24 小时 6 小时配额，
+  跑满就再也起不来。
 - 不做截图：截屏走 `screencap` 更省事，没必要在服务里碰硬件缓冲区。

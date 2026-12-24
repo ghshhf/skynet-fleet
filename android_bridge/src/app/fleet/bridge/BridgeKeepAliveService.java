@@ -20,7 +20,9 @@
 //   前台服务 + START_STICKY 是唯一一条"不用人手"的路：
 //   进程被杀了系统会把服务重建回来，重建后端口自己就回来了。
 //
-// 不做的事：不联网、不读任何内容、不持 wake lock。唯一副作用是通知栏一行字。
+// 孩子模式（2026-12-24 升级）：仍不开任何入站端口，另加一条主动出站 WSS 连 /pair
+// 的远程通道（BridgePairLink），让「有流量即可看」成立；不读通知、不持 wake lock。
+// 锁屏态三条只读指令（BATT / LOCK / LOC）在这一层直接答，不依赖无障碍。
 package app.fleet.bridge;
 
 import android.app.Notification;
@@ -30,10 +32,17 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.location.Location;
+import android.location.LocationManager;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.provider.Settings;
+import android.app.KeyguardManager;
+import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -47,7 +56,7 @@ import java.util.concurrent.Executors;
 
 public class BridgeKeepAliveService extends Service {
 
-    private static final String TOKEN = "__TOKEN__";
+    static final String TOKEN = "__TOKEN__";
     private static final int PORT = 8765;
 
     private static final String CHANNEL_ID = "fleet-bridge-alive";
@@ -56,6 +65,7 @@ public class BridgeKeepAliveService extends Service {
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private volatile boolean running = true;
     private volatile ServerSocket server;
+    private BridgePairLink pairLink;
 
     /**
      * 把进程抬成前台。任何入口（无障碍服务连上、权限页被拉起）都可以调，幂等。
@@ -85,33 +95,49 @@ public class BridgeKeepAliveService extends Service {
     public void onCreate() {
         super.onCreate();
         channel(this);
-        try {
-            Notification n = build(this);
-            if (Build.VERSION.SDK_INT >= 34) {
-                // targetSdk 35 下 startForeground 必须带 type。
-                // 用 specialUse 而不是 dataSync：dataSync 在 Android 14+ 有
-                // 每 24 小时 6 小时的配额，跑满就再也起不来 —— 对一个要求
-                // 「一直在」的桥来说那是定时炸弹。specialUse 没有时长配额。
-                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            } else {
-                startForeground(NOTIF_ID, n);
-            }
-        } catch (Exception e) {
-            // 前台化失败不阻止服务运行：进程活着这件事本身就还有价值
-        }
+        foreground();
         listen();
+        pairLink = new BridgePairLink(this, this);
+        pairLink.start();
+    }
+
+    /** 前台化必须成功，否则 startForegroundService 会在 5 秒后以 FGS 超时杀进程。 */
+    private void foreground() {
+        Notification n;
+        try {
+            n = build(this);
+        } catch (Exception e) {
+            Log.e("fleet-bridge", "build notification failed", e);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            // specialUse 无 24 小时配额；getLastKnownLocation 是按需读缓存，
+            // 不需要 LOCATION 前台服务类型（那会在定位未授时直接抛 SecurityException）。
+            try {
+                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                return;
+            } catch (Exception e) {
+                Log.e("fleet-bridge", "startForeground SPECIAL_USE failed", e);
+            }
+        }
+        try {
+            startForeground(NOTIF_ID, n);
+        } catch (Exception e) {
+            Log.e("fleet-bridge", "startForeground plain failed", e);
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        // 被杀后由系统重建，重建时 intent 为 null —— 这也是正常路径，不要当异常处理。
-        // 重建会走 onCreate，端口跟着回来。
+        // 兜底：无论从哪条路径 startForegroundService 进来，都要确保前台化已执行。
+        foreground();
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
         running = false;
+        if (pairLink != null) pairLink.stop();
         try {
             if (server != null) server.close();
         } catch (Exception ignored) {
@@ -161,28 +187,79 @@ public class BridgeKeepAliveService extends Service {
                     }
                     continue;
                 }
-                // 两条指令在**这一层**就答，不下发到无障碍服务（2026-11-01）：
-                //   PING 问的是「进程活着吗」。如果它也去问无障碍，那么进程活着
-                //   但无障碍没开时 PING 就失败 —— 电脑侧又把两种故障看成一回事了，
-                //   这次改造就白做。
-                //   A11Y 是把「能不能点」单独拿出来问的一句，与 PING 互补。
-                String up = line.toUpperCase();
-                if (up.equals("PING")) {
-                    out.println("PONG");
-                    continue;
-                }
-                if (up.equals("A11Y") || up.equals("STATE")) {
-                    out.println(BridgeService.ready()
-                            ? "OK a11y ready"
-                            : "ERR no-a11y 无障碍服务未连接（手机上 设置 → 无障碍 → 编队桥 打开）");
-                    continue;
-                }
-                // 其余指令要注入能力，住在无障碍服务里；它没连上时这里会回
-                // ERR no-a11y，而不是让连接直接失败 —— 「端口通」和「能点」是两件事。
-                out.println(BridgeService.dispatch(line));
+                out.println(answer(line));
             }
         } catch (Exception ignored) {
         }
+    }
+
+    /** 远程 /pair 通道复用同一套行协议；AUTH 由 BridgePairLink 在连接层先过。 */
+    String dispatchRemote(String line) {
+        return answer(line);
+    }
+
+    private String answer(String line) {
+        String up = line.toUpperCase();
+        // PING 问「进程活着吗」，A11Y 问「能不能点」，两件事分开。
+        if (up.equals("PING")) return "PONG";
+        if (up.equals("A11Y") || up.equals("STATE")) {
+            return BridgeService.ready()
+                    ? "OK a11y ready"
+                    : "ERR no-a11y 无障碍服务未连接";
+        }
+        // 锁屏态三条只读：走前台服务，与无障碍是否可用无关。
+        if (up.equals("BATT")) return battery();
+        if (up.equals("LOCK")) return lockState();
+        if (up.equals("LOC")) return location();
+        // 其余指令要注入能力，住在无障碍服务里。
+        return BridgeService.dispatch(line);
+    }
+
+    private String battery() {
+        BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        int level = bm == null ? -1 : bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+        boolean charging = bm != null && bm.isCharging();
+        boolean save = pm != null && pm.isPowerSaveMode();
+        boolean white = false;
+        try {
+            white = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception ignored) {
+        }
+        return "OK batt level=" + level + " charging=" + (charging ? 1 : 0)
+                + " powersave=" + (save ? 1 : 0) + " whitelist=" + (white ? 1 : 0);
+    }
+
+    private String lockState() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        boolean interactive = pm == null || pm.isInteractive();
+        boolean locked = km != null && km.isKeyguardLocked();
+        return "OK lock screen=" + (interactive ? "on" : "off")
+                + " keyguard=" + (locked ? "locked" : "unlocked");
+    }
+
+    private String location() {
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            return "ERR no-location-perm 定位权限未授予";
+        }
+        LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
+        if (lm == null) return "ERR no-location-service";
+        Location best = null;
+        for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER,
+                LocationManager.FUSED_PROVIDER}) {
+            try {
+                Location l = lm.getLastKnownLocation(p);
+                if (l != null && (best == null || l.getTime() > best.getTime())) best = l;
+            } catch (Exception ignored) {
+            }
+        }
+        if (best == null) return "ERR no-location-fix 暂无缓存定位";
+        return "OK loc lat=" + best.getLatitude() + " lon=" + best.getLongitude()
+                + " acc=" + best.getAccuracy() + " ts=" + best.getTime();
     }
 
     // ------------------------------------------------------------ 通知
@@ -194,7 +271,7 @@ public class BridgeKeepAliveService extends Service {
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return;
         NotificationChannel c = new NotificationChannel(
                 CHANNEL_ID, "编队桥", NotificationManager.IMPORTANCE_LOW);
-        c.setDescription("电脑点按本机屏幕时的常驻状态提示");
+        c.setDescription("辅助功能常驻状态提示");
         c.setShowBadge(false);
         c.enableVibration(false);
         c.setSound(null, null);
@@ -213,8 +290,8 @@ public class BridgeKeepAliveService extends Service {
                 ? new Notification.Builder(ctx, CHANNEL_ID)
                 : new Notification.Builder(ctx);
         b.setSmallIcon(android.R.drawable.ic_menu_compass)
-                .setContentTitle("编队桥运行中")
-                .setContentText("电脑可点按本机 · 127.0.0.1:8765")
+                .setContentTitle("辅助服务运行中")
+                .setContentText("服务正常")
                 .setOngoing(true)
                 .setShowWhen(false)
                 .setContentIntent(pi);

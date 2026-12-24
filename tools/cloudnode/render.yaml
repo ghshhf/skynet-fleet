@@ -27,3 +27,5 @@ services:
     envVars:
       - key: PYTHONUNBUFFERED
         value: "1"
+      - key: WSRELAY_SECRET
+        sync: false

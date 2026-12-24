@@ -1,22 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 编队桥：手机侧唯一组件。无界面、无网络外联，只开一个 loopback 控制端口。 -->
+<!-- 孩子模式：手机侧唯一组件。无桌面图标、无界面，只主动出站连中继，不开入站端口。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.fleet.bridge"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="5"
+    android:versionName="2.3">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
 
-    <!-- 只为了在 127.0.0.1 上开控制端口，不接受外部连接 -->
+    <!-- 127.0.0.1 控制端口 + 主动出站连 /pair 中继；不接受任何入站外网连接 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 红外发射：普通权限，安装即得，不需要 root 也不需要无障碍 -->
     <uses-permission android:name="android.permission.TRANSMIT_IR" />
+    <!-- 锁屏态定位：需用户在应用详情里选「始终允许」 -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
 
-    <!-- 保活壳（2026-11-01）：普通前台服务，只为把进程优先级抬起来。
-         不用 dataSync：Android 14+ 给它按了「每 24 小时 6 小时」的配额，
-         跑满就再也起不来。specialUse 没有时长配额，才撑得住「一直在」。 -->
+    <!-- 保活壳（2026-11-01）：specialUse 无 24 小时配额；
+         LOCATION 让锁屏态仍可读取位置。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <!-- Android 13+ 通知权限：没它前台服务的通知不显示，桥被杀了用户看不见 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 

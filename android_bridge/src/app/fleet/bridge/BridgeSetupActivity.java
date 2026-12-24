@@ -16,12 +16,19 @@
 //    所以这个页面的 onCreate 必须先 ensure() 再去要权限。
 //
 // 界面只有一个字：申请完就自己关，不留在后台。
+// 2026-12-24：加两条无界面配置入口（家长侧 adb am start 带 extra 写入，不弹输入框）：
+//   --es relay_url wss://... --es room <id> --es secret <key>  写入配对参数
+//   --ez guide true                                            打开本应用详情页，
+//                                                              手动选「始终允许」定位与电池白名单
 package app.fleet.bridge;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.widget.TextView;
 
@@ -38,19 +45,38 @@ public class BridgeSetupActivity extends Activity {
         // 先拉活，再谈权限：只要这行跑了，进程就回来了
         BridgeKeepAliveService.ensure(this);
 
+        Intent i = getIntent();
+        if (i != null && i.getBooleanExtra("guide", false)) {
+            Intent go = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            go.setData(Uri.parse("package:" + getPackageName()));
+            go.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(go);
+            finish();
+            return;
+        }
+        if (i != null && i.hasExtra("relay_url")) {
+            BridgePairLink.save(this,
+                    str(i.getStringExtra("relay_url")),
+                    str(i.getStringExtra("room")),
+                    str(i.getStringExtra("secret")));
+        }
+
         TextView tv = new TextView(this);
-        tv.setText("正在申请权限");
+        tv.setText("正在初始化");
         tv.setGravity(Gravity.CENTER);
         setContentView(tv);
 
         List<String> want = new ArrayList<>();
         want.add("android.permission.BLUETOOTH_SCAN");
         want.add("android.permission.BLUETOOTH_CONNECT");
+        want.add("android.permission.ACCESS_FINE_LOCATION");
+        want.add("android.permission.ACCESS_COARSE_LOCATION");
         // Android 13+ 通知权限：没有它前台服务的通知不显示。
-        // 服务照跑，但用户在通知栏看不见桥 —— 而被杀时那一行字正是唯一线索。
         if (Build.VERSION.SDK_INT >= 33) {
             want.add("android.permission.POST_NOTIFICATIONS");
         }
+        // ACCESS_BACKGROUND_LOCATION 不自动弹框：Android 11+ 要求应用详情页里
+        // 手动选「始终允许」，否则锁屏态定位会被系统节流。
 
         boolean need = false;
         for (String p : want) {
@@ -61,6 +87,10 @@ public class BridgeSetupActivity extends Activity {
         } else {
             finish();
         }
+    }
+
+    private static String str(String s) {
+        return s == null ? "" : s.trim();
     }
 
     @Override

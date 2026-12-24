@@ -177,7 +177,7 @@ class FrameReader:
 #   **挡不住已经拿到 secret 的人**。要防内部人，得换成非对称签名或一次性票据。
 #   房间号本身是 16 hex 随机（会话 id），这是第二道。
 
-PAIR_WAIT = 30.0     # 第一个端点最多等多久
+PAIR_WAIT = 90.0     # 第一个端点最多等多久（给手机端退避重连留足窗口）
 PAIR_PING = 20.0     # 保活间隔：PaaS 空闲超时通常 30~60s，20s 留足余量
 
 
@@ -258,7 +258,7 @@ class _PairEnd:
                 if op == OP_PING:
                     self.send(payload, OP_PONG)
                     continue
-                if op in (OP_BIN, OP_CONT) and payload:
+                if op in (OP_BIN, OP_TEXT, OP_CONT) and payload:
                     if self.peer is None or not self.peer.send(payload):
                         break
         except Exception:
@@ -489,7 +489,13 @@ class WsTunnelServer:
             print("[wsrelay]", *a, flush=True)
 
     def serve_forever(self, ready_cb=None):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # host 含 ':' 即 IPv6 监听；V6ONLY=0 让同一端口双栈可达
+        # （家长侧 127.0.0.1 与手机侧 [2409:...] 走同一个 /pair）。
+        if ":" in self.host:
+            srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        else:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((self.host, self.port))
         srv.listen(64)

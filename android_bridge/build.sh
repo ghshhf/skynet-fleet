@@ -18,13 +18,13 @@ PASS="fleetbridge"
 # 是同一条道理：**能力跟着探测结果走，不跟着上一次的目录结构走**。
 pick() { for c in "$@"; do [ -e "$c" ] && { printf '%s' "$c"; return 0; }; done; return 1; }
 
-SDK="$(pick "${ANDROID_SDK_ROOT:-}" /g/sdk /d/DevTools/Android "$HOME/Android/Sdk" || true)"
-JAVA_BIN="$(pick "${JAVA_HOME:-}/bin" /g/_tools/jdk-25/bin /d/tools/jdk25_raw/jdk-25.0.4.1+1/bin || true)"
+SDK="$(pick "${ANDROID_SDK_ROOT:-}" /e/_tools/android-sdk /g/sdk /d/DevTools/Android "$HOME/Android/Sdk" || true)"
+JAVA_BIN="$(pick "${JAVA_HOME:-}/bin" /e/_tools/jdk-25/bin /g/_tools/jdk-25/bin /d/tools/jdk25_raw/jdk-25.0.4.1+1/bin || true)"
 BT="$(pick "${SDK:+$SDK/build-tools/35.0.1}" "${SDK:+$SDK/build-tools/35.0.0}" \
            ${SDK:+$SDK/build-tools/37.0.0} ${SDK:+$SDK/build-tools/34.0.0} || true)"
 PLATFORM="$(pick "${SDK:+$SDK/platforms/android-35/android.jar}" \
                 ${SDK:+$SDK/platforms/android-36/android.jar} || true)"
-PY="$(pick /g/Python312/python.exe /d/tools/python/python.exe "$(command -v python 2>/dev/null || true)" || true)"
+PY="$(pick /g/Python312/python.exe /d/tools/python/python.exe "$(command -v python 2>/dev/null || true)" "$(command -v py 2>/dev/null || true)" || true)"
 
 [ -n "$SDK" ]      || { echo "找不到 Android SDK（试过 /g/sdk、/d/DevTools/Android）" >&2; exit 1; }
 [ -n "$JAVA_BIN" ] || { echo "找不到 JDK（试过 /g/_tools/jdk-25、/d/tools/jdk25_raw）" >&2; exit 1; }
@@ -82,7 +82,7 @@ FLATS=$(find build/res -name '*.flat' | tr '\n' ' ')
 "$BT/aapt2.exe" link -o build/base.apk -I "$PLATFORM" \
   --manifest AndroidManifest.xml \
   --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code 1 --version-name 1.0 \
+  --version-code 5 --version-name 2.3 \
   --auto-add-overlay $FLATS
 echo "[3/5] aapt2 完成"
 
