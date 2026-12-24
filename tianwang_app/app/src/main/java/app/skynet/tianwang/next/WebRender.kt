@@ -58,13 +58,17 @@ object WebRender {
                 if (closed) return
                 closed = true
                 main.removeCallbacksAndMessages(null)
-                runCatching {
-                    wv.stopLoading()
-                    wv.loadUrl("about:blank")
-                    (wv.parent as? ViewGroup)?.removeView(wv)
-                    wv.destroy()
+                val finish = {
+                    runCatching {
+                        wv.stopLoading()
+                        wv.loadUrl("about:blank")
+                        (wv.parent as? ViewGroup)?.removeView(wv)
+                        wv.destroy()
+                    }
+                    cont.resume(result)
                 }
-                cont.resume(result)
+                if (Looper.myLooper() == Looper.getMainLooper()) finish()
+                else main.post(finish)
             }
 
             runCatching {

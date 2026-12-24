@@ -3,8 +3,6 @@ package app.skynet.tianwang.next
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
-import java.net.Inet6Address
-import java.net.NetworkInterface
 import java.util.Collections
 
 /**
@@ -20,7 +18,6 @@ class LanDiscovery(
     private val deviceId: String,
 ) {
     data class Peer(
-        val id: String,
         val name: String,
         val host: String,
         val port: Int,
@@ -49,7 +46,6 @@ class LanDiscovery(
             this.port = this@LanDiscovery.port
             setAttribute("id", deviceId.ifBlank { serviceName })
             setAttribute("name", displayName.take(40))
-            setAttribute("v", "1")
         }
         val reg = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {}
@@ -88,13 +84,13 @@ class LanDiscovery(
                         override fun onServiceResolved(info: NsdServiceInfo) {
                             resolving.remove(key)
                             val addr = info.host ?: return
-                            val host = hostWithScope(addr)
+                            val host = LanProto.scopedHost(addr)
                             val id = info.attributes?.get("id")?.toString(Charsets.UTF_8)
                                 ?: info.serviceName ?: return
                             val name = info.attributes?.get("name")?.toString(Charsets.UTF_8)
                                 ?: info.serviceName ?: "手机"
                             peers[id] = Peer(
-                                id, name, host, info.port, System.currentTimeMillis(),
+                                name, host, info.port, System.currentTimeMillis(),
                                 info.serviceName ?: "",
                             )
                         }
@@ -114,15 +110,6 @@ class LanDiscovery(
         }.onFailure { lastError = "mDNS 发现异常：${it.javaClass.simpleName}" }.isSuccess
         if (discOk) discovery = disc
         return discOk
-    }
-
-    /** 链路本地 IPv6 必须带 `%网卡名`，否则对端 connect 会报 No route to host。 */
-    private fun hostWithScope(addr: java.net.InetAddress): String {
-        val raw = addr.hostAddress ?: return ""
-        if (addr !is Inet6Address || !addr.isLinkLocalAddress) return raw
-        if (raw.contains('%')) return raw
-        val nif = runCatching { NetworkInterface.getByInetAddress(addr)?.name }.getOrNull()
-        return if (nif.isNullOrBlank()) raw else "$raw%$nif"
     }
 
     fun stop() {

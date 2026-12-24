@@ -578,28 +578,6 @@
     });
     body.appendChild(ph);
 
-    /* ---- 网关：一律显示「上次探测」，并说清额度会自己刷新 ---- */
-    if (d.gateways) {
-      var gw = el("div", "dp-sec");
-      gw.appendChild(el("div", "dp-sech", "本机免费网关（缓存 · 额度会自己刷新）"));
-      Object.keys(d.gateways).forEach(function (name) {
-        var g = d.gateways[name] || {};
-        var row = el("div", "drow");
-        row.appendChild(el("span", g.live ? "dot-ok" : "dot-bad"));
-        var txt = name + " · 活 " + (g.live || 0) + "/" + (g.total || 0);
-        if (g.quota_waiting) {
-          txt += " · " + g.quota_waiting + " 条等额度刷新";
-          if (g.next_reprobe_in !== null && g.next_reprobe_in !== undefined) {
-            txt += "（最快 " + g.next_reprobe_in + "s 后自动重探）";
-          }
-        }
-        if (g.probed_at) { txt += " · 上次探测 " + fmtAgo(g.probed_at); }
-        row.appendChild(el("span", "grow", txt));
-        gw.appendChild(row);
-      });
-      body.appendChild(gw);
-    }
-
     /* ---- 提示：出问题的地方必须能一眼看到 ---- */
     (d.notes || []).forEach(function (n) {
       body.appendChild(el("div", "dpnote", "⚠ " + n));
@@ -1864,6 +1842,11 @@
           if (PHONE.connected) { phoneStream(true); }
           return;
         }
+        if (view === "bridge") {
+          showView("bridge", "孩子手机 · 只读记录");
+          loadBridge();
+          return;
+        }
         if (view === "chat") {
           showView("chat", "设备编队");
           if (act === "new") { newTask(); }
@@ -2716,6 +2699,7 @@
     if ($("viewCompute")) { $("viewCompute").classList.toggle("on", name === "compute"); }
     if ($("viewVoice")) { $("viewVoice").classList.toggle("on", name === "voice"); }
     if ($("viewPhone")) { $("viewPhone").classList.toggle("on", name === "phone"); }
+    if ($("viewBridge")) { $("viewBridge").classList.toggle("on", name === "bridge"); }
     // 离开遥控页就停连播：没人看的页面不该每秒向手机要一次截图。
     // 连接本身保留（不动 PHONE.connected），回来接着用。
     if (name !== "phone") { phoneStream(false); }
@@ -3652,6 +3636,167 @@
     input.style.height = "auto";
     $("sendBtn").disabled = true;
     sendChat(text);
+  }
+
+  /* ==================================================================
+     孩子手机：只读采集原始回执（经 /pair 中继，服务端只放行只读指令）
+     ================================================================== */
+  var BRIDGE = { built: false, busy: false, cfg: null, fromStore: false };
+  var BRIDGE_CFG_KEY = "fleet_bridge_cfg";
+  var BRIDGE_SETS = [
+    ["状态", ["BATT", "LOCK", "LOC", "DEVICE", "PERMS", "WIFI", "NET"]],
+    ["通信", ["SMS 30", "CALLS 30", "CONTACTS 30", "CALENDAR 20"]],
+    ["媒体元数据", ["PHOTOS 20", "VIDEOS 20", "AUDIO 20", "FILES 20"]],
+    ["应用与行为", ["APPS 30", "USAGE 7", "ACCOUNTS", "CLIP"]],
+    ["屏幕与通知", ["NOTIFS 30", "WINDOWS", "UITEXT 40", "UI"]],
+    ["全面体检", ["BATT", "LOCK", "LOC", "DEVICE", "PERMS", "WIFI", "NET",
+      "SMS 20", "CALLS 20", "CONTACTS 20", "CALENDAR 10", "PHOTOS 10",
+      "VIDEOS 10", "AUDIO 10", "FILES 10", "APPS 20", "USAGE 7",
+      "ACCOUNTS", "CLIP", "NOTIFS 20", "WINDOWS", "UITEXT 30"]]
+  ];
+
+  function bridgeLoadCfg() {
+    try { return JSON.parse(localStorage.getItem(BRIDGE_CFG_KEY) || "null"); }
+    catch (e) { return null; }
+  }
+
+  function bridgeSaveCfg() {
+    try { localStorage.setItem(BRIDGE_CFG_KEY, JSON.stringify(BRIDGE.cfg)); }
+    catch (e) { /* 存不了不影响本次读取 */ }
+  }
+
+  function bridgeStat(msg, isErr) {
+    var s = $("bridgeStat");
+    if (!s) { return; }
+    s.textContent = msg || "";
+    s.classList.toggle("err", !!isErr);
+  }
+
+  function bridgePretty(raw) {
+    var s = String(raw || "");
+    var i = s.search(/[\[\{]/);
+    if (i < 0) { return s; }
+    var head = s.slice(0, i), tail = s.slice(i);
+    try { return head + JSON.stringify(JSON.parse(tail), null, 2); }
+    catch (e) { return s; }
+  }
+
+  function loadBridge() {
+    var body = $("bridgeBody");
+    if (!body || BRIDGE.built) { return; }
+    BRIDGE.fromStore = bridgeLoadCfg();
+    BRIDGE.cfg = BRIDGE.fromStore || { url: "", room: "kidphone", secret: "", token: "" };
+    bridgeBuild(body);
+    BRIDGE.built = true;
+    var rf = $("bridgeRefresh");
+    if (rf) {
+      rf.addEventListener("click", function () { bridgeRun(BRIDGE_SETS[5][1]); });
+    }
+  }
+
+  function bridgeBuild(body) {
+    body.textContent = "";
+    var cfg = el("div", "phone-cfg");
+    var iUrl = document.createElement("input");
+    iUrl.className = "cin"; iUrl.id = "bridgeUrl";
+    iUrl.placeholder = "中继地址（https://域名，自动补 wss://…/pair）";
+    iUrl.setAttribute("aria-label", "中继地址");
+    iUrl.value = BRIDGE.cfg.url || "";
+    var iRoom = document.createElement("input");
+    iRoom.className = "cin"; iRoom.id = "bridgeRoom";
+    iRoom.placeholder = "房间号（room）";
+    iRoom.setAttribute("aria-label", "配对房间号");
+    iRoom.value = BRIDGE.cfg.room || "kidphone";
+    var iSec = document.createElement("input");
+    iSec.className = "cin"; iSec.id = "bridgeSecret"; iSec.type = "password";
+    iSec.placeholder = "配对密钥（secret）";
+    iSec.setAttribute("aria-label", "配对密钥");
+    iSec.value = BRIDGE.cfg.secret || "";
+    var iTok = document.createElement("input");
+    iTok.className = "cin"; iTok.id = "bridgeToken"; iTok.type = "password";
+    iTok.placeholder = "设备令牌（AUTH token）";
+    iTok.setAttribute("aria-label", "设备令牌");
+    iTok.value = BRIDGE.cfg.token || "";
+    cfg.appendChild(iUrl); cfg.appendChild(iRoom);
+    cfg.appendChild(iSec); cfg.appendChild(iTok);
+    body.appendChild(cfg);
+
+    var stat = el("div", "phone-stat", "只读模式：只取原始回执，不回传相册原图。");
+    stat.id = "bridgeStat";
+    body.appendChild(stat);
+
+    var sets = el("div", "phone-row");
+    BRIDGE_SETS.forEach(function (entry) {
+      var b = el("button", "hbtn", entry[0]);
+      b.addEventListener("click", function () { bridgeRun(entry[1]); });
+      sets.appendChild(b);
+    });
+    body.appendChild(sets);
+
+    var out = el("div", "bridge-out");
+    out.id = "bridgeOut";
+    body.appendChild(out);
+
+    api("/api/bridge/config").then(function (d) {
+      if (!d || !d.ok || BRIDGE.fromStore) { return; }
+      if (!iUrl.value && d.url) { iUrl.value = d.url; }
+      if (!iRoom.value && d.room) { iRoom.value = d.room; }
+      if (!iSec.value && d.secret) { iSec.value = d.secret; }
+      if (!iTok.value && d.token) { iTok.value = d.token; }
+      if (iUrl.value) {
+        bridgeStat("已按本机配置预填（" + (d.source || "env") + "），点分组即可读取。");
+      }
+    }).catch(function () { /* 没有预填不算错 */ });
+  }
+
+  function bridgeRun(cmds) {
+    if (BRIDGE.busy) { return; }
+    BRIDGE.cfg = {
+      url: $("bridgeUrl").value.trim(),
+      room: $("bridgeRoom").value.trim(),
+      secret: $("bridgeSecret").value.trim(),
+      token: $("bridgeToken").value.trim()
+    };
+    if (!BRIDGE.cfg.url || !BRIDGE.cfg.room || !BRIDGE.cfg.secret || !BRIDGE.cfg.token) {
+      bridgeStat("地址 / 房间 / 密钥 / 令牌四项都要填", true);
+      return;
+    }
+    bridgeSaveCfg();
+    BRIDGE.busy = true;
+    bridgeStat("正在读取 " + cmds.length + " 项…");
+    var out = $("bridgeOut");
+    if (out) { out.textContent = ""; }
+    var t0 = Date.now();
+    api("/api/bridge/cmd", {
+      method: "POST",
+      body: {
+        url: BRIDGE.cfg.url, room: BRIDGE.cfg.room,
+        secret: BRIDGE.cfg.secret, token: BRIDGE.cfg.token,
+        cmds: cmds
+      }
+    }).then(function (r) {
+      BRIDGE.busy = false;
+      if (!r || !r.ok) { throw new Error((r && r.err) || "手机没回数据"); }
+      var rows = r.rows || [];
+      if (out) {
+        rows.forEach(function (row) {
+          var box = el("div", "bridge-row");
+          box.appendChild(el("div", "bridge-cmd", row.cmd));
+          var pre = document.createElement("pre");
+          pre.className = "bridge-json";
+          pre.textContent = bridgePretty(row.reply);
+          pre.style.whiteSpace = "pre-wrap";
+          pre.style.maxHeight = "260px";
+          pre.style.overflow = "auto";
+          box.appendChild(pre);
+          out.appendChild(box);
+        });
+      }
+      bridgeStat("完成 " + rows.length + " 项 · " + ((Date.now() - t0) / 1000).toFixed(1) + "s");
+    }).catch(function (e) {
+      BRIDGE.busy = false;
+      bridgeStat("读取失败：" + (e.message || e), true);
+    });
   }
 
   /* ------------------------------------------------------------------ 起 */

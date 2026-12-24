@@ -807,6 +807,10 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .phone-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
 .phone-row .cin{flex:1 1 220px}
 .phone-legend{font-size:11px;color:var(--fg-3);margin-top:8px;line-height:1.7}
+.bridge-out{margin-top:12px;display:flex;flex-direction:column;gap:8px}
+.bridge-row{border:1px solid var(--line-soft);border-radius:8px;padding:8px 10px}
+.bridge-cmd{font-size:11.5px;color:var(--fg-2);font-weight:500;margin-bottom:4px}
+.bridge-json{margin:0;font-size:11px;line-height:1.5;color:var(--fg);font-family:var(--mono)}
 
 /* ==========================================================================
    手机端（2026-12-15）

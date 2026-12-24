@@ -1,3 +1,4 @@
+import java.io.File
 import java.util.Properties
 
 plugins {
@@ -16,6 +17,12 @@ val verProps = Properties().apply {
 android {
     namespace = "app.skynet.tianwang.next"
     compileSdk = 35
+    // 取 SDK 中实际已安装的最高稳定 build-tools，避免钉死默认版本
+    File(android.sdkDirectory, "build-tools").listFiles()
+        ?.map { it.name }
+        ?.filter { Regex("""^\d+\.\d+\.\d+$""").matches(it) }
+        ?.maxOrNull()
+        ?.let { buildToolsVersion = it }
 
     defaultConfig {
         applicationId = "app.skynet.tianwang.next"

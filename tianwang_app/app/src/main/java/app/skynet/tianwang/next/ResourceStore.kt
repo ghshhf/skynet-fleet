@@ -6,18 +6,14 @@ import android.database.sqlite.SQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.exp
 
 /**
- * 手机自己的资源库。
+ * 本机资源缓存库：有界 SQLite 缓存，按 TTL 与容量清理，并级联删除关联数据。
  *
- * 随包带一份已爬完的成果（assets/resources_seed.db），首次启动复制到私有目录后就是
- * 本机 SQLite；之后自己抓、自己存、自己查、自己显示，全流程不需要别的软件先装好或先开着。
- * 别的节点只是可选共享来源：调得到就合并，调不到照常可用。
- *
- * 表结构与打分口径跟电脑侧 fleet/resource_center.py 一致 —— 对等节点之间共享时，
- * 同一条内容算出的 id 必须相同，否则越同步越重复。
+ * 表结构与打分口径与电脑侧 fleet/resource_center.py 一致，保证共享时 id 收敛。
  */
 object ResourceStore {
     private const val DB_NAME = "resources.db"
@@ -37,10 +33,11 @@ object ResourceStore {
 
     private val SCHEMA = arrayOf(
         "CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, name TEXT, kind TEXT DEFAULT '', config TEXT DEFAULT '{}', created_at REAL, last_seen REAL)",
-        "CREATE TABLE IF NOT EXISTS resources (id TEXT PRIMARY KEY, canonical_url TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, title TEXT, summary TEXT, kind TEXT DEFAULT '', domain TEXT DEFAULT '', quality REAL DEFAULT 0.5, published_at REAL, created_at REAL, updated_at REAL, image TEXT DEFAULT '', video TEXT DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS resources (id TEXT PRIMARY KEY, canonical_url TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, title TEXT, summary TEXT, kind TEXT DEFAULT '', domain TEXT DEFAULT '', quality REAL DEFAULT 0.5, published_at REAL, created_at REAL, updated_at REAL, image TEXT DEFAULT '', video TEXT DEFAULT '', accessed_at REAL DEFAULT 0, bytes INTEGER DEFAULT 0)",
         "CREATE INDEX IF NOT EXISTS idx_res_fp ON resources(fingerprint)",
         "CREATE INDEX IF NOT EXISTS idx_res_domain ON resources(domain)",
         "CREATE INDEX IF NOT EXISTS idx_res_created ON resources(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_res_accessed ON resources(accessed_at)",
         "CREATE TABLE IF NOT EXISTS origins (resource_id TEXT, source_id TEXT, external_id TEXT DEFAULT '', url TEXT, fetched_at REAL, raw TEXT, PRIMARY KEY (resource_id, source_id, external_id))",
         "CREATE TABLE IF NOT EXISTS tags (resource_id TEXT, tag TEXT, weight REAL DEFAULT 1.0, PRIMARY KEY (resource_id, tag))",
         "CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags(tag)",
@@ -50,6 +47,7 @@ object ResourceStore {
         "CREATE TABLE IF NOT EXISTS prefs (tag TEXT PRIMARY KEY, weight REAL DEFAULT 0, updated_at REAL)",
         "CREATE TABLE IF NOT EXISTS focus (tag TEXT PRIMARY KEY, created_at REAL)",
         "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)",
+        "CREATE TABLE IF NOT EXISTS previews (url TEXT PRIMARY KEY, title TEXT DEFAULT '', description TEXT DEFAULT '', image TEXT DEFAULT '', icon TEXT DEFAULT '', site TEXT DEFAULT '', fetched_at REAL, failed INTEGER DEFAULT 0)",
     )
 
     fun open(): SQLiteDatabase {
@@ -61,9 +59,11 @@ object ResourceStore {
             if (!f.exists() || f.length() < 4096) copySeed(ctx, f)
             val d = SQLiteDatabase.openDatabase(f.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
             for (sql in SCHEMA) d.execSQL(sql)
-            // 老 seed 库建表时还没有 image/video 列，这里补齐，避免 SELECT 报 no such column。
+            // 老库缺列时补齐，避免 SELECT 报 no such column。
             ensureColumn(d, "resources", "image", "TEXT DEFAULT ''")
             ensureColumn(d, "resources", "video", "TEXT DEFAULT ''")
+            ensureColumn(d, "resources", "accessed_at", "REAL DEFAULT 0")
+            ensureColumn(d, "resources", "bytes", "INTEGER DEFAULT 0")
             handle = d
             return d
         }
@@ -93,6 +93,7 @@ object ResourceStore {
         recordExposure: Boolean = true,
     ): ResourceFeed {
         val d = open()
+        sweep(false)
         val now = System.currentTimeMillis() / 1000.0
         val conds = ArrayList<String>()
         val args = ArrayList<String>()
@@ -230,6 +231,10 @@ object ResourceStore {
                 comments = m["comment"] ?: 0,
             )
         }
+        // 展示命中即刷新 LRU 时间戳；曝光单独记账，两者不混。
+        for (c in cards) {
+            d.execSQL("UPDATE resources SET accessed_at=? WHERE id=?", arrayOf<Any>(now, c.id))
+        }
         // 预热器取同一批 URL 时不能写曝光：写了会把首页这 20 条按「已看过」压后，
         // 页面真正打开时拿到的就是另一批，预热全白做。
         if (recordExposure) for (c in cards) {
@@ -248,7 +253,7 @@ object ResourceStore {
                 d.insert("exposures", null, ins)
             }
         }
-        val next = if (ranked.size > cursor + page.size) cursor + page.size else null
+        val next = ResourceLogic.nextCursor(cursor, ranked.size, window.size)
         return ResourceFeed(cards, next, ranked.size)
     }
 
@@ -256,6 +261,9 @@ object ResourceStore {
 
     fun detail(id: String): ResourceDetail {
         val d = open()
+        d.execSQL("UPDATE resources SET accessed_at=? WHERE id=?",
+            arrayOf<Any>(System.currentTimeMillis() / 1000.0, id))
+        val acts = actionRows(d, id)
         var card: ResourceCard? = null
         d.rawQuery(
             "SELECT id,canonical_url,title,summary,kind,domain,quality,published_at,created_at," +
@@ -267,7 +275,6 @@ object ResourceStore {
                 d.rawQuery("SELECT tag FROM tags WHERE resource_id=?", arrayOf(id)).use { t ->
                     while (t.moveToNext()) tags.add(t.getString(0))
                 }
-                val acts = actionRows(d, id)
                 card = ResourceCard(
                     id = c.getString(0),
                     title = (c.getString(2) ?: "").ifBlank { c.getString(5) ?: "" },
@@ -301,7 +308,7 @@ object ResourceStore {
                 )
             }
         }
-        return ResourceDetail(base, origins, actionRows(d, id))
+        return ResourceDetail(base, origins, acts)
     }
 
     private fun actionRows(d: SQLiteDatabase, id: String): List<ResourceAction> {
@@ -426,18 +433,21 @@ object ResourceStore {
 
     // ---------------------------------------------------------------- 入库 / 去重
 
-    /** 把一批标准资源写进本机库：链接规范化 + 内容指纹两层去重，来源与标签一并记。 */
+    /** 把一批标准资源写进有界缓存：规范链接 + 内容指纹去重，命中不重复写入。 */
     fun ingest(sourceId: String, items: JSONArray, sourceName: String = "",
                sourceKind: String = "crawler"): JSONObject {
         val d = open()
-        val now = System.currentTimeMillis() / 1000.0
-        upsertSource(d, sourceId, sourceName, sourceKind, now)
+        val nowMs = System.currentTimeMillis()
+        val now = nowMs / 1000.0
+        val cap = minOf(items.length(), ResourceCachePolicy.MAX_INGEST_PER_BATCH)
         var new = 0
         var merged = 0
+        var hit = 0
         var skipped = 0
         d.beginTransaction()
         try {
-            for (i in 0 until items.length()) {
+            upsertSource(d, sourceId, sourceName, sourceKind, now)
+            for (i in 0 until cap) {
                 val it = items.optJSONObject(i)
                 if (it == null) { skipped++; continue }
                 val rawUrl = it.optString("url").trim()
@@ -452,21 +462,39 @@ object ResourceStore {
                 val image = it.optString("image").ifBlank { it.optString("img") }.trim()
                 val video = it.optString("video").ifBlank { it.optString("vid") }.trim()
                 val fp = ResourceLogic.fingerprint(title, summary, canonical)
-                var rid = d.rawQuery(
-                    "SELECT id FROM resources WHERE canonical_url=? OR fingerprint=? LIMIT 1",
+                val raw = it.toString().take(ResourceCachePolicy.RAW_MAX_CHARS)
+                val existing = d.rawQuery(
+                    "SELECT id,title,summary,image,video FROM resources " +
+                        "WHERE canonical_url=? OR fingerprint=? LIMIT 1",
                     arrayOf(canonical, fp),
-                ).use { c -> if (c.moveToFirst()) c.getString(0) else "" }
-                if (rid.isNotEmpty()) {
-                    d.execSQL(
-                        "UPDATE resources SET updated_at=?, " +
-                            "title=CASE WHEN COALESCE(title,'')='' THEN ? ELSE title END, " +
-                            "summary=CASE WHEN COALESCE(summary,'')='' THEN ? ELSE summary END, " +
-                            "image=CASE WHEN COALESCE(image,'')='' THEN ? ELSE image END, " +
-                            "video=CASE WHEN COALESCE(video,'')='' THEN ? ELSE video END " +
-                            "WHERE id=?",
-                        arrayOf<Any>(now, title, summary, image, video, rid),
+                ).use { c ->
+                    if (c.moveToFirst()) arrayOf(
+                        c.getString(0), c.getString(1) ?: "", c.getString(2) ?: "",
+                        c.getString(3) ?: "", c.getString(4) ?: "",
+                    ) else null
+                }
+                val rid: String
+                if (existing != null) {
+                    rid = existing[0]
+                    val fills = ResourceLogic.missingFields(
+                        ResourceLogic.CacheFields(existing[1], existing[2], existing[3], existing[4]),
+                        ResourceLogic.CacheFields(title, summary, image, video),
                     )
-                    merged++
+                    if (fills.isEmpty()) {
+                        hit++
+                    } else {
+                        val set = fills.keys.joinToString(", ") { "$it=?" }
+                        d.execSQL("UPDATE resources SET updated_at=?, $set WHERE id=?",
+                            (listOf<Any>(now) + fills.values + listOf(rid)).toTypedArray())
+                        d.execSQL("UPDATE resources SET bytes=? WHERE id=?",
+                            arrayOf<Any>(ResourceLogic.entryBytes(
+                                fills["title"] ?: existing[1],
+                                fills["summary"] ?: existing[2],
+                                fills["image"] ?: existing[3],
+                                fills["video"] ?: existing[4],
+                            ), rid))
+                        merged++
+                    }
                 } else {
                     rid = ResourceLogic.rid(fp)
                     val cv = ContentValues().apply {
@@ -475,7 +503,8 @@ object ResourceStore {
                         put("domain", domain); put("quality", quality)
                         put("image", image); put("video", video)
                         put("published_at", it.optDouble("published_at", 0.0))
-                        put("created_at", now); put("updated_at", now)
+                        put("created_at", now); put("updated_at", now); put("accessed_at", now)
+                        put("bytes", ResourceLogic.entryBytes(title, summary, image, video))
                     }
                     if (d.insertWithOnConflict("resources", null, cv,
                             SQLiteDatabase.CONFLICT_IGNORE) < 0) {
@@ -485,12 +514,23 @@ object ResourceStore {
                 }
                 val ext = it.optString("id").ifBlank { it.optString("external_id") }
                     .ifBlank { canonical }.take(200)
-                val ocv = ContentValues().apply {
-                    put("resource_id", rid); put("source_id", sourceId)
-                    put("external_id", ext); put("url", canonical)
-                    put("fetched_at", now); put("raw", it.toString().take(4000))
+                val lastOrigin = d.rawQuery(
+                    "SELECT fetched_at,raw FROM origins " +
+                        "WHERE resource_id=? AND source_id=? AND external_id=?",
+                    arrayOf(rid, sourceId, ext),
+                ).use { c -> if (c.moveToFirst()) c.getDouble(0) to (c.getString(1) ?: "") else null }
+                val originFresh = lastOrigin != null &&
+                    now - lastOrigin.first < ResourceCachePolicy.TTL_MS / 1000.0 &&
+                    lastOrigin.second == raw
+                if (!originFresh) {
+                    val ocv = ContentValues().apply {
+                        put("resource_id", rid); put("source_id", sourceId)
+                        put("external_id", ext); put("url", canonical)
+                        put("fetched_at", now); put("raw", raw)
+                    }
+                    d.insertWithOnConflict("origins", null, ocv, SQLiteDatabase.CONFLICT_REPLACE)
                 }
-                d.insertWithOnConflict("origins", null, ocv, SQLiteDatabase.CONFLICT_IGNORE)
+                trimOrigins(d, rid)
 
                 val tagList = ArrayList<String>()
                 val arr = it.optJSONArray("tags")
@@ -501,10 +541,14 @@ object ResourceStore {
                 } else {
                     tagList.addAll(ResourceLogic.tagsOf(it.optString("category")))
                 }
+                val existingTags = HashSet<String>()
+                d.rawQuery("SELECT tag FROM tags WHERE resource_id=?", arrayOf(rid)).use { c ->
+                    while (c.moveToNext()) existingTags.add(c.getString(0))
+                }
                 val seenTags = HashSet<String>()
-                for (raw in tagList) {
-                    val tag = raw.trim().take(24)
-                    if (tag.isEmpty() || !seenTags.add(tag)) continue
+                for (rawTag in tagList) {
+                    val tag = ResourceLogic.localizeTag(rawTag).trim().take(24)
+                    if (tag.isEmpty() || !seenTags.add(tag) || !existingTags.add(tag)) continue
                     val tcv = ContentValues().apply {
                         put("resource_id", rid); put("tag", tag); put("weight", 1.0)
                     }
@@ -515,20 +559,40 @@ object ResourceStore {
         } finally {
             d.endTransaction()
         }
+        val evicted = sweep(false)
         return JSONObject().put("ok", true).put("new", new).put("merged", merged)
-            .put("skipped", skipped).put("total", new + merged)
+            .put("hit", hit).put("skipped", skipped).put("total", new + merged)
+            .put("evicted", evicted)
+    }
+
+    private fun trimOrigins(d: SQLiteDatabase, rid: String) {
+        val rows = ArrayList<Long>()
+        d.rawQuery("SELECT rowid FROM origins WHERE resource_id=? ORDER BY fetched_at DESC",
+            arrayOf(rid)).use { c ->
+            while (c.moveToNext()) rows.add(c.getLong(0))
+        }
+        for (rowid in rows.drop(ResourceCachePolicy.MAX_ORIGINS)) {
+            d.delete("origins", "rowid=?", arrayOf(rowid.toString()))
+        }
     }
 
     private fun upsertSource(d: SQLiteDatabase, sid: String, name: String, kind: String,
                              now: Double) {
+        val label = name.ifBlank { sid }
+        val fresh = d.rawQuery("SELECT name,last_seen FROM sources WHERE id=?", arrayOf(sid))
+            .use { c ->
+                c.moveToFirst() && c.getString(0) == label &&
+                    now - c.getDouble(1) < ResourceCachePolicy.TTL_MS / 1000.0
+            }
+        if (fresh) return
         val up = ContentValues().apply {
             put("last_seen", now)
-            put("name", name.ifBlank { sid })
+            put("name", label)
         }
         val n = d.update("sources", up, "id=?", arrayOf(sid))
         if (n == 0) {
             val cv = ContentValues().apply {
-                put("id", sid); put("name", name.ifBlank { sid }); put("kind", kind)
+                put("id", sid); put("name", label); put("kind", kind)
                 put("config", "{}"); put("created_at", now); put("last_seen", now)
             }
             d.insertWithOnConflict("sources", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
@@ -570,5 +634,141 @@ object ResourceStore {
             put("k", "last_crawl"); put("v", System.currentTimeMillis().toString())
         }
         d.insertWithOnConflict("meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /** 按 TTL 与容量清理缓存，级联删除来源、标签、行为、曝光、预览与磁盘缩略图/译文。 */
+    fun sweep(force: Boolean = false): Int {
+        val d = open()
+        val nowMs = System.currentTimeMillis()
+        if (!force) {
+            val last = d.rawQuery("SELECT v FROM meta WHERE k='last_sweep'", null).use {
+                if (it.moveToFirst()) it.getString(0).toLongOrNull() ?: 0L else 0L
+            }
+            if (nowMs - last < ResourceCachePolicy.SWEEP_INTERVAL_MS) return 0
+        }
+        val pinned = HashSet<String>()
+        d.rawQuery("SELECT DISTINCT resource_id FROM actions", null).use { c ->
+            while (c.moveToNext()) pinned.add(c.getString(0))
+        }
+        val entries = ArrayList<ResourceCacheEntry>()
+        d.rawQuery("SELECT id,title,summary,image,video,updated_at,accessed_at FROM resources", null)
+            .use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    val title = c.getString(1) ?: ""
+                    val summary = c.getString(2) ?: ""
+                    val image = c.getString(3) ?: ""
+                    val video = c.getString(4) ?: ""
+                    entries.add(
+                        ResourceCacheEntry(
+                            id = id,
+                            updatedAt = (c.getDouble(5) * 1000.0).toLong(),
+                            accessedAt = (c.getDouble(6) * 1000.0).toLong(),
+                            bytes = ResourceLogic.entryBytes(title, summary, image, video),
+                            pinned = pinned.contains(id),
+                        )
+                    )
+                }
+            }
+        val doomed = ResourceLogic.evictCacheEntries(entries, nowMs)
+        val diskUrls = HashSet<String>()
+        val previewDoomed = ArrayList<String>()
+        val nowSec = nowMs / 1000.0
+        val ttlSec = ResourceCachePolicy.PREVIEW_TTL_MS / 1000.0
+        val failSec = ResourceCachePolicy.PREVIEW_FAIL_TTL_MS / 1000.0
+        d.beginTransaction()
+        try {
+            for (id in doomed) {
+                d.rawQuery("SELECT canonical_url,image,video FROM resources WHERE id=?", arrayOf(id))
+                    .use { c ->
+                        if (c.moveToFirst()) {
+                            listOf(c.getString(0), c.getString(1), c.getString(2))
+                                .filterNotNull().filter { it.isNotBlank() }.forEach {
+                                    diskUrls.add(it); previewDoomed.add(it)
+                                }
+                        }
+                    }
+                d.delete("resources", "id=?", arrayOf(id))
+                d.delete("origins", "resource_id=?", arrayOf(id))
+                d.delete("tags", "resource_id=?", arrayOf(id))
+                d.delete("actions", "resource_id=?", arrayOf(id))
+                d.delete("exposures", "resource_id=?", arrayOf(id))
+            }
+            val previews = ArrayList<Triple<String, Double, Boolean>>()
+            d.rawQuery("SELECT url,fetched_at,failed FROM previews", null).use { c ->
+                while (c.moveToNext()) {
+                    previews.add(Triple(c.getString(0), c.getDouble(1), c.getInt(2) != 0))
+                }
+            }
+            val livePreviews = previews.filter { (_, at, failed) ->
+                nowSec - at <= if (failed) failSec else ttlSec
+            }.sortedBy { it.second }
+            previewDoomed.addAll(previews.filterNot { livePreviews.contains(it) }.map { it.first })
+            val excess = livePreviews.size - ResourceCachePolicy.MAX_PREVIEWS
+            if (excess > 0) previewDoomed.addAll(livePreviews.take(excess).map { it.first })
+            for (chunk in previewDoomed.distinct().chunked(400)) {
+                val ph = chunk.joinToString(",") { "?" }
+                d.delete("previews", "url IN ($ph)", chunk.toTypedArray())
+            }
+            val heavy = ArrayList<String>()
+            d.rawQuery("SELECT resource_id FROM actions GROUP BY resource_id HAVING COUNT(*)>?",
+                arrayOf(ResourceCachePolicy.MAX_ACTIONS.toString())).use { c ->
+                while (c.moveToNext()) heavy.add(c.getString(0))
+            }
+            for (rid in heavy) {
+                d.execSQL("DELETE FROM actions WHERE resource_id=? AND id NOT IN " +
+                    "(SELECT id FROM actions WHERE resource_id=? ORDER BY id DESC LIMIT ?)",
+                    arrayOf<Any>(rid, rid, ResourceCachePolicy.MAX_ACTIONS))
+            }
+            d.delete("exposures", "last_at<?", arrayOf((nowSec - ttlSec).toString()))
+            val expCount = d.rawQuery("SELECT COUNT(*) FROM exposures", null).use {
+                if (it.moveToFirst()) it.getInt(0) else 0
+            }
+            val expExcess = expCount - ResourceCachePolicy.MAX_EXPOSURES
+            if (expExcess > 0) {
+                d.execSQL("DELETE FROM exposures WHERE rowid IN " +
+                    "(SELECT rowid FROM exposures ORDER BY last_at ASC LIMIT ?)",
+                    arrayOf<Any>(expExcess))
+            }
+            val cv = ContentValues().apply { put("k", "last_sweep"); put("v", nowMs.toString()) }
+            d.insertWithOnConflict("meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            d.setTransactionSuccessful()
+        } finally {
+            d.endTransaction()
+        }
+        diskUrls.addAll(previewDoomed)
+        ResourceCacheFiles.evict(diskUrls)
+        ResourceCacheFiles.sweepImages(nowMs)
+        ArticleTranslator.sweepCache(nowMs)
+        return doomed.size
+    }
+}
+
+/** 与缓存记录关联的磁盘缩略图与译文文件；键与 ImageCache / ArticleTranslator 一致。 */
+internal object ResourceCacheFiles {
+    private fun key(url: String): String {
+        val d = MessageDigest.getInstance("SHA-1").digest(url.toByteArray(Charsets.UTF_8))
+        return d.joinToString("") { "%02x".format(it) }
+    }
+
+    fun evict(urls: Collection<String>) {
+        if (urls.isEmpty()) return
+        val images = File(App.ctx.cacheDir, "preview_img")
+        val trans = File(App.ctx.cacheDir, "trans")
+        for (u in urls) {
+            val k = key(u)
+            runCatching { File(images, "$k.bin").delete() }
+            runCatching { File(trans, "$k.json").delete() }
+        }
+    }
+
+    fun sweepImages(now: Long = System.currentTimeMillis()) {
+        val dir = File(App.ctx.cacheDir, "preview_img")
+        val files = dir.listFiles()?.toList().orEmpty()
+        val expired = files.filter { now - it.lastModified() > ResourceCachePolicy.IMAGE_TTL_MS }
+        expired.forEach { runCatching { it.delete() } }
+        val live = (files - expired.toSet()).sortedBy { it.lastModified() }
+        val excess = live.size - ResourceCachePolicy.MAX_IMAGE_FILES
+        if (excess > 0) live.take(excess).forEach { runCatching { it.delete() } }
     }
 }

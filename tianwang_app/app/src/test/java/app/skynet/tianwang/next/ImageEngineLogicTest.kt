@@ -3,6 +3,7 @@ package app.skynet.tianwang.next
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,6 +55,34 @@ class ImageEngineLogicTest {
         val o2 = JSONObject(ImageEngineLogic.payload("x", "", 512, 512, 999, 7f, 42))
         assertTrue(o2.getInt("steps") == 50)      // 上限夹紧
         assertTrue(o2.getLong("seed") == 42L)
+    }
+
+    @Test
+    fun 文生图payload不含img2img键_仅img2img写入() {
+        val t2t = JSONObject(ImageEngineLogic.payload("a cat", "blurry", 512, 512, 12, 7f, -1))
+        assertFalse(t2t.has("image"))
+        assertFalse(t2t.has("denoise_strength"))
+        // 显式传 null / 空串也不写键，文生图路径逐字不变
+        val t2tNull = JSONObject(ImageEngineLogic.payload(
+            "a cat", "blurry", 512, 512, 12, 7f, -1, image = null, denoiseStrength = null))
+        assertEquals(t2t.toString(), t2tNull.toString())
+        val t2tBlank = JSONObject(ImageEngineLogic.payload(
+            "a cat", "blurry", 512, 512, 12, 7f, -1, image = "  ", denoiseStrength = null))
+        assertFalse(t2tBlank.has("image"))
+        assertFalse(t2tBlank.has("denoise_strength"))
+
+        val i2i = JSONObject(ImageEngineLogic.payload(
+            "a cat", "blurry", 512, 768, 8, 7f, 7,
+            image = "iVBORw0KGgo=", denoiseStrength = 0.28))
+        assertEquals("iVBORw0KGgo=", i2i.getString("image"))
+        assertEquals(0.28, i2i.getDouble("denoise_strength"), 1e-9)
+        assertEquals(7L, i2i.getLong("seed"))
+        assertEquals(512, i2i.getInt("width"))
+        assertEquals(768, i2i.getInt("height"))
+        // 强度夹紧到 0..1
+        val clamped = JSONObject(ImageEngineLogic.payload(
+            "a", "", 512, 512, 12, 7f, -1, image = "AAA", denoiseStrength = 2.5))
+        assertEquals(1.0, clamped.getDouble("denoise_strength"), 1e-9)
     }
 
     @Test
@@ -148,11 +177,11 @@ class ImageEngineLogicTest {
     @Test
     fun DiT系选引擎二进制_SD系选另一个() {
         ImageEngineLogic.DIT_TYPES.forEach {
-            assertEquals("libdit_engine.so", ImageEngineLogic.execFor(it), it)
-            assertEquals("libdit_engine.so", ImageEngineLogic.execFor(it.uppercase()), it)
+            assertEquals(it, "libdit_engine.so", ImageEngineLogic.execFor(it))
+            assertEquals(it, "libdit_engine.so", ImageEngineLogic.execFor(it.uppercase()))
         }
         ImageEngineLogic.SD_TYPES.forEach {
-            assertEquals("libstable_diffusion_core.so", ImageEngineLogic.execFor(it), it)
+            assertEquals(it, "libstable_diffusion_core.so", ImageEngineLogic.execFor(it))
         }
         assertEquals("libstable_diffusion_core.so", ImageEngineLogic.execFor("未知类型"))
     }
@@ -230,5 +259,146 @@ class ImageEngineLogicTest {
             assertEquals(g * 255, rgb[1].toDouble(), 2.0)
             assertEquals(b * 255, rgb[2].toDouble(), 2.0)
         }
+    }
+
+    @Test
+    fun 采样率按目标长边计算且夹紧上限() {
+        assertEquals(1, ImageDecodeLogic.sampleSize(800, 600, 800))
+        assertEquals(2, ImageDecodeLogic.sampleSize(1200, 900, 800))
+        assertEquals(4, ImageDecodeLogic.sampleSize(3000, 2000, 800))
+        assertEquals(16, ImageDecodeLogic.sampleSize(12000, 8000, 800))
+        assertEquals(64, ImageDecodeLogic.sampleSize(Int.MAX_VALUE, 100, 800))
+        assertEquals(64, ImageDecodeLogic.sampleSize(100, 100, 1))
+        // 异常宽高与不限制目标时不做缩放
+        assertEquals(1, ImageDecodeLogic.sampleSize(0, 100, 800))
+        assertEquals(1, ImageDecodeLogic.sampleSize(-10, 100, 800))
+        assertEquals(1, ImageDecodeLogic.sampleSize(4000, 3000, 0))
+        assertEquals(1, ImageDecodeLogic.sampleSize(4000, 3000, -1))
+        assertEquals(500 to 350, ImageDecodeLogic.decodedSize(1000, 700, 2))
+        assertEquals(501 to 351, ImageDecodeLogic.decodedSize(1001, 701, 2))
+    }
+
+    @Test
+    fun 像素格式与内存预算() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+        val png = byteArrayOf(0x89.toByte(), 0x50.toByte(), 0x4E.toByte(), 0x47.toByte())
+        assertTrue(ImageDecodeLogic.isJpeg(jpeg))
+        assertFalse(ImageDecodeLogic.isJpeg(png))
+        assertFalse(ImageDecodeLogic.isJpeg(byteArrayOf(0xFF.toByte(), 0xD8.toByte())))
+        assertTrue(ImageDecodeLogic.use565(true, 800))
+        assertTrue(ImageDecodeLogic.use565(true, 1024))
+        assertFalse(ImageDecodeLogic.use565(true, 1600))
+        assertFalse(ImageDecodeLogic.use565(true, 0))
+        assertFalse(ImageDecodeLogic.use565(false, 800))
+        // 4000×3000 卡片：原解码 48MB(ARGB8888) → 2幂采样8 + RGB565 = 0.375MB
+        // 采样4 的长边 1000 仍超过 800 上限，因此必须是 8
+        val s = ImageDecodeLogic.sampleSize(4000, 3000, 800)
+        val (w, h) = ImageDecodeLogic.decodedSize(4000, 3000, s)
+        val bpp = if (ImageDecodeLogic.use565(true, 800)) 2 else 4
+        assertEquals(8, s)
+        assertEquals(500 to 375, w to h)
+        assertEquals(375_000L, (w.toLong() * h * bpp))
+    }
+
+    @Test
+    fun 内存缓存键含尺寸且磁盘键稳定() {
+        assertEquals(40, ImageDecodeLogic.diskKey("https://example.com/a.jpg").length)
+        assertEquals(
+            ImageDecodeLogic.diskKey("https://example.com/a.jpg"),
+            ImageDecodeLogic.diskKey("https://example.com/a.jpg"))
+        assertNotEquals(
+            ImageDecodeLogic.diskKey("https://example.com/a.jpg"),
+            ImageDecodeLogic.diskKey("https://example.com/b.jpg"))
+        val card = ImageDecodeLogic.memKey("https://example.com/a.jpg", 800)
+        val full = ImageDecodeLogic.memKey("https://example.com/a.jpg", 1600)
+        assertNotEquals(card, full)
+        assertNotEquals(card, ImageDecodeLogic.memKey("https://example.com/b.jpg", 800))
+        assertEquals(card, ImageDecodeLogic.memKey("https://example.com/a.jpg", 800))
+        assertNotEquals(ImageDecodeLogic.diskKey("https://example.com/a.jpg"), card)
+    }
+
+    @Test
+    fun EXIF方向解析_大小端与非法值降级() {
+        fun u16(b: ByteArray, i: Int, le: Boolean, v: Int) {
+            b[i] = (v and 0xFF).toByte()
+            b[i + 1] = (v shr 8).toByte()
+            if (!le) {
+                b[i] = (v shr 8).toByte()
+                b[i + 1] = (v and 0xFF).toByte()
+            }
+        }
+        fun u32(b: ByteArray, i: Int, le: Boolean, v: Int) {
+            val bytes = if (le) listOf(v, v shr 8, v shr 16, v shr 24)
+            else listOf(v shr 24, v shr 16, v shr 8, v)
+            for (k in 0 until 4) b[i + k] = (bytes[k] and 0xFF).toByte()
+        }
+        fun jpeg(orientation: Int, le: Boolean): ByteArray {
+            val tiff = ByteArray(26)
+            tiff[0] = if (le) 'I'.code.toByte() else 'M'.code.toByte()
+            tiff[1] = tiff[0]
+            u16(tiff, 2, le, 42)
+            u32(tiff, 4, le, 8)
+            u16(tiff, 8, le, 1)          // IFD0 条目数
+            u16(tiff, 10, le, 0x0112)    // Orientation
+            u16(tiff, 12, le, 3)         // SHORT
+            u32(tiff, 14, le, 1)
+            u16(tiff, 18, le, orientation)
+            val app1 = byteArrayOf(
+                'E'.code.toByte(), 'x'.code.toByte(), 'i'.code.toByte(), 'f'.code.toByte(), 0, 0
+            ) + tiff
+            val seg = byteArrayOf(0xFF.toByte(), 0xE1.toByte()) +
+                byteArrayOf(((app1.size + 2) shr 8).toByte(), ((app1.size + 2) and 0xFF).toByte()) +
+                app1
+            return byteArrayOf(0xFF.toByte(), 0xD8.toByte()) + seg +
+                byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+        }
+        for (o in 1..8) {
+            assertEquals("LE $o", o, ImageDecodeLogic.exifOrientation(jpeg(o, true)))
+            assertEquals("BE $o", o, ImageDecodeLogic.exifOrientation(jpeg(o, false)))
+            assertEquals(o in 5..8, ImageDecodeLogic.needsSwap(o))
+        }
+        assertEquals(1, ImageDecodeLogic.exifOrientation(jpeg(9, true)))
+        assertEquals(1, ImageDecodeLogic.exifOrientation(
+            byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())))
+        assertEquals(1, ImageDecodeLogic.exifOrientation(byteArrayOf(1, 2, 3)))
+        assertEquals(1, ImageDecodeLogic.exifOrientation(byteArrayOf()))
+        // 截断的 APP1 不应越界
+        val broken = jpeg(6, true).copyOfRange(0, 20)
+        assertEquals(1, ImageDecodeLogic.exifOrientation(broken))
+    }
+
+    @Test
+    fun RGB行打包通道顺序正确() {
+        val argb = intArrayOf(
+            (0xFF shl 24) or (0x12 shl 16) or (0x34 shl 8) or 0x56,
+            (0xFF shl 24) or 0x0000789A
+        )
+        val out = ByteArray(8)
+        val end = ImageDecodeLogic.appendRgbRow(argb, out, 2)
+        assertEquals(8, end)
+        assertEquals(listOf(0.toByte(), 0.toByte(), 0x12.toByte(), 0x34.toByte(),
+            0x56.toByte(), 0x00.toByte(), 0x78.toByte(), 0x9A.toByte()), out.toList())
+    }
+
+    @Test
+    fun cover裁切矩形与旧coverSize一致且不越界() {
+        val c1 = PosterLogic.coverCrop(1024, 512, 512, 512)
+        val c2 = PosterLogic.coverCrop(1024, 512, 512, 512)
+        assertEquals(c1, c2)
+        assertEquals(0, c1.top)
+        assertEquals(512, c1.bottom - c1.top)
+        assertEquals(512, c1.right - c1.left)
+        assertTrue(c1.left in 0..1024 && c1.right in 0..1024)
+
+        val c3 = PosterLogic.coverCrop(512, 1024, 512, 512)
+        assertEquals(0, c3.left)
+        assertEquals(512, c3.right)
+        assertEquals(512, c3.bottom - c3.top)
+
+        val c4 = PosterLogic.coverCrop(1080, 1350, 1080, 1350)
+        assertEquals(PosterLogic.Crop(0, 0, 1080, 1350), c4)
+        // 异常宽高不越界
+        val c5 = PosterLogic.coverCrop(0, -3, 1080, 900)
+        assertTrue(c5.right <= 1 && c5.bottom <= 1 && c5.left >= 0 && c5.top >= 0)
     }
 }

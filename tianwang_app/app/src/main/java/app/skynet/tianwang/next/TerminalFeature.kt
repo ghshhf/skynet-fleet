@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,7 +52,7 @@ object TerminalHistory {
 }
 
 @Composable
-fun TerminalScreen() {
+fun TerminalScreen(onOpen: (String) -> Unit = {}) {
     val scope = rememberCoroutineScope()
     var cmd by remember { mutableStateOf("") }
     var cwd by remember { mutableStateOf("") }
@@ -59,6 +60,15 @@ fun TerminalScreen() {
     var lastOut by remember { mutableStateOf("（还没跑过命令）") }
     var tick by remember { mutableStateOf(0) }
     val history = remember(tick) { kbList(TerminalHistory.KEY).asReversed() }
+
+    // 快捷命令页写入的预填命令，进入终端时取走并清空，避免下次打开还是上一条。
+    LaunchedEffect(Unit) {
+        val pre = KB.str("term_prefill", "")
+        if (pre.isNotBlank()) {
+            cmd = pre
+            KB.setStr("term_prefill", "")
+        }
+    }
 
     LazyColumn(Modifier.fillMaxSize().padding(14.dp)) {
         item {
@@ -90,6 +100,7 @@ fun TerminalScreen() {
                         }
                     },
                     "清空历史" to { TerminalHistory.clear(); tick++ },
+                    "快捷命令" to { onOpen("TERMKEYS") },
                     "填示例" to { cmd = "getprop ro.product.model" },
                 )
             }

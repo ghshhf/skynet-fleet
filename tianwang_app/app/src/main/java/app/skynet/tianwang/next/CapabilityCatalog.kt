@@ -50,51 +50,46 @@ import org.json.JSONObject
  * 存在三份互不相认的名单：
  *   1. `PhoneMcp.toolList()` —— AI 能调的工具
  *   2. `Overlay` 枚举 —— 119 个给人点的界面屏
- *   3. `Chat.Capability` —— 云侧 `/api/caps` 下发的工具卡
- * 谁也不知道全貌，加一个功能要改三处。
  *
  * 这一版把 1 和 2 合成一份 [CapEntry] 目录：
  *  - 工具行：可展开填参数、**直接执行**（走 [PhoneMcp.executeTool]，跟 AI 同一条路）；
  *  - 界面行：点一下跳到原来那个屏，功能一个没删。
  *
- * 3 那份是云侧下发的显示用数据，格式不同也不执行，暂不并进来 —— 并了反而更乱。
- *
  * 纪律：目录不另造名单，工具一律现取 `toolList()`；标了 sideEffect 的必须显出来，
  * 免得「只读」变成文案而不是事实。
  */
 object CapabilityCatalog {
-    data class Domain(val name: String, val tools: List<McpTool>)
-
     /** 界面入口统一归到这个域，排在工具后面，一眼能分清「能跑」和「只能进」。 */
     const val UI_DOMAIN = "界面入口"
 
     /** 顺序即页面顺序。未归到任何前缀的进「其它」。 */
     private val RULES = listOf(
-        Triple("self_tty_", "会话层", "长驻 shell / 流式输出 / 可中断"),
-        Triple("self_ui_", "界面操作", "读屏 / 点击 / 输入 / 截图"),
-        Triple("self_app_", "应用与系统", "启动 / 列表 / 打开链接"),
-        Triple("self_notif_", "通知", "读最近通知"),
-        Triple("self_clipboard_", "剪贴板", "读写系统剪贴板"),
-        Triple("self_battery_", "电量与电源", "电量 / 充电 / 省电"),
-        Triple("self_audio_", "音量", "媒体音量读写"),
-        Triple("self_net_", "网络状态", "网络类型 / 计费"),
-        Triple("self_screen_", "屏幕", "亮灭 / 锁屏"),
-        Triple("self_device_", "设备信息", "型号 / 版本 / ABI"),
-        Triple("self_diag", "自检", "全通道自检"),
-        Triple("self_audit", "审计", "最近动作"),
-        Triple("self_perm_", "权限矩阵", "每条能力走哪条通道"),
-        Triple("self_shizuku_", "Shizuku", "shell / 授权"),
-        Triple("self_shell_", "Shell", "uid 2000 命令"),
-        Triple("self_owner_", "设备所有者", "静默授权 / 系统限制 / 重启"),
-        Triple("self_lan_", "局域网直连", "手机之间互调 / 测速"),
-        Triple("self_peer_", "集群协作", "名册 / 探测 / 派单 / 并行算力"),
-        Triple("self_mcp_", "外部 MCP", "接入别处的工具"),
-        Triple("self_dns_", "域名解析", "DNS 查询"),
-        Triple("self_ddns_", "动态域名", "IPv6 换址自动上报"),
-        Triple("self_model_", "本地模型", "本机推理"),
-        Triple("self_api_", "外部算力", "电脑 / API 车道"),
-        Triple("self_agent_", "目标委派", "整单交给 agent"),
-        Triple("self_status", "状态", "通道状态"),
+        "self_tty_" to "会话层",
+        "self_ui_" to "界面操作",
+        "self_app_" to "应用与系统",
+        "self_notif_" to "通知",
+        "self_clipboard_" to "剪贴板",
+        "self_battery_" to "电量与电源",
+        "self_audio_" to "音量",
+        "self_net_" to "网络状态",
+        "self_screen_" to "屏幕",
+        "self_device_" to "设备信息",
+        "self_diag" to "自检",
+        "self_audit" to "审计",
+        "self_perm_" to "权限矩阵",
+        "self_shizuku_" to "Shizuku",
+        "self_shell_" to "Shell",
+        "self_owner_" to "设备所有者",
+        "self_lan_" to "局域网直连",
+        "self_peer_" to "集群协作",
+        "self_mcp_" to "外部 MCP",
+        "mcp__" to "外部 MCP",
+        "self_dns_" to "域名解析",
+        "self_ddns_" to "动态域名",
+        "self_model_" to "本地模型",
+        "self_api_" to "外部算力",
+        "self_agent_" to "目标委派",
+        "self_status" to "状态",
     )
 
     /**
@@ -117,28 +112,6 @@ object CapabilityCatalog {
         val runnable: Boolean get() = toolName != null
     }
 
-    fun domains(tools: List<McpTool>): List<Domain> {
-        val grouped = LinkedHashMap<String, MutableList<McpTool>>()
-        val order = ArrayList<String>()
-        for ((prefix, name, _) in RULES) {
-            grouped[name] = ArrayList()
-            order.add(name)
-        }
-        for (t in tools) {
-            val hit = RULES.firstOrNull { (prefix, _, _) -> t.name.startsWith(prefix) }
-            val key = hit?.second ?: "其它"
-            if (!grouped.containsKey(key)) {
-                grouped[key] = ArrayList()
-                order.add(key)
-            }
-            grouped[key]!!.add(t)
-        }
-        return order.mapNotNull { k ->
-            val v = grouped[k].orEmpty()
-            if (v.isEmpty()) null else Domain(k, v.sortedBy { it.name })
-        }
-    }
-
     fun search(tools: List<McpTool>, q: String): List<McpTool> {
         val s = q.trim().lowercase()
         if (s.isEmpty()) return tools
@@ -158,7 +131,7 @@ object CapabilityCatalog {
     ): List<CapEntry> {
         val out = ArrayList<CapEntry>(tools.size + ui.size)
         for (t in tools) {
-            val hit = RULES.firstOrNull { (p, _, _) -> t.name.startsWith(p) }
+            val hit = RULES.firstOrNull { (p, _) -> t.name.startsWith(p) }
             out.add(
                 CapEntry(
                     key = t.name,
@@ -226,9 +199,6 @@ object CapabilityCatalog {
         }
         return out
     }
-
-    /** 把 inputSchema 里的参数名与说明读出来给人看，不执行任何工具。 */
-    fun params(t: McpTool): List<Pair<String, String>> = paramsOf(t.inputSchema)
 
     /**
      * 执行一个工具。
@@ -454,9 +424,7 @@ private fun CapEntryRow(
             Text("这是一个界面屏，功能照旧，点下面进去。", fontSize = 10.5.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.fillMaxWidth()) {
-                TextButton(onClick = onOpenUi, enabled = true) {
-                    Text(if (e.overlay != null) "打开界面" else "无入口")
-                }
+                TextButton(onClick = onOpenUi) { Text("打开界面") }
                 TextButton(onClick = onCopy) { Text("复制名字") }
             }
             return@Column

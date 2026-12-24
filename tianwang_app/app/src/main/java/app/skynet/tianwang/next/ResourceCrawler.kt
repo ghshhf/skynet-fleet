@@ -55,73 +55,72 @@ object ResourceCrawler {
 
     private val SOURCES = listOf(
         // ---- 技术社区 / 代码 ----
-        Source("hn-front", "Hacker News", ::hn),
-        Source("hn-new", "HN 新帖") {
+        Source("hn-front", "黑客新闻首页", ::hn),
+        Source("hn-new", "黑客新闻新帖") {
             jsonHits("https://hn.algolia.com/api/v1/search_by_date?tags=story&hitsPerPage=25", "hn")
         },
-        Source("github-repos", "GitHub 热门", ::github),
+        Source("github-repos", "GitHub 热门项目", ::github),
         Source("github-new", "GitHub 新项目") {
             githubAt("https://api.github.com/search/repositories" +
                 "?q=stars:%3E100+pushed:%3E2026-01-01&sort=stars&order=desc&per_page=20")
         },
-        Source("rss-lobsters", "Lobsters") { rss("社区", "https://lobste.rs/rss") },
-        Source("rss-devto", "DEV Community") { rss("开发", "https://dev.to/feed") },
-        Source("rss-hn", "HN RSS") { rss("hn", "https://hnrss.org/frontpage") },
+        Source("rss-lobsters", "Lobsters 社区") { rss("社区", "https://lobste.rs/rss") },
+        Source("rss-devto", "DEV 开发社区") { rss("开发", "https://dev.to/feed") },
+        Source("rss-hn", "黑客新闻订阅") { rss("hn", "https://hnrss.org/frontpage") },
 
-        // ---- AI / 学术 ----
-        Source("hf-models", "Hugging Face 镜像", ::hf),
-        Source("hf-papers", "HF Daily Papers") {
+        // ---- 人工智能 / 学术 ----
+        Source("hf-models", "Hugging Face 模型镜像", ::hf),
+        Source("hf-papers", "Hugging Face 每日论文") {
             rss("论文", "https://huggingface.co/papers/rss")
         },
-        Source("arxiv-ai", "arXiv AI") {
+        Source("arxiv-ai", "arXiv 人工智能论文") {
             rss("论文", "https://export.arxiv.org/api/query" +
                 "?search_query=cat:cs.AI&start=0&max_results=20&sortBy=submittedDate&sortOrder=descending")
         },
-        Source("arxiv-cl", "arXiv CL") {
+        Source("arxiv-cl", "arXiv 计算语言学论文") {
             rss("论文", "https://export.arxiv.org/api/query" +
                 "?search_query=cat:cs.CL&start=0&max_results=20&sortBy=submittedDate&sortOrder=descending")
         },
 
-        // ---- 全球媒体 ----
+        // ---- 国际媒体 ----
         Source("rss-bbc", "BBC 科技") { rss("国际", "https://feeds.bbci.co.uk/news/technology/rss.xml") },
-        Source("rss-verge", "The Verge") { rss("国际", "https://www.theverge.com/rss/index.xml") },
-        Source("rss-ars", "Ars Technica") {
+        Source("rss-verge", "The Verge 科技") { rss("国际", "https://www.theverge.com/rss/index.xml") },
+        Source("rss-ars", "Ars Technica 科技实验室") {
             rss("国际", "https://feeds.arstechnica.com/arstechnica/technology-lab")
         },
-        Source("rss-techcrunch", "TechCrunch") { rss("国际", "https://techcrunch.com/feed/") },
-        Source("rss-wired", "WIRED") { rss("国际", "https://www.wired.com/feed/rss") },
-        Source("rss-mittr", "MIT Tech Review") {
+        Source("rss-techcrunch", "TechCrunch 创投") { rss("国际", "https://techcrunch.com/feed/") },
+        Source("rss-wired", "WIRED 科技") { rss("国际", "https://www.wired.com/feed/rss") },
+        Source("rss-mittr", "MIT 科技评论") {
             rss("国际", "https://www.technologyreview.com/feed/")
         },
-        Source("rss-guardian", "Guardian 科技") {
+        Source("rss-guardian", "卫报科技") {
             rss("国际", "https://www.theguardian.com/technology/rss")
         },
-        Source("rss-nature", "Nature") { rss("科研", "https://www.nature.com/nature.rss") },
-        Source("rss-producthunt", "Product Hunt") {
+        Source("rss-nature", "Nature 科研") { rss("科研", "https://www.nature.com/nature.rss") },
+        Source("rss-producthunt", "Product Hunt 产品") {
             rss("产品", "https://www.producthunt.com/feed")
         },
 
-        // ---- 中文 ----
+        // ---- 中文源 ----
         Source("rss-sspai", "少数派") { rss("少数派", "https://sspai.com/feed") },
         Source("rss-ruanyifeng", "阮一峰的网络日志") {
             rss("博客", "https://www.ruanyifeng.com/blog/atom.xml")
         },
-        Source("rss-solidot", "Solidot") { rss("科技", "https://www.solidot.org/index.rss") },
-        Source("rss-qbitai", "量子位") { rss("AI", "https://www.qbitai.com/feed") },
-        Source("rss-jiqizhixin", "机器之心") { rss("AI", "https://www.jiqizhixin.com/rss") },
+        Source("rss-solidot", "Solidot 科技") { rss("科技", "https://www.solidot.org/index.rss") },
+        Source("rss-qbitai", "量子位") { rss("人工智能", "https://www.qbitai.com/feed") },
+        Source("rss-jiqizhixin", "机器之心") { rss("人工智能", "https://www.jiqizhixin.com/rss") },
         Source("rss-infoq", "InfoQ 中文") { rss("开发", "https://www.infoq.cn/feed") },
 
-        // ---- 开源清单：电脑上那批 awesome 种子的链接，手机一样自己抓 ----
+        // ---- 开源清单 ----
         Source("awesome-lists", "开源清单", ::awesome),
 
-        // ---- 手机软件 / APK：F-Droid 开源市场 RSS，自带截图/描述，归类「手机软件」 ----
-        Source("fdroid", "F-Droid") { rss("手机软件", "https://f-droid.org/feed/") },
-        Source("fdroid-zh", "F-Droid 中文") { rss("手机软件", "https://f-droid.org/feed?lang=zh") },
-        // ---- 更多市场源：APKMirror（WordPress feed，稳）/ IzzyOnDroid（F-Droid 第三方仓，稳）----
-        // 这两个都是应用市场生态、自带 RSS，归类「手机软件」，让分类更丰富。
-        // CoolAPK 无公开 RSS/API、易被反爬污染失败日志，暂不加；要加可后续写网页解析版。
-        Source("apkmirror", "APKMirror") { rss("手机软件", "https://www.apkmirror.com/feed/") },
-        Source("izzyon", "IzzyOnDroid") { rss("手机软件", "https://www.izzyonandroid.de/category/apps/feed/") },
+        // ---- 手机软件 ----
+        Source("fdroid", "F-Droid 开源市场") { rss("手机软件", "https://f-droid.org/feed/") },
+        Source("fdroid-zh", "F-Droid 中文市场") { rss("手机软件", "https://f-droid.org/feed?lang=zh") },
+        Source("apkmirror", "APKMirror 应用市场") { rss("手机软件", "https://www.apkmirror.com/feed/") },
+        Source("izzyon", "IzzyOnDroid 应用市场") {
+            rss("手机软件", "https://www.izzyonandroid.de/category/apps/feed/")
+        },
     )
 
     /** 电脑侧 resource_finder 里的种子清单，抽里面的外链就是一大批资源。 */
@@ -371,14 +370,7 @@ object ResourceCrawler {
             u.contains("youtube.com", true) || u.contains("youtu.be", true) ||
             u.contains("vimeo.com", true) || u.contains("bilibili.com", true)
 
-    private fun tagAttrs(tag: String): Map<String, String> {
-        val out = HashMap<String, String>()
-        for (m in Regex("""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""").findAll(tag)) {
-            val v = m.groupValues[2].ifEmpty { m.groupValues[3].ifEmpty { m.groupValues[4] } }
-            out[m.groupValues[1].lowercase()] = v
-        }
-        return out
-    }
+    private fun tagAttrs(tag: String): Map<String, String> = WebLogic.tagAttrs(tag)
 
     private fun pick(block: String, name: String): String {
         val m = Regex("<$name[^>]*>([\\s\\S]*?)</$name>", RegexOption.IGNORE_CASE)
@@ -386,17 +378,7 @@ object ResourceCrawler {
         return m.groupValues[1]
     }
 
-    fun stripTags(s: String): String {
-        var t = s.replace(Regex("<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>")) { it.groupValues[1] }
-        t = t.replace(Regex("<[^>]+>"), " ")
-        t = t.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
-            .replace("&#x27;", "'").replace("&apos;", "'")
-        t = t.replace(Regex("&#(\\d+);")) {
-            it.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: ""
-        }
-        return t.replace(Regex("\\s+"), " ").trim()
-    }
+    fun stripTags(s: String): String = WebLogic.stripTags(s)
 
     /** ISO8601 / RFC2822 都尽量接，解析不了就返回 0（打分时退回 created_at）。 */
     private fun isoEpoch(s: String): Double {
@@ -456,15 +438,17 @@ object ResourceCrawler {
         val failed = JSONArray()
         var new = 0
         var merged = 0
+        var hit = 0
         var ok = 0
-        // 入库串行：同一个 SQLite 连接上不能并发开事务。
+        // 入库串行：同一个 SQLite 连接上不能并发开事务；单源限量，避免一轮拉满磁盘。
         for (f in fetched) {
             if (f.err != null) { failed.put(f.err); continue }
             try {
-                val r = ResourceStore.ingest(f.s.id, hitsJson(f.hits ?: emptyList()),
-                    f.s.name, "crawler")
+                val limited = (f.hits ?: emptyList()).take(ResourceCachePolicy.MAX_CRAWL_PER_SOURCE)
+                val r = ResourceStore.ingest(f.s.id, hitsJson(limited), f.s.name, "crawler")
                 new += r.optInt("new")
                 merged += r.optInt("merged")
+                hit += r.optInt("hit")
                 ok++
             } catch (e: Exception) {
                 failed.put(f.s.name + "：" + (e.message ?: "入库失败").take(70))
@@ -473,7 +457,8 @@ object ResourceCrawler {
         ResourceStore.markCrawl()
         JSONObject().put("ok", true)
             .put("sources", ok).put("sources_total", SOURCES.size)
-            .put("new", new).put("merged", merged).put("total", new + merged)
+            .put("new", new).put("merged", merged).put("hit", hit)
+            .put("total", new + merged)
             .put("failed", failed)
     }
 

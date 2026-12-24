@@ -1,6 +1,9 @@
 package app.skynet.tianwang.next
 
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -9,6 +12,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -37,9 +41,7 @@ object WebLogic {
     /**
      * 整块删除：这些标签里的内容不该出现在正文里。
      *
-     * `pre` 必须在内：文档站的代码块是 `<pre>`，抽进来全是 `>>> 17/3`、
-     * `spam = 1`。小模型读不懂代码，这些行还会因为「含数字」在打分里胜出，
-     * 把真正的讲解句全挤掉 —— 实测 Python 教程就是这样整篇变成代码片段。
+     * `pre` 必须在内：代码块里的数字行容易在打分中胜出，挤掉真正的讲解句。
      */
     private val DROP_BLOCK = Regex(
         "<(script|style|noscript|svg|iframe|head|nav|footer|form|aside|template|pre)\\b[^>]*>[\\s\\S]*?</\\1>",
@@ -64,6 +66,11 @@ object WebLogic {
     )
 
     private val ENTITY = Regex("&(#[xX]?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,31});")
+    private val CDATA = Regex("<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>")
+    private val WS = Regex("\\s+")
+    private val ATTR = Regex(
+        """([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"""
+    )
 
     private val NAMED = mapOf(
         "amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'",
@@ -84,7 +91,31 @@ object WebLogic {
 
     /** 剥标签 + 解实体 + 收空白，得到一行干净文字。 */
     fun inlineText(raw: String): String =
-        decodeEntities(TAG.replace(raw, " ")).replace(Regex("\\s+"), " ").trim()
+        decodeEntities(TAG.replace(raw, " ")).replace(WS, " ").trim()
+
+    /** 剥 CDATA 与标签、解实体、收空白；供链接预览和资源抓取共用。 */
+    fun stripTags(raw: String, limit: Int = Int.MAX_VALUE): String {
+        if (raw.isBlank()) return ""
+        val bare = if (raw.contains("<![CDATA[")) CDATA.replace(raw) { it.groupValues[1] } else raw
+        var v = inlineText(bare)
+        v = v.replace('\u00A0', ' ').replace('\u3000', ' ').replace(WS, " ").trim()
+        return if (v.length > limit) v.take(limit) else v
+    }
+
+    /** 解析单个 HTML/XML 标签的属性，键名统一小写。 */
+    fun tagAttrs(tag: String): Map<String, String> {
+        val out = HashMap<String, String>()
+        for (m in ATTR.findAll(tag)) {
+            val v = m.groupValues[2].ifEmpty { m.groupValues[3].ifEmpty { m.groupValues[4] } }
+            out[m.groupValues[1].lowercase(Locale.ROOT)] = v
+        }
+        return out
+    }
+
+    /** URL 的域名：小写并去 www.，解析失败返回空串。 */
+    fun domainOf(url: String): String = runCatching {
+        (java.net.URI(url).host ?: "").lowercase(Locale.ROOT).removePrefix("www.")
+    }.getOrDefault("")
 
     /**
      * 解析 Bing 结果页。结构与样本一致时返回条目；结构变了就返回空表，
@@ -131,11 +162,7 @@ object WebLogic {
             ?: BODY.find(raw)?.groupValues?.get(1)
             ?: raw
         var s = DROP_BLOCK.replace(chosen, " ")
-        // 🔴 先收软换行，再打块边界 —— 顺序不能反。
-        //    HTML 源码里 `<p>` 内部为了排版会硬折行，这些换行不是句子边界；
-        //    先按块标签换成 \n 的话，两者混在一起就分不开了，结果一句话被切成
-        //    三四个碎片（「the ones with a fractional part have type」/「float .」），
-        //    抽句时它们还会因为短而显得「像是列表项」，把正文挤掉。
+        // 先收软换行，再打块边界，避免把段内折行误判成句子边界。
         s = s.replace("\r\n", "\n").replace('\r', '\n')
         s = s.replace('\n', ' ')
         s = BLOCK_TAG.replace(s, "\n")
@@ -214,10 +241,7 @@ object WebLogic {
         }
 
     /** 域名，用于展示「来自哪个站」，比整条 URL 省 token。 */
-    fun hostOf(url: String): String = runCatching {
-        val u = java.net.URI(url)
-        (u.host ?: "").removePrefix("www.")
-    }.getOrDefault("")
+    fun hostOf(url: String): String = domainOf(url)
 
     /**
      * 从一段自然语言里抽出链接。
@@ -284,10 +308,7 @@ object WebLogic {
         // 导航/栏目条：用竖线类分隔符串起来的一串短词，比如
         // 「热点追踪 | 中新真探 | 新闻浮世绘 | 中新法治 | 第一现场」。
         //
-        // 🔴 真机实测踩过：这类串里恰好含焦点词（用户要「新闻」，串里就有「新闻浮世绘」），
-        //    打分时它命中焦点词拿了最高分，把真正的正文第一段压了下去 ——
-        //    材料第一行变成导航条，模型只能据此说「报道了国内外热点」这种空话。
-        //    正文里不会连用三个竖线，所以这条判据很安全。
+        // 导航条常含焦点词，若不剔除会压过真正的正文段落。
         val bars = s.count { it == '|' || it == '｜' || it == '»' }
         if (bars >= 3) return true
         if (bars >= 2) {
@@ -344,8 +365,7 @@ object WebLogic {
     /**
      * 把正文切成可直接送翻译接口的段（每段 ≤ [maxLen]）。
      *
-     * 公开翻译端点对单次请求有长度上限（实测 450 字左右稳定），
-     * 所以按句聚合而不是硬切：切在句子中间，译出来就是半句话。
+     * 翻译端点对单次请求有长度上限，按句聚合而不是硬切，避免译出半句话。
      */
     fun segments(text: String, maxLen: Int = 450, limit: Int = 24): List<String> {
         val sents = splitSentences(text)
@@ -366,11 +386,7 @@ object WebLogic {
     /**
      * 软 404 判定：很多站把「找不到」渲染成一个正常的 200 页面，光看状态码判不出来。
      *
-     * 为什么必须判 —— 真机实测：1.7B 读一篇博客列表时自己拼了个文章链接
-     * （`…/2026-10-16-tech-weekly-415.html`），服务端回 404 页面，
-     * 而渲染通道不看状态码，于是「Not Found / The requested URL was not found」
-     * 被当成正文回灌。模型把它当材料，最后跟用户说「材料没提到」。
-     * **工具把失败包装成成功，比直接失败更有害**：模型没有任何线索去换路。
+     * 软 404 页面状态码为 200，若不当失败处理会被当成正文材料回灌。
      *
      * 判定刻意保守：正文短 **且** 标题/开头出现明确的找不到字样才算，
      * 免得把一篇正常短文误判成 404。
@@ -416,8 +432,7 @@ object WebLogic {
     /**
      * 抽取式要点：**只挑原文里已有的句子，不改写、不生成**。
      *
-     * 为什么不交给模型总结：1.7B 读 8000 字再总结，实测会漏掉大半并掺入原文没有的
-     * 说法。机械活（挑句）交给代码是确定性的，模型只负责最后把这几条串成话。
+     * 机械挑句由代码确定性完成，不生成原文没有的说法。
      *
      * 打分三档：命中关注词最高；带数字/日期/百分比的句子次之（事实密度高）；
      * 靠前的句子再加一点（导语通常就是结论）。选完**按原文顺序**输出，
@@ -469,8 +484,7 @@ object WebLogic {
  * 为什么不走 PhoneSelf：联网不依赖无障碍通道，不该被无障碍开关挡住。
  *
  * 为什么不用搜索 API：不引第三方 key —— 注册、额度、失效都是长期负担。
- * 改用 Bing 结果页解析，实测手机直连 7.66ms、中英文都稳定回 10 条。
- * **解析不出来就显式报失败，绝不返回编造条目。**
+ * 改用 Bing 结果页解析；解析不出来就显式报失败，绝不返回编造条目。
  *
  * 两个工具都只读（sideEffect = false），断网或解析失败也不会污染任何状态。
  */
@@ -727,11 +741,7 @@ object WebTool {
             var lines = keys
             var translated = false
             if (english && keys.isNotEmpty()) {
-                // 🔴 缓存键必须带内容指纹。
-                //    翻译缓存是「url → {序号: 译文}」，抽句规则一改，同样的 url 会抽出
-                //    完全不同的句子；只按 url 命中就会把旧译文贴到新句子上 ——
-                //    实测出现过「正文第一句是讲整数类型，译文却是上一版抽到的代码行」。
-                //    这种错误看起来像模型胡说，实际是缓存串了。
+                // 缓存键带抽句内容指纹，防止旧译文贴到新句子上。
                 val fingerprint = Integer.toHexString(keys.joinToString("\u0000").hashCode())
                 val tr = ArticleTranslator.translate("${p.url}#digest:$fingerprint", keys)
                 tr.getOrDefault(emptyMap()).let { m ->
@@ -759,12 +769,9 @@ object WebTool {
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw java.io.IOException("HTTP ${resp.code}")
-            val len = resp.body?.contentLength() ?: -1
-            if (len > MAX_BYTES) {
-                throw java.io.IOException("页面太大（${len / 1024 / 1024}MB），不读")
-            }
-            resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            val body = resp.body ?: throw IOException("响应为空")
+            HttpText.read(body, MAX_BYTES.toInt())
         }
     }
 
@@ -792,5 +799,39 @@ object WebTool {
             .put("properties", p)
             .put("required", JSONArray(required))
             .put("additionalProperties", false)
+    }
+}
+
+/** 带上限的响应体读取：严格模式超限报错，截断模式读满上限即返回已读前缀。 */
+internal object HttpText {
+    fun read(body: ResponseBody, maxBytes: Int, truncate: Boolean = false): String {
+        val len = body.contentLength()
+        if (!truncate && len > maxBytes) throw IOException("响应体过大（${len / 1024} KB）")
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        body.byteStream().use { s ->
+            var total = 0
+            if (truncate) {
+                while (total < maxBytes) {
+                    val n = s.read(buf, 0, minOf(buf.size, maxBytes - total))
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                }
+            } else {
+                while (true) {
+                    val n = s.read(buf, 0, minOf(buf.size, maxBytes - total + 1))
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                    if (total > maxBytes) {
+                        throw IOException("响应体超过 ${maxBytes / 1024} KB，已停止")
+                    }
+                }
+            }
+        }
+        val cs = runCatching { body.contentType()?.charset(Charsets.UTF_8) }
+            .getOrNull() ?: Charsets.UTF_8
+        return String(out.toByteArray(), cs)
     }
 }

@@ -1,6 +1,9 @@
 package app.skynet.tianwang.next
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -599,6 +602,8 @@ private fun inlineish(s: String) = androidx.compose.ui.text.buildAnnotatedString
 
 @Composable
 private fun CodeBlock(lang: String, code: String) {
+    val ctx = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
     Column(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
@@ -616,7 +621,19 @@ private fun CodeBlock(lang: String, code: String) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
-            Text("复制", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+            Text(
+                if (copied) "已复制" else "复制",
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .clickable {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            ?: return@clickable
+                        cm.setPrimaryClip(ClipData.newPlainText("代码", code))
+                        copied = true
+                    }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
         }
         Text(
             code,

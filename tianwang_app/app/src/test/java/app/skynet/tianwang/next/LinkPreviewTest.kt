@@ -1,8 +1,13 @@
 package app.skynet.tianwang.next
 
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 
 /** 卡片预览纯解析逻辑：不联网、不需要真机。 */
 class LinkPreviewTest {
@@ -105,5 +110,62 @@ class LinkPreviewTest {
         assertEquals("a.cn", LinkPreviewLogic.domainOf("https://www.a.cn:8443/x"))
         assertEquals("短 文本", LinkPreviewLogic.clean("<b>短&nbsp; 文本</b>"))
         assertTrue(LinkPreviewLogic.clean("x".repeat(500)).length == 300)
+    }
+
+    @Test
+    fun 实体与属性共用统一解析() {
+        val p = LinkPreviewLogic.parse(
+            """<head><meta property="og:title" content="标题 &#128512; &amp; 副题">""" +
+                """<link rel='icon' href='https://cdn.example.com/f.ico'></head>""",
+            "https://www.example.com/a",
+        )
+        assertEquals("标题 😀 & 副题", p.title)
+        assertEquals("https://cdn.example.com/f.ico", p.icon)
+        assertEquals("example.com", LinkPreviewLogic.domainOf("https://WWW.Example.com/a"))
+    }
+
+    private fun bigHtml(headBytes: Int): String =
+        """<html><head><meta property="og:title" content="大标题">""" +
+            """<meta property="og:description" content="页面摘要">""" +
+            """<meta property="og:image" content="https://cdn.example.com/cover.jpg">""" +
+            """</head><body>""" + "a".repeat(headBytes) + "</body></html>"
+
+    private fun body(html: String, declaredLength: Long): ResponseBody =
+        object : ResponseBody() {
+            override fun contentType() = "text/html; charset=utf-8".toMediaType()
+            override fun contentLength(): Long = declaredLength
+            override fun source(): Buffer = Buffer().write(html.toByteArray(Charsets.UTF_8))
+        }
+
+    @Test
+    fun 超长页面按截断模式仍能解析OG() {
+        val limit = 128 * 1024
+        val html = bigHtml(limit)
+        val bytes = html.toByteArray(Charsets.UTF_8).size.toLong()
+        assertTrue(bytes > limit)
+        // 声明长度超限与流式长度未知两种情况，都只读前缀并成功解析 head
+        for (declared in listOf(bytes, -1L)) {
+            val prefix = HttpText.read(body(html, declared), limit, truncate = true)
+            assertEquals(limit, prefix.toByteArray(Charsets.UTF_8).size)
+            val p = LinkPreviewLogic.parse(prefix, "https://example.com/big")
+            assertEquals("大标题", p.title)
+            assertEquals("页面摘要", p.description)
+            assertEquals("https://cdn.example.com/cover.jpg", p.image)
+        }
+    }
+
+    @Test
+    fun 严格模式仍拒绝超长响应() {
+        val limit = 128 * 1024
+        val html = bigHtml(limit)
+        val bytes = html.toByteArray(Charsets.UTF_8).size.toLong()
+        for (declared in listOf(bytes, -1L)) {
+            try {
+                HttpText.read(body(html, declared), limit)
+                fail("严格模式应抛出超长错误")
+            } catch (_: IOException) {
+                // 预期
+            }
+        }
     }
 }

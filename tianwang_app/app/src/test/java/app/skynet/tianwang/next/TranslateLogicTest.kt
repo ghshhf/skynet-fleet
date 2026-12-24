@@ -56,12 +56,65 @@ class TranslateLogicTest {
 
     @Test
     fun arabicTextIsNotEnglish() {
-        // 实测事故：WebView 没带 Accept-Language，example.com 回了阿拉伯语版，
-        // 被判定成「英文」硬走 en→zh 通道，结果整段阿语原样留在材料里。
         val ar = listOf(
             "هذا النطاق مُخصص للاستخدام في أمثلة التوثيق دون الحاجة إلى إذن",
             "هذه ليست خدمة، يُرجى تجنب الاعتماد عليها لأغراض الاختبار والمراقبة",
         )
         assertFalse(ArticleTranslator.isEnglish(ar))
+    }
+
+    @Test
+    fun cardTranslationFallsBackToOriginalWithExplicitNote() {
+        val card = ResourceCard(
+            id = "r_en", title = "A new study of large language models",
+            summary = "The paper describes a faster memory management approach",
+            url = "https://example.com/paper", domain = "example.com",
+            kind = "article", tags = emptyList(), score = 0.5, why = "", at = "",
+            liked = false, faved = false, comments = 0,
+        )
+        val plan = ArticleTranslator.cardPlan(listOf(card))
+        assertEquals(mapOf("r_en" to listOf(card.title, card.summary)), plan)
+        val degraded = ArticleTranslator.mergeCardTranslations(
+            listOf(card), plan,
+            mapOf("r_en" to Result.failure(IllegalStateException("翻译服务不可达"))),
+        )
+        assertEquals(card.title, degraded[0].title)
+        assertEquals(card.summary, degraded[0].summary)
+        assertEquals("原文 · 翻译暂不可达", degraded[0].trNote)
+        assertTrue(degraded[0].titleZh.isEmpty())
+
+        val ok = ArticleTranslator.mergeCardTranslations(
+            listOf(card), plan,
+            mapOf("r_en" to Result.success(mapOf(0 to "大语言模型新研究", 1 to "论文提出更快的内存管理方法"))),
+        )
+        assertEquals("大语言模型新研究", ok[0].displayTitle)
+        assertEquals("论文提出更快的内存管理方法", ok[0].displaySummary)
+        assertEquals("已译成中文", ok[0].trNote)
+        // 已处理的卡片不再重复进入翻译计划
+        assertTrue(ArticleTranslator.cardPlan(ok).isEmpty())
+    }
+
+    @Test
+    fun previewTranslationDegradesExplicitly() {
+        val p = LinkPreview(
+            url = "https://example.com/a",
+            title = "Release notes for the latest hardware platform",
+            description = "Improved power efficiency and faster local inference",
+        )
+        val plan = ArticleTranslator.previewPlan(mapOf(p.url to p))
+        assertEquals(mapOf(p.url to listOf(p.title, p.description)), plan)
+        val degraded = ArticleTranslator.mergePreviewTranslations(
+            mapOf(p.url to p), plan,
+            mapOf(p.url to Result.failure(IllegalStateException("offline"))),
+        )
+        assertEquals(p.title, degraded[p.url]?.displayTitle)
+        assertEquals("原文 · 翻译暂不可达", degraded[p.url]?.trNote)
+        val ok = ArticleTranslator.mergePreviewTranslations(
+            mapOf(p.url to p), plan,
+            mapOf(p.url to Result.success(mapOf(0 to "最新版本说明", 1 to "能效与本地推理提升"))),
+        )
+        assertEquals("最新版本说明", ok[p.url]?.displayTitle)
+        assertEquals("能效与本地推理提升", ok[p.url]?.displayDescription)
+        assertEquals("已译成中文", ok[p.url]?.trNote)
     }
 }

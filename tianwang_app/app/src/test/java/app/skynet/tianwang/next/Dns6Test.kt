@@ -63,4 +63,12 @@ class Dns6Test {
             assertFalse(ip.startsWith("fe80"))
         }
     }
+
+    @Test
+    fun scopedUsesSharedScopeRule() {
+        val global = InetAddress.getByName("2408:8000::1")
+        assertEquals(global.hostAddress, Dns6.scoped(global))
+        val linkLocal = InetAddress.getByName("fe80::1")
+        assertTrue(Dns6.scoped(linkLocal).startsWith(linkLocal.hostAddress!!))
+    }
 }

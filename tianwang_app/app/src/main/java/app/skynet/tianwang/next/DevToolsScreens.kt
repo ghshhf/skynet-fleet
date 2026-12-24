@@ -102,7 +102,7 @@ fun ToolchainScreen(onOpen: (String) -> Unit) {
                 }
             },
             "Linux 运行时" to { onOpen("RUNTIME") },
-            "会话终端" to { onOpen("SETERMINAL") },
+            "IDE 会话终端" to { onOpen("SETERMINAL") },
         )
 
         Spacer(Modifier.height(8.dp))

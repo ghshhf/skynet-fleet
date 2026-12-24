@@ -93,7 +93,6 @@ object ConversationShare {
                 sb.append('\n')
             }
             if (m.failed.isNotBlank()) sb.append("> 失败：").append(m.failed).append("\n\n")
-            if (m.media.isNotEmpty()) sb.append("（本轮附带 ").append(m.media.size).append(" 个媒体文件，导出不含文件内容）\n\n")
         }
         sb.append("---\n由天网 Next 导出 · 仅含文字与工具摘要\n")
         return Diagnostics.redact(sb.toString())
@@ -225,10 +224,6 @@ private fun ReplayMsg(m: ChatMsg) {
         if (m.failed.isNotBlank()) {
             Text("失败：${m.failed}", fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.error)
-        }
-        if (m.media.isNotEmpty()) {
-            Text("（${m.media.size} 个媒体文件，回放不加载图片）", fontSize = 10.5.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (m.tools.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))

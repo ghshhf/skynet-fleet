@@ -31,7 +31,15 @@ data class ResourceCard(
     val image: String = "",
     /** 视频地址，非空即视频资源。 */
     val video: String = "",
-)
+    /** 中文译文，空则显示原文。 */
+    val titleZh: String = "",
+    val summaryZh: String = "",
+    /** 翻译状态提示：已译成中文 / 部分已译 / 原文 · 翻译暂不可达。 */
+    val trNote: String = "",
+) {
+    val displayTitle: String get() = titleZh.ifBlank { title }
+    val displaySummary: String get() = summaryZh.ifBlank { summary }
+}
 
 data class ResourceOrigin(val source: String, val url: String, val externalId: String, val at: String)
 
@@ -143,4 +151,12 @@ object ResourceApi {
     /** 卡片预览第二段：手机自己联网解析 OG / Twitter Card，结果落本机库。 */
     suspend fun previewFetch(urls: List<String>): Map<String, LinkPreview> =
         LinkPreviewLoader.ensure(urls)
+
+    /** 英文卡片就地中文化；离线或翻译失败时保留原文并明确标注。 */
+    suspend fun translateCards(cards: List<ResourceCard>): List<ResourceCard> =
+        ArticleTranslator.translateCards(cards)
+
+    /** 英文预览文案就地中文化；失败或离线保留原文并明确标注。 */
+    suspend fun translatePreviews(previews: Map<String, LinkPreview>): Map<String, LinkPreview> =
+        ArticleTranslator.translatePreviews(previews)
 }

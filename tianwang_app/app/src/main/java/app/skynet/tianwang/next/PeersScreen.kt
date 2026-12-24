@@ -1,6 +1,5 @@
 package app.skynet.tianwang.next
 
-import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,7 +37,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -241,11 +239,10 @@ fun PeersScreen() {
                     addErr = "名字 / 地址 / 口令都要填"
                     return@AlertDialogPeersAdd
                 }
-                val port = addPort.toIntOrNull() ?: LanProto.DEFAULT_PORT
-                val hostArg = if (host.contains(':')) host else "$host:$port"
+                val portNum = addPort.toIntOrNull()?.coerceIn(1, 65535) ?: LanProto.DEFAULT_PORT
                 scope.launch(Dispatchers.IO) {
                     val r = LanHub.peerAdd(
-                        mapOf("name" to name, "host" to hostArg, "token" to token),
+                        mapOf("name" to name, "host" to host, "port" to portNum, "token" to token),
                     )
                     withContext(Dispatchers.Main) {
                         if (r.ok) {
@@ -313,7 +310,7 @@ private fun AlertDialogPeersAdd(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 DialogField("短名（如 b-phone）", name, onName)
-                DialogField("地址（fe80::1%wlan0 或 192.168.1.7）", host, onHost)
+                DialogField("地址（fe80::1%wlan0 / [IPv6]:端口 / 192.168.1.7）", host, onHost)
                 DialogField("端口（默认 ${LanProto.DEFAULT_PORT}）", port, onPort)
                 DialogField("对端完整口令（在它「开启直连」后给的那串）", token, onToken)
                 if (err.isNotBlank()) {

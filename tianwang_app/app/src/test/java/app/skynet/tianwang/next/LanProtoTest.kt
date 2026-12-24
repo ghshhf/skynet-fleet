@@ -1,5 +1,6 @@
 package app.skynet.tianwang.next
 
+import java.io.ByteArrayInputStream
 import java.net.InetAddress
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -114,5 +115,29 @@ class LanProtoTest {
         val line = LanProto.speedLine(1_000_000, 8.0)
         assertTrue(line.contains("MB/s"))
         assertTrue(line.contains("Mbps"))
+    }
+
+    @Test
+    fun scopedHostOnlyTagsLinkLocalV6() {
+        val linkLocal = InetAddress.getByName("fe80::1")
+        assertEquals("${linkLocal.hostAddress}%wlan0", LanProto.scopedHost(linkLocal, "wlan0"))
+        val global = InetAddress.getByName("2408:8000::1")
+        assertEquals(global.hostAddress, LanProto.scopedHost(global, "wlan0"))
+        val v4 = InetAddress.getByName("192.168.1.7")
+        assertEquals(v4.hostAddress, LanProto.scopedHost(v4, "wlan0"))
+    }
+
+    @Test
+    fun readLineRespectsLimitAndEof() {
+        assertEquals("hello", LanProto.readLine(ByteArrayInputStream("hello\nworld".toByteArray())))
+        assertEquals("world", LanProto.readLine(ByteArrayInputStream("world".toByteArray())))
+        assertEquals(null, LanProto.readLine(ByteArrayInputStream(ByteArray(0))))
+        val huge = "a".repeat(64)
+        try {
+            LanProto.readLine(ByteArrayInputStream(huge.toByteArray()), 16)
+            org.junit.Assert.fail("超长行应抛异常")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message!!.contains("超过"))
+        }
     }
 }

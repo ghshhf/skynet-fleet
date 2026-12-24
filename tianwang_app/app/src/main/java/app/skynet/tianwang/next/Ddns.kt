@@ -57,7 +57,6 @@ object Ddns {
     fun normalizeDuckDomain(raw: String): String? {
         val d = raw.trim().lowercase().removeSuffix(".")
             .removeSuffix(".duckdns.org")
-            .removeSuffix(".duckdns.org")
         if (d.isEmpty()) return null
         if (!Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$").matches(d)) return null
         return d
@@ -196,9 +195,6 @@ object Ddns {
         if (c.provider == PROVIDER_OFF) {
             return ToolResult(false, err = "DDNS 未启用：先跑 self.ddns.config provider=duckdns domain=... token=...")
         }
-        if (!c.enabled) {
-            return ToolResult(false, err = "DDNS 自动发布已关；先 self.ddns.watch enabled=true，或直接发布一次")
-        }
         val ips = Dns6.globalV6()
         if (ips.isEmpty()) {
             return ToolResult(
@@ -260,8 +256,8 @@ object Ddns {
                 }
             }
         }
-        // 只关心「默认网络变了」，不逐张网卡注册；失败就退化成手动发布。
-        runCatching {
+        // 只关心「默认网络变了」，不逐张网卡注册；失败就退化成手动发布，并允许下次重试。
+        val registered = runCatching {
             cm.registerNetworkCallback(
                 NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -269,6 +265,11 @@ object Ddns {
                 cb,
             )
             callback = cb
+        }.isSuccess
+        if (!registered) {
+            s.cancel()
+            scope = null
+            return
         }
         s.launch {
             while (isActive) {

@@ -290,8 +290,9 @@ class AI(BaseDevice):
             return R.unavailable("ai.complete", why, device=self.name, via=self.via)
         try:
             text, via = AB.chat_fallback(
-                bs, prompt, system=args.get("system") or "",
-                max_tokens=int(args.get("max_tokens") or DEFAULT_MAX_TOKENS))
+                prompt, system=args.get("system") or "",
+                max_tokens=int(args.get("max_tokens") or DEFAULT_MAX_TOKENS),
+                candidates=bs)
         except Exception as e:
             return R.error("ai.complete", f"全部后端失败: {e}",
                            device=self.name, via=self.via)

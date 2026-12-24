@@ -81,7 +81,8 @@ class McpCore(
                     .put("version", serverVersion))
                 .put("instructions",
                     "手机本机能力。默认只读：status/dump/find/screenshot；" +
-                        "tap/text/scroll/key/launch 需要用户在手机「手机本机 → 入网」里显式打开「允许操作」。"))
+                        "tap/text/scroll/key/launch 以及带副作用标记的外部 MCP 工具，" +
+                        "需要用户在手机「手机本机 → 入网」里显式打开「允许操作」。"))
 
             "notifications/initialized", "notifications/cancelled" -> null
 

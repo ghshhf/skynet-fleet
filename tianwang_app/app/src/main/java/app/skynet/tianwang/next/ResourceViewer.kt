@@ -120,7 +120,7 @@ fun ResourceViewer(card: ResourceCard, onClose: () -> Unit, onDetail: () -> Unit
                             showChinese = true
                             trState = "已译成中文 · ${m.size} 段"
                         }
-                        .onFailure { trState = "翻译服务不可达，点「中文」重试" }
+                        .onFailure { trState = "翻译服务不可达，当前显示原文，点「中文」重试" }
                     translating = false
                 }
             }

@@ -22,10 +22,8 @@ object VoiceInput {
     private const val MIN_MS = 500L
 
     @Volatile
-    var recording: Boolean = false
-        private set
+    private var recording: Boolean = false
 
-    private var record: AudioRecord? = null
     private var thread: Thread? = null
     private var pcm: ByteArrayOutputStream? = null
     private var startedAt = 0L
@@ -60,7 +58,6 @@ object VoiceInput {
 
         val out = ByteArrayOutputStream()
         pcm = out
-        record = r
         startedAt = SystemClock.elapsedRealtime()
         recording = true
         thread = Thread {
@@ -90,7 +87,6 @@ object VoiceInput {
         val buf = pcm
         val bytes = buf?.let { synchronized(it) { it.toByteArray() } }
         pcm = null
-        record = null
         val ms = SystemClock.elapsedRealtime() - startedAt
         if (bytes == null || bytes.size < 1000 || ms < MIN_MS) return@withContext null
 
@@ -107,20 +103,9 @@ object VoiceInput {
         }
     }
 
-    suspend fun cancel() {
-        if (!recording) return
-        recording = false
-        val t = thread
-        thread = null
-        withContext(Dispatchers.IO) { t?.join(1000) }
-        pcm = null
-        record = null
-    }
-
     /** 离开页面时用：不等待、不落文件，只让录音线程尽快退出。 */
     fun abort() {
         recording = false
         pcm = null
-        record = null
     }
 }

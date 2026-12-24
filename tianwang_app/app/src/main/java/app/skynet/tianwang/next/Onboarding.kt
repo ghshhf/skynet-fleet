@@ -93,7 +93,7 @@ object ReadyCheck {
         ),
         ReadyStep(
             "lan", "对等直连：手机之间互调", "自己起服务端，不经过任何中心节点",
-            env.lanRunning, true, "进「设备与权限」开直连，或用 self.lan.start",
+            env.lanRunning, true, "进「双机互联」开直连，或用 self.lan.start",
         ),
         ReadyStep(
             "mcp", "远程入网：/pair 中继", "手机与 PC 各自出站连，中继只盲转发字节",

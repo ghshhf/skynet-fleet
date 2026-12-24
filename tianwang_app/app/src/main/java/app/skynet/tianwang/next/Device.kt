@@ -72,7 +72,6 @@ data class DeviceProfile(
     val bigFreqMhz: Int,
     val totalRamMb: Long,
     val availRamMb: Long,
-    val lowRamDevice: Boolean,
     /** native 侧探测到的 GPU offload 设备数（0 = 本构建没有 GPU 后端）。 */
     val gpuDevices: Int,
     val gpuName: String,
@@ -154,7 +153,6 @@ object Dev {
             bigFreqMhz = maxFreq,
             totalRamMb = mi.totalMem / (1024 * 1024),
             availRamMb = mi.availMem / (1024 * 1024),
-            lowRamDevice = am.isLowRamDevice,
             gpuDevices = gpuDevices,
             gpuName = gpuName,
         )
@@ -422,7 +420,8 @@ object Prefs {
     // ---------------- 手机直连（局域网 / IPv6） ----------------
 
     /**
-     * 对端口令。首次用时生成并落盘；换口令没有入口，避免「随手一改」把已配对的对端全踢掉。
+     * 对端口令。首次用时生成并落盘；要换口令需显式跑 `self.lan.start rotate=true`，
+     * 旧口令立即失效、已入册的对端要重填，避免「随手一改」把已配对的对端全踢掉。
      * 不进日志、不进 UI，只在 self.lan.start 的回执里出现一次。
      */
     var lanToken: String

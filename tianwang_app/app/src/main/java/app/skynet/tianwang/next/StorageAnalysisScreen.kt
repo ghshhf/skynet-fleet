@@ -37,46 +37,53 @@ fun StorageAnalysisScreen() {
         busy = true
         notice = "扫描中…"
         scope.launch(Dispatchers.IO) {
-            val data = ctx.filesDir
-            val cache = ctx.cacheDir
-            val extCache = ctx.externalCacheDir
-            val ws = LinuxRuntime.workspace()
+            try {
+                val data = ctx.filesDir
+                val cache = ctx.cacheDir
+                val extCache = ctx.externalCacheDir
+                val ws = LinuxRuntime.workspace()
 
-            val dirs = mutableListOf<Pair<String, File?>>()
-            dirs.add("应用数据(filesDir)" to data)
-            dirs.add("应用缓存(cacheDir)" to cache)
-            dirs.add("外部缓存(externalCacheDir)" to extCache)
-            dirs.add("工作区(workspace)" to ws)
+                val dirs = mutableListOf<Pair<String, File?>>()
+                dirs.add("应用数据(filesDir)" to data)
+                dirs.add("应用缓存(cacheDir)" to cache)
+                dirs.add("外部缓存(externalCacheDir)" to extCache)
+                dirs.add("工作区(workspace)" to ws)
 
-            val extRoot = Environment.getExternalStorageDirectory()
-            val media = listOf("DCIM", "Download", "Music", "Movies", "Pictures", "Android/data")
-                .map { File(extRoot, it) }
-            val duArgs = media.joinToString(" ") { "\"${it.absolutePath}\"" }
-            val duOut = ShellRunner.run("du -sh $duArgs 2>/dev/null", ws.absolutePath, 20_000)
-            val duMap = parseDu(duOut)
+                val extRoot = Environment.getExternalStorageDirectory()
+                val media = listOf("DCIM", "Download", "Music", "Movies", "Pictures", "Android/data")
+                    .map { File(extRoot, it) }
+                val duArgs = media.joinToString(" ") { "\"${it.absolutePath}\"" }
+                val duOut = ShellRunner.run("du -sh $duArgs 2>/dev/null", ws.absolutePath, 20_000)
+                val duMap = parseDu(duOut)
 
-            val list = mutableListOf<StorageRow>()
-            dirs.forEach { (name, f) ->
-                if (f != null && f.exists()) {
-                    val (b, c) = walkSize(f)
-                    list.add(StorageRow(name, f.absolutePath, b, c, true))
+                val list = mutableListOf<StorageRow>()
+                dirs.forEach { (name, f) ->
+                    if (f != null && f.exists()) {
+                        val (b, c) = walkSize(f)
+                        list.add(StorageRow(name, f.absolutePath, b, c, true))
+                    }
                 }
-            }
-            media.forEach { f ->
-                val size = duMap[f.absolutePath]
-                list.add(StorageRow(f.name, f.absolutePath, size ?: -1L, -1, size != null))
-            }
+                media.forEach { f ->
+                    val size = duMap[f.absolutePath]
+                    list.add(StorageRow(f.name, f.absolutePath, size ?: -1L, -1, size != null))
+                }
 
-            val fs = runCatching {
-                val s = StatFs(data.absolutePath)
-                s.availableBytes to s.totalBytes
-            }.getOrNull()
+                val fs = runCatching {
+                    val s = StatFs(data.absolutePath)
+                    s.availableBytes to s.totalBytes
+                }.getOrNull()
 
-            withContext(Dispatchers.Main) {
-                busy = false
-                rows = list
-                internal = fs
-                notice = "扫描完成：${list.size} 项。"
+                withContext(Dispatchers.Main) {
+                    rows = list
+                    internal = fs
+                    notice = "扫描完成：${list.size} 项。"
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    notice = "扫描失败：${t.message ?: "未知错误"}"
+                }
+            } finally {
+                withContext(Dispatchers.Main) { busy = false }
             }
         }
     }

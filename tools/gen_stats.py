@@ -180,12 +180,16 @@ def retired_refs():
 
     hits = []
     # 用词边界而不是子串：`batch_start.get(...)` 里也含 "art.get"，子串会误报。
-    pats = [(old, re.compile(r"(?<![\w.])" + re.escape(old) + r"(?![\w])"))
-            for old in retired]
+    # 合成一条 alternation 单遍扫描，语义与逐条正则相同，避免整仓重复读 N 遍。
+    pat = None
+    if retired:
+        names = sorted(retired, key=len, reverse=True)
+        pat = re.compile(r"(?<![\w.])(?:" + "|".join(re.escape(n) for n in names)
+                         + r")(?![\w])")
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = [d for d in dirnames if d not in skip_dirs]
         for fn in filenames:
-            if not fn.endswith(exts):
+            if not fn.endswith(exts) or pat is None:
                 continue
             p = os.path.join(dirpath, fn)
             rel = os.path.relpath(p, ROOT).replace("\\", "/")
@@ -195,11 +199,10 @@ def retired_refs():
                 src = open(p, encoding="utf-8", errors="ignore").read()
             except OSError:
                 continue
-            for old, pat in pats:
-                if pat.search(src):
-                    hits.append({"file": rel, "cap": old,
-                                 "now": retired[old]})
-                    break
+            m = pat.search(src)
+            if m:
+                old = m.group(0)
+                hits.append({"file": rel, "cap": old, "now": retired[old]})
     return sorted(hits, key=lambda x: x["file"])
 
 

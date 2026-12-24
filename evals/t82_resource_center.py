@@ -44,7 +44,8 @@ r = rc.ingest("test", [
     {"url": "https://mirror.com/a", "title": "AI 模型入门",
      "summary": "从零讲注意力机制", "tags": ["AI"]},
 ])
-check(r["ok"] and r["new"] == 2 and r["merged"] == 1, "3 条入库 = 2 新 + 1 跨站合并")
+check(r["ok"] and r["new"] == 2 and r["merged"] + r["hit"] == 1,
+      "3 条入库 = 2 新 + 1 跨站合并/命中")
 check(rc.ingest("test", [{"url": "https://example.com/a?utm_source=y",
                           "title": "AI 模型入门", "summary": "从零讲注意力机制"}])["new"] == 0,
       "换 utm 再入库不会新增")
@@ -142,6 +143,109 @@ check(code == 200 and json.loads(body)["ok"], "带 token 能读信息流")
 code, body = get("/api/resources/stats", "test-token")
 check(code == 200 and json.loads(body)["resources"] >= 8, "stats 走 HTTP")
 srv.stop()
+
+print("⑦ 有界缓存：TTL / LRU / 字节上限 / pinned / 命中零写入 / 级联清理")
+import sqlite3
+import time as _time
+from hashlib import sha1
+from fleet import resource_center as RCM
+
+check(RCM.TTL_SECONDS == 7 * 86400 and RCM.MAX_ENTRIES == 600
+      and RCM.MAX_BYTES == 24 * 1024 * 1024 and RCM.SWEEP_INTERVAL_SECONDS == 600,
+      "策略常量与手机端一致：TTL 7 天 / 600 条 / 24MB / 清理节流 10 分钟")
+now = _time.time()
+entries = [
+    {"id": "old", "updated_at": now - RCM.TTL_SECONDS - 10, "accessed_at": now,
+     "bytes": 10, "pinned": True},
+    {"id": "future", "updated_at": now + RCM.CLOCK_SKEW_SECONDS + 10,
+     "accessed_at": now, "bytes": 10, "pinned": False},
+    {"id": "lru", "updated_at": now - 10, "accessed_at": now - 100,
+     "bytes": 100, "pinned": False},
+    {"id": "pin", "updated_at": now - 20, "accessed_at": now - 200,
+     "bytes": 100, "pinned": True},
+    {"id": "hot", "updated_at": now - 30, "accessed_at": now - 5,
+     "bytes": 100, "pinned": False},
+]
+check(set(RCM.evict_cache_entries(entries, now)) == {"old", "future"},
+      "TTL 按 updated_at 淘汰：访问不续命，pinned 也过期，未来时钟同样清")
+d_lru = RCM.evict_cache_entries(entries, now, max_entries=1)
+check("lru" in d_lru and "hot" in d_lru and "pin" not in d_lru,
+      "容量淘汰按 accessed_at LRU，pinned 排最后")
+hot_only = [e for e in entries if e["id"] in ("lru", "pin", "hot")]
+check(RCM.evict_cache_entries(hot_only, now, max_bytes=200) == ["lru"],
+      "字节上限淘汰 LRU 且保护 pinned")
+
+db2 = os.path.join(tmp, "cache2.db")
+rc2 = ResourceCenter(db2)
+base_item = {"url": "https://cache.example/p", "title": "缓存条目",
+             "summary": "正文", "tags": ["缓存"]}
+rc2.ingest("s1", [base_item])
+with sqlite3.connect(db2) as c:
+    c.executescript("""
+    CREATE TABLE audit(k TEXT);
+    CREATE TRIGGER tr_res AFTER INSERT ON resources BEGIN INSERT INTO audit VALUES('res'); END;
+    CREATE TRIGGER tr_res_u AFTER UPDATE ON resources BEGIN INSERT INTO audit VALUES('res_u'); END;
+    CREATE TRIGGER tr_orig AFTER INSERT ON origins BEGIN INSERT INTO audit VALUES('orig'); END;
+    CREATE TRIGGER tr_orig_u AFTER UPDATE ON origins BEGIN INSERT INTO audit VALUES('orig_u'); END;
+    CREATE TRIGGER tr_tag AFTER INSERT ON tags BEGIN INSERT INTO audit VALUES('tag'); END;
+    CREATE TRIGGER tr_src_u AFTER UPDATE ON sources BEGIN INSERT INTO audit VALUES('src_u'); END;
+    """)
+r_hit = rc2.ingest("s1", [{"url": "https://cache.example/p?utm_source=z",
+                           "title": "缓存条目", "summary": "正文", "tags": ["缓存"]}])
+with sqlite3.connect(db2) as c:
+    writes = c.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+check(r_hit["hit"] >= 1 and writes == 0, "命中 canonical_url + fingerprint 且字段完整时零写入")
+for i in range(4):
+    rc2.ingest("src%d" % i, [{"url": "https://cache.example/p", "title": "缓存条目",
+                              "summary": "正文", "id": "ext%d" % i, "blob": "x" * 900}])
+with sqlite3.connect(db2) as c:
+    raws = [r[0] for r in c.execute("SELECT raw FROM origins")]
+check(len(raws) == 3 and all(len(x) <= RCM.RAW_MAX_CHARS for x in raws),
+      "origin raw 截断到 512 字、单条最多 3 个来源")
+
+db3 = os.path.join(tmp, "cache3.db")
+rc3 = ResourceCenter(db3)
+cache_dir = os.path.join(tmp, "resource_cache")
+os.environ["FLEET_RESOURCE_CACHE_DIR"] = cache_dir
+os.makedirs(os.path.join(cache_dir, "preview_img"))
+rc3.ingest("s", [{"url": "https://c%d.example/p" % i, "title": "条目%d" % i,
+                  "summary": "内容%d" % i} for i in range(4)])
+with sqlite3.connect(db3) as c:
+    ids = [r[0] for r in c.execute("SELECT id FROM resources ORDER BY canonical_url")]
+    urls = [r[0] for r in c.execute("SELECT canonical_url FROM resources ORDER BY canonical_url")]
+    c.execute("UPDATE resources SET updated_at=?,accessed_at=?,bytes=? WHERE id=?",
+              (now - RCM.TTL_SECONDS - 60, now, 1000, ids[0]))
+    c.execute("UPDATE resources SET updated_at=?,accessed_at=?,bytes=? WHERE id=?",
+              (now - 2000, now - 1000, 20 * 1024 * 1024, ids[1]))
+    c.execute("UPDATE resources SET updated_at=?,accessed_at=?,bytes=? WHERE id=?",
+              (now - 2000, now - 900, 1024 * 1024, ids[2]))
+    c.execute("UPDATE resources SET updated_at=?,accessed_at=?,bytes=? WHERE id=?",
+              (now - 2000, now - 10, 10 * 1024 * 1024, ids[3]))
+    c.execute("INSERT INTO actions(resource_id,action,text,created_at) VALUES(?,'like','',?)",
+              (ids[0], now))
+    c.execute("INSERT INTO actions(resource_id,action,text,created_at) VALUES(?,'favorite','',?)",
+              (ids[2], now))
+    c.execute("INSERT INTO exposures(resource_id,session_id,times,clicked,last_at) "
+              "VALUES(?,'s',1,0,?)", (ids[0], now))
+    c.execute("CREATE TABLE previews(url TEXT, fetched_at REAL)")
+    c.execute("INSERT INTO previews(url,fetched_at) VALUES(?,?)", (urls[0], now))
+disk = os.path.join(cache_dir, "preview_img", sha1(urls[0].encode("utf-8")).hexdigest() + ".bin")
+with open(disk, "wb") as f:
+    f.write(b"cached")
+check(rc3.sweep(force=False) == 0, "清理节流 10 分钟：短时间内不扫全表")
+evicted = rc3.sweep(force=True)
+with sqlite3.connect(db3) as c:
+    left = {r[0] for r in c.execute("SELECT id FROM resources")}
+    tail = tuple(c.execute("SELECT COUNT(*) FROM %s WHERE %s" % (t, cond),
+                           (ids[0],)).fetchone()[0]
+                 for t, cond in (("origins", "resource_id=?"), ("tags", "resource_id=?"),
+                                 ("actions", "resource_id=?"), ("exposures", "resource_id=?")))
+    pv = c.execute("SELECT COUNT(*) FROM previews WHERE url=?", (urls[0],)).fetchone()[0]
+check(evicted >= 2 and left == {ids[2], ids[3]},
+      "TTL 先清过期 pinned；字节上限按 LRU 淘汰，pinned 靠后")
+check(tail == (0, 0, 0, 0) and pv == 0 and not os.path.exists(disk),
+      "级联清理 origins/tags/actions/exposures/previews 与磁盘缓存")
+os.environ.pop("FLEET_RESOURCE_CACHE_DIR", None)
 
 print("t82 resource_center:", "PASS" if not FAIL else "FAIL (%d 项)" % len(FAIL))
 sys.exit(1 if FAIL else 0)

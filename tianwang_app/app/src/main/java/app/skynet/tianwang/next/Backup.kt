@@ -4,9 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,9 +31,6 @@ import androidx.compose.ui.unit.sp
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * 本地备份与恢复。
@@ -93,16 +88,6 @@ object Backup {
         return obj.toString(2)
     }
 
-    /** 导出并写进应用私有目录下的 backups/，返回文件路径。 */
-    fun exportToFile(): String {
-        val text = exportToString()
-        val d = dir("backups"); d.mkdirs()
-        val name = "tw_backup_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.json"
-        val f = File(d, name)
-        atomicWrite(f, text)
-        return f.absolutePath
-    }
-
     /** 从备份字符串恢复，返回（恢复会话数, 恢复收件箱数）。覆盖式。 */
     fun importFromString(text: String): Pair<Int, Int> {
         val obj = JSONObject(text)
@@ -158,8 +143,6 @@ object Backup {
 @Composable
 fun BackupScreen() {
     val ctx = LocalContext.current
-    var exported by remember { mutableStateOf(false) }
-    var filePath by remember { mutableStateOf("") }
     var importText by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
 
@@ -173,30 +156,13 @@ fun BackupScreen() {
         Text("导出", fontSize = 14.sp, fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.primary)
         Spacer(Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = {
-                runCatching {
-                    val s = Backup.exportToString()
-                    Backup.copy(ctx, s)
-                    exported = true
-                    note = "已生成并复制到剪贴板，粘到别处保存即可"
-                }.onFailure { note = "导出失败：${it.message}" }
-            }, modifier = Modifier.weight(1f)) { Text("生成并复制") }
-            Button(onClick = {
-                runCatching {
-                    filePath = Backup.exportToFile()
-                    note = "已存到：$filePath"
-                }.onFailure { note = "保存失败：${it.message}" }
-            }, modifier = Modifier.weight(1f)) { Text("保存到文件") }
-        }
-        if (filePath.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(filePath, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .padding(8.dp))
-        }
+        Button(onClick = {
+            runCatching {
+                val s = Backup.exportToString()
+                Backup.copy(ctx, s)
+                note = "已生成并复制到剪贴板，粘到别处保存即可"
+            }.onFailure { note = "导出失败：${it.message}" }
+        }, modifier = Modifier.fillMaxWidth()) { Text("生成并复制") }
         Spacer(Modifier.height(14.dp))
         Text("导入（粘贴上面的 JSON）", fontSize = 14.sp, fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.primary)

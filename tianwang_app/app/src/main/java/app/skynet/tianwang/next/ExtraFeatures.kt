@@ -22,11 +22,11 @@ import org.json.JSONObject
 
 /**
  * 独立动作页：对照 DSH Go 里不是「列表」而是「一次动作 / 一份只读信息」的模块 ——
- * share_code(导入导出)、update_sheet、network_details_sheet、access_walk、
+ * share_code(导入导出)、update_sheet、network_details_sheet、
  * verify_page、third_party_licenses、contributors、terminal_keys。
  *
  * 每个都做成本机可操作的东西：分享码真编解码、网络详情真读 [LanProto] 地址、
- * 引导真读 [Perms] 快照、许可与贡献者是只读清单。不联网、不上传、不谎称已生效。
+ * 口令自检真比对、许可与贡献者是只读清单。不联网、不上传、不谎称已生效。
  */
 private fun exCopy(s: String) {
     val cm = App.ctx.getSystemService(ClipboardManager::class.java) ?: return
@@ -128,29 +128,6 @@ fun NetworkDetailScreen() {
     }
 }
 
-/** 无障碍引导：真读权限矩阵快照，逐条给下一步。对照 onboarding/access_walk。 */
-@Composable
-fun AccessWalkScreen() {
-    val snap = remember { runCatching { Perms.format(Perms.snapshot(App.ctx)) }
-        .getOrDefault("权限快照读取失败") }
-    LazyColumn(Modifier.fillMaxSize().padding(14.dp)) {
-        item { FeatureHeader("权限引导", "逐条看每条能力走哪条通道、现在通不通、缺什么。只读，不代点授权。"); Spacer(Modifier.height(8.dp)) }
-        item {
-            FeatureCard {
-                Text(snap, fontSize = 11.sp, lineHeight = 16.sp,
-                    color = MaterialTheme.colorScheme.onSurface)
-            }
-            Spacer(Modifier.height(10.dp))
-        }
-        item {
-            Text("对照 DSH Go 的 access_walk：引导不是一次弹窗，是让人知道「哪条没通、去哪开」。",
-                fontSize = 10.5.sp, lineHeight = 16.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(20.dp))
-        }
-    }
-}
-
 /** 验证：本机口令自检（只比长度与是否已设置，不回显）。对照 verify_page。 */
 @Composable
 fun VerifyScreen() {
@@ -184,7 +161,7 @@ fun VerifyScreen() {
 
 /** 终端快捷命令：点一下把常用命令塞进终端输入（写 KB，终端页可读取）。对照 terminal_keys。 */
 @Composable
-fun TerminalKeysScreen() {
+fun TerminalKeysScreen(onOpen: (String) -> Unit = {}) {
     var tick by remember { mutableStateOf(0) }
     val custom = remember(tick) { kbList("term_keys") }
     var label by remember { mutableStateOf("") }
@@ -202,7 +179,10 @@ fun TerminalKeysScreen() {
         item { FeatureSection("内置") }
         presets.forEach { (label0, cmd) ->
             item {
-                FeatureCard(onClick = { KB.setStr("term_prefill", cmd) }) {
+                FeatureCard(onClick = {
+                    KB.setStr("term_prefill", cmd)
+                    onOpen("TERMINAL")
+                }) {
                     Text(label0, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurface)
                     Text(cmd, fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -228,7 +208,10 @@ fun TerminalKeysScreen() {
         }
         custom.forEach { r ->
             item {
-                FeatureCard(onClick = { KB.setStr("term_prefill", r["cmd"].orEmpty()) }) {
+                FeatureCard(onClick = {
+                    KB.setStr("term_prefill", r["cmd"].orEmpty())
+                    onOpen("TERMINAL")
+                }) {
                     Text(r["label"].orEmpty(), fontSize = 12.sp)
                     Text(r["cmd"].orEmpty(), fontSize = 10.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)

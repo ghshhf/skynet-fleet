@@ -183,36 +183,39 @@ fun ForumComposerScreen() {
     }
 }
 
-/** 设置全局搜索：把所有开关项与集合模块名聚成一个可搜清单。对照 settings_search_page。 */
+/** 设置全局搜索：把所有开关项与集合模块名聚成一个可搜、可直达的清单。 */
 @Composable
-fun SettingsSearchScreen() {
+fun SettingsSearchScreen(onOpen: (String) -> Unit) {
     var query by remember { mutableStateOf("") }
     val entries = remember {
         buildList {
-            SettingGroups.interfacePage.forEach { add("界面与交互" to it.label) }
-            SettingGroups.privacyPage.forEach { add("隐私与分享" to it.label) }
-            SettingGroups.notifyPage.forEach { add("通知设置" to it.label) }
-            SettingGroups.voicePage.forEach { add("语音设置" to it.label) }
-            SettingGroups.mediaPage.forEach { add("媒体设置" to it.label) }
-            SettingGroups.performancePage.forEach { add("性能" to it.label) }
-            SettingGroups.replyPrefs.forEach { add("回复偏好" to it.label) }
-            SettingGroups.safeMode.forEach { add("安全附加" to it.label) }
-            SettingGroups.webMode.forEach { add("网页模式" to it.label) }
-            Collections.all.forEach { add("能力模块" to it.title) }
+            fun addGroup(page: String, overlay: String, items: List<ToggleSpec>) {
+                items.forEach { add(Triple(page, it.label, overlay)) }
+            }
+            addGroup("界面与交互", "SET_INTERFACE", SettingGroups.interfacePage)
+            addGroup("隐私与分享", "SET_PRIVACY", SettingGroups.privacyPage)
+            addGroup("通知设置", "SET_NOTIFY", SettingGroups.notifyPage)
+            addGroup("媒体设置", "SET_MEDIA", SettingGroups.mediaPage)
+            addGroup("性能", "SET_PERF", SettingGroups.performancePage)
+            addGroup("回复偏好", "SET_REPLY", SettingGroups.replyPrefs)
+            addGroup("安全附加", "SET_SAFE", SettingGroups.safeMode)
+            addGroup("网页模式", "SET_WEB", SettingGroups.webMode)
+            add(Triple("语言", "界面语言", "LANG"))
+            Collections.all.forEach { add(Triple("能力模块", it.title, it.key.uppercase())) }
         }
     }
     val shown = entries.filter { query.isBlank() || it.first.contains(query, true) || it.second.contains(query, true) }
     LazyColumn(Modifier.fillMaxSize().padding(14.dp)) {
-        item { FeatureHeader("设置搜索", "一次搜遍全部开关与模块名。对照 DSH Go 的 settings_search_page：设置多了要能搜。"); Spacer(Modifier.height(8.dp)) }
+        item { FeatureHeader("设置搜索", "一次搜遍全部开关与模块名，点结果直接进对应页。"); Spacer(Modifier.height(8.dp)) }
         item {
             FeatureCard { FeatureField(query, { query = it }, "输入关键词")
                 Text("${shown.size} / ${entries.size} 项", fontSize = 10.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant) }
             Spacer(Modifier.height(8.dp))
         }
-        shown.forEach { (group, label) ->
+        shown.forEach { (group, label, target) ->
             item {
-                FeatureCard { FeatureKV(group, label) }
+                FeatureCard(onClick = { onOpen(target) }) { FeatureKV(group, label) }
                 Spacer(Modifier.height(5.dp))
             }
         }

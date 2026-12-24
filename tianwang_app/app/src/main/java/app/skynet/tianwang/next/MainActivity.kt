@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Explore
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -102,12 +104,6 @@ class MainActivity : ComponentActivity() {
         runCatching { DebugBridge.ensureToken(this) }
         // 手机端爬虫后台常驻：每 30 分钟自动抓一轮全球资源，不靠用户下拉刷新。
         runCatching { CrawlScheduler.ensure(this) }
-        // 电脑上已有凭据按「端点列表」格式一次性交给手机：只落本机，接完即删源件，日志不写内容。
-        // 之后加端点在设置页手动完成，不再需要改代码或重装。
-        val dropped = LlmConfig.importDropped(applicationContext)
-        if (dropped > 0) {
-            Log.i("TianwangLlm", "已导入 $dropped 条本机大模型端点")
-        }
         // 上次若开着「手机入网」，进程重启后自己接回中继；不要求用户每次手动重连。
         if (Prefs.mcpEnabled && Prefs.mcpConfigured()) PhoneLinkService.start(this)
         if (Prefs.ddnsEnabled) PhoneLinkService.start(this)
@@ -249,15 +245,14 @@ private enum class Tab(val label: String) {
  * 只有少数几个，其余是给 AI / 脚本调的。分开标注之后：界面只强调人用的，
  * 剩下的写成「AI 用」，不占人的注意力，但也不删。
  */
-enum class OverlayUse(val label: String, val hint: String) {
-    HUMAN("人用", "人日常真的会点的"),
-    BOTH("人 / AI", "两边都会用的"),
-    AI("AI 用", "由 AI 或脚本调，人不必手点"),
+enum class OverlayUse(val label: String) {
+    HUMAN("人用"),
+    BOTH("人 / AI"),
+    AI("AI 用"),
 }
 
 internal enum class Overlay(val title: String, val sub: String, val use: OverlayUse = OverlayUse.BOTH) {
     MODELS("模型与网关", "本地 GGUF + 云端网关"),
-    TASKS("任务进度", "项目整体进度"),
     FLEET("编队节点", "我在编队里的位置"),
     FAVORITES("我的收藏", "收藏过的资源卡片"),
     LIKED("我赞过的", "点过赞的资源卡片"),
@@ -266,6 +261,7 @@ internal enum class Overlay(val title: String, val sub: String, val use: Overlay
     DEVICE("设备与权限", "无障碍 / 通知 / 手机入网"),
     ABOUT("关于与版本", "版本与后端信息"),
     IMAGE("本机出图", "手机自己跑 diffusion · 提示词出片"),
+    VIDEO("本机出视频", "手机自己跑稀疏关键帧 · 运镜合成 mp4"),
     ONBOARD("首次引导", "再看一遍这台手机的能力就绪清单"),
     SAFE("安全模式", "一键停止全部远控"),
     DIAG("诊断与导出", "脱敏状态包 · 可复制可分享"),
@@ -279,7 +275,6 @@ internal enum class Overlay(val title: String, val sub: String, val use: Overlay
     BACKUP("备份与恢复", "本地数据打包带走"),
     EVENTS("事件中心", "本机动作审计"),
     PEERS("双机互联", "局域网直连 + 集群名册"),
-    NOTIFS("通知中心", "最近通知 · 自我监控"),
     REMOTE("远程控制台", "局域网直连控制对端"),
 
     // ---- 对照 DSH Go 成批补齐的产品模块（详见 FeatureHub）----
@@ -312,7 +307,6 @@ internal enum class Overlay(val title: String, val sub: String, val use: Overlay
     SET_INTERFACE("界面与交互", "流式 / 代码块 / 过程折叠"),
     SET_PRIVACY("隐私与分享", "统计 / 打码 / 读取权限"),
     SET_NOTIFY("通知设置", "完成 / 确认 / 失败提醒"),
-    SET_VOICE("语音设置", "输入 / 朗读 / 本地优先"),
     SET_MEDIA("媒体设置", "预览 / 保存 / 压缩"),
     SET_PERF("性能", "低占用 / 预取 / GPU 回退"),
     SET_REPLY("回复偏好", "思考 / 语言 / 引用"),
@@ -331,7 +325,6 @@ internal enum class Overlay(val title: String, val sub: String, val use: Overlay
     COL_RUNS("运行记录", "长跑输入与结果"),
     SHARECODE("分享码", "配置编解码"),
     NETDETAIL("网络详情", "地址 / 直连 / DDNS"),
-    ACCESSWALK("权限引导", "通道与缺权明细"),
     VERIFY("验证", "口令自检"),
     TERMKEYS("终端快捷命令", "常用命令一键填"),
     CREDITS("许可与致谢", "开源组件清单"),
@@ -357,7 +350,7 @@ internal enum class Overlay(val title: String, val sub: String, val use: Overlay
 
     // ---- 第五批：IDE 层（编辑器 / 终端 / 工具链 / 脚手架）----
     CODEEDITOR("代码编辑器", "行号着色 · 查找替换 · 多文件"),
-    SETERMINAL("会话终端", "命令历史 · 快捷命令 · 连续会话"),
+    SETERMINAL("IDE 会话终端", "连续命令 · 历史回溯 · 快捷条"),
     TOOLCHAIN("工具链自检", "逐条查可用命令 · apk 安装"),
     SCAFFOLD("项目脚手架", "一键生成一组真文件"),
 
@@ -414,6 +407,7 @@ private fun App() {
     val launchIntent = (androidx.compose.ui.platform.LocalContext.current
         as? android.app.Activity)?.intent
     val launchImage = launchIntent?.getStringExtra("tw_page") == "image"
+    val launchVideo = launchIntent?.getStringExtra("tw_page") == "video"
     val launchSelftest = launchIntent?.getBooleanExtra("tw_selftest", false) == true
     val launchPrompt = launchIntent?.getStringExtra("tw_prompt") ?: ""
     // 验收用：启动即展开左侧抽屉，便于在不模拟点击的机器上直接截图核对历史布局。
@@ -424,6 +418,7 @@ private fun App() {
         mutableStateOf<Overlay?>(
             when {
                 launchImage -> Overlay.IMAGE
+                launchVideo -> Overlay.VIDEO
                 launchInbox -> Overlay.INBOX
                 else -> null
             }
@@ -603,56 +598,70 @@ private fun App() {
         msgs.add(ChatMsg(id = replyId, role = ChatMsg.Role.ASSISTANT, streaming = true))
         busy = true
         if (model.kind == BackendKind.LOCAL) {
+            // 本地推理与 LocalAsk / LocalGoal / DebugBridge 共用同一份 llama.cpp 句柄，
+            // 先过 ModelGate 互斥闸，避免两路生成抢同一个 KV。
+            if (!ModelGate.enter()) {
+                update(msgs, replyId) {
+                    it.copy(failed = "本机模型正忙（本地问答/目标或远控正在推理），等它结束再发", streaming = false)
+                }
+                busy = false
+                persist()
+                return
+            }
             // 真本地链路：llama.cpp 已编进 app（libfleet_llama.so），推理全程不出手机。
             scope.launch {
-                val started = System.currentTimeMillis()
-                val history = msgs.filter { it.id != replyId }   // 含刚发的 user 消息
-                val steps = mutableStateListOf<ToolCall>()
-                // 通道在线才给本地模型工具协议：没通道时它只会拿到一串「没开」，
-                // 白白烧 token，还会把回答带偏。
-                val run = if (model.tools && PhoneSelf.connected()) {
-                    LocalAgent.run(
-                        profile = model,
-                        history = history,
-                        tools = PhoneMcp.toolList(),
-                        allowActions = SafeMode.allowsActions(),
-                        execute = { n, a -> PhoneMcp.executeTool(n, a) },
-                        onDelta = { d ->
-                            update(msgs, replyId) { it.copy(text = it.text + d) }
-                        },
-                        onTool = { tc ->
-                            val i = steps.indexOfFirst { it.id == tc.id }
-                            if (i >= 0) steps[i] = tc else steps.add(tc)
-                            update(msgs, replyId) { it.copy(tools = steps.toList()) }
-                        },
-                    )
-                } else {
-                    LocalBackend.chat(model, history, onDelta = { d ->
-                        update(msgs, replyId) { it.copy(text = it.text + d) }
-                    })
-                }
-                run.onSuccess { full ->
-                    val st = LlamaNative.lastStats()
-                    val cost = System.currentTimeMillis() - started
-                    // 念的是"最终落下那句"：full 为空时答案是流式期间攒的 text
-                    val said = full.ifEmpty { msgs.firstOrNull { it.id == replyId }?.text ?: "" }
-                    update(msgs, replyId) {
-                        it.copy(
-                            text = full.ifEmpty { it.text },
-                            streaming = false,
-                            // 速度不靠感觉：首字 / 总耗时 / tok-s 全部实测
-                            stats = st ?: GenStats(-1, cost, 0),
+                try {
+                    val started = System.currentTimeMillis()
+                    val history = msgs.filter { it.id != replyId }   // 含刚发的 user 消息
+                    val steps = mutableStateListOf<ToolCall>()
+                    // 通道在线才给本地模型工具协议：没通道时它只会拿到一串「没开」，
+                    // 白白烧 token，还会把回答带偏。
+                    val run = if (model.tools && PhoneSelf.connected()) {
+                        LocalAgent.run(
+                            profile = model,
+                            history = history,
+                            tools = PhoneMcp.toolList(),
+                            allowActions = SafeMode.allowsActions(),
+                            execute = { n, a -> PhoneMcp.executeTool(n, a) },
+                            onDelta = { d ->
+                                update(msgs, replyId) { it.copy(text = it.text + d) }
+                            },
+                            onTool = { tc ->
+                                val i = steps.indexOfFirst { it.id == tc.id }
+                                if (i >= 0) steps[i] = tc else steps.add(tc)
+                                update(msgs, replyId) { it.copy(tools = steps.toList()) }
+                            },
                         )
+                    } else {
+                        LocalBackend.chat(model, history, onDelta = { d ->
+                            update(msgs, replyId) { it.copy(text = it.text + d) }
+                        })
                     }
-                    busy = false
-                    persist()
-                    Speech.speak(said)
-                }.onFailure { e ->
-                    update(msgs, replyId) {
-                        it.copy(failed = e.message ?: "本地推理失败", streaming = false)
+                    run.onSuccess { full ->
+                        val st = LlamaNative.lastStats()
+                        val cost = System.currentTimeMillis() - started
+                        // 念的是"最终落下那句"：full 为空时答案是流式期间攒的 text
+                        val said = full.ifEmpty { msgs.firstOrNull { it.id == replyId }?.text ?: "" }
+                        update(msgs, replyId) {
+                            it.copy(
+                                text = full.ifEmpty { it.text },
+                                streaming = false,
+                                // 速度不靠感觉：首字 / 总耗时 / tok-s 全部实测
+                                stats = st ?: GenStats(-1, cost, 0),
+                            )
+                        }
+                        busy = false
+                        persist()
+                        Speech.speak(said)
+                    }.onFailure { e ->
+                        update(msgs, replyId) {
+                            it.copy(failed = e.message ?: "本地推理失败", streaming = false)
+                        }
+                        busy = false
+                        persist()
                     }
-                    busy = false
-                    persist()
+                } finally {
+                    ModelGate.exit()
                 }
             }
         }
@@ -716,7 +725,7 @@ private fun App() {
             // 既没把密钥交给手机、也没登记可选节点：说清楚缺的是哪一样
             update(msgs, replyId) {
                 it.copy(
-                    failed = "去「设置」把大模型 API 密钥交给手机；或登记可选的局域网节点",
+                    failed = "去「工具箱→大模型端点」把大模型 API 密钥交给手机；或登记可选的局域网节点",
                     streaming = false,
                 )
             }
@@ -892,6 +901,7 @@ private fun App() {
                     onOpenDevice = { overlay = Overlay.DEVICE },
                     onOpenAbout = { overlay = Overlay.ABOUT },
                     onOpenImage = { overlay = Overlay.IMAGE },
+                    onOpenVideo = { overlay = Overlay.VIDEO },
                     speakOn = speakOn,
                     onToggleSpeak = { speakOn = Speech.toggle() },
                 )
@@ -916,7 +926,6 @@ private fun App() {
                         models.addAll(local)
                         models.addAll(cloud)
                     })
-                Overlay.TASKS -> TasksScreen()
                 Overlay.FLEET -> FleetScreen()
                 Overlay.SETTINGS -> SettingsScreen()
                 Overlay.DEVICE -> PhoneSelfPane()
@@ -928,6 +937,7 @@ private fun App() {
                     autoSelftest = launchSelftest,
                     autoPrompt = launchPrompt,
                 )
+                Overlay.VIDEO -> VideoScreen(autoPrompt = launchPrompt)
                 Overlay.ONBOARD -> OnboardingScreen(onDone = { overlay = null })
                 Overlay.SAFE -> SafeModeScreen()
                 Overlay.DIAG -> DiagnosticsScreen()
@@ -947,8 +957,7 @@ private fun App() {
                 Overlay.BACKUP -> BackupScreen()
                 Overlay.EVENTS -> EventCenterScreen()
                 Overlay.PEERS -> PeersScreen()
-                Overlay.NOTIFS -> NotificationsScreen()
-                Overlay.REMOTE -> RemoteConsoleScreen(onBack = { overlay = null })
+                Overlay.REMOTE -> RemoteConsoleScreen()
                 // 成批补齐的模块集中在一个路由里，避免 MainActivity 里再铺 35 个分支。
                 // 传枚举名字符串：路由文件只按名字 when 分发，不引用枚举类型本身。
                 else -> FeatureOverlayRoute(ov?.name.orEmpty()) { key ->
@@ -1154,11 +1163,12 @@ private fun AppDrawer(
                 DrawerGroup("从底栏收进来")
             }
             item { DrawerItem(Icons.Filled.Memory, "模型与网关", "本地 GGUF / 云侧") { onOpen(Overlay.MODELS) } }
-            item { DrawerItem(Icons.Filled.Assignment, "任务进度", "项目整体进度") { onOpen(Overlay.TASKS) } }
             item { DrawerItem(Icons.Filled.Devices, "编队节点", "我在编队里的位置") { onOpen(Overlay.FLEET) } }
+            item { DrawerGroup("创作") }
+            item { DrawerItem(Icons.Filled.Brush, "本机出图", "提示词 → 本机出片") { onOpen(Overlay.IMAGE) } }
+            item { DrawerItem(Icons.Filled.Movie, "本机出视频", "关键帧 + 运镜 → 本机 mp4") { onOpen(Overlay.VIDEO) } }
             item { DrawerGroup("设备") }
             item { DrawerItem(Icons.Filled.PhoneAndroid, "设备与权限", "授权与入网") { onOpen(Overlay.DEVICE) } }
-            item { DrawerItem(Icons.Filled.Notifications, "通知中心", "最近通知 · 自我监控") { onOpen(Overlay.NOTIFS) } }
             item { DrawerGroup("安全与数据") }
             item { DrawerItem(Icons.Filled.Security, "安全模式", "一键停掉全部远控") { onOpen(Overlay.SAFE) } }
             item { DrawerItem(Icons.Filled.Assignment, "诊断与导出", "脱敏状态包") { onOpen(Overlay.DIAG) } }
@@ -1172,21 +1182,10 @@ private fun AppDrawer(
             item { DrawerItem(Icons.Filled.Search, "全局搜索", "会话/资源/工具") { onOpen(Overlay.SEARCH) } }
             item { DrawerItem(Icons.Filled.Settings, "备份与恢复", "本地数据打包带走") { onOpen(Overlay.BACKUP) } }
             item { DrawerItem(Icons.Filled.Assignment, "事件中心", "本机动作审计") { onOpen(Overlay.EVENTS) } }
-            item { DrawerGroup("代码与运行时（手机自己跑）") }
-            item { DrawerItem(Icons.Filled.Build, "代码工作台", "写代码 · 跑脚本 · 看输出") { onOpen(Overlay.WORKBENCH) } }
-            item { DrawerItem(Icons.Filled.Build, "小应用工坊", "手机里编写并运行小应用") { onOpen(Overlay.MINIAPP) } }
-            item { DrawerItem(Icons.Filled.Assignment, "自主任务", "自己跑完一组动作 + 轨迹") { onOpen(Overlay.TASKAGENT) } }
-            item { DrawerItem(Icons.Filled.Settings, "Linux 运行时", "Alpine 用户态 / PRoot 状态") { onOpen(Overlay.RUNTIME) } }
-            item { DrawerItem(Icons.Filled.Build, "代码编辑器", "行号着色 / 查找替换") { onOpen(Overlay.CODEEDITOR) } }
-            item { DrawerItem(Icons.Filled.Build, "会话终端", "连续命令 + 历史") { onOpen(Overlay.SETERMINAL) } }
-            item { DrawerItem(Icons.Filled.Assignment, "工具链 / 脚手架", "环境自检 · 一键建项目") { onOpen(Overlay.TOOLCHAIN) } }
-            item { DrawerGroup("能力工作台（对照 DSH Go 补齐）") }
-            item { DrawerItem(Icons.Filled.Explore, "全部新模块", "${FeatureHub.count} 个 · 按板块索引") { onOpen(Overlay.HUB) } }
-            item { DrawerItem(Icons.Filled.Person, "桌宠", "形象 / 台词 / 悬浮") { onOpen(Overlay.PETS) } }
+            item { DrawerGroup("能力工作台") }
+            // 代码、桌宠、集合等二级模块统一从工作台索引，避免抽屉与工作台重复铺入口。
+            item { DrawerItem(Icons.Filled.Explore, "全部模块", "${FeatureHub.count} 个 · 按板块索引") { onOpen(Overlay.HUB) } }
             item { DrawerItem(Icons.Filled.Build, "终端", "手机 shell 命令") { onOpen(Overlay.TERMINAL) } }
-            item { DrawerItem(Icons.Filled.Devices, "Bot / 团队 / 插件", "智能体与协作") { onOpen(Overlay.COL_BOTS) } }
-            item { DrawerItem(Icons.Filled.Person, "酒馆 · 角色", "角色卡 / 世界书") { onOpen(Overlay.COL_CHARACTERS) } }
-            item { DrawerItem(Icons.Filled.Assignment, "日程 / 作业", "任务登记") { onOpen(Overlay.COL_SCHEDULES) } }
             item { DrawerGroup("对等网络") }
             item { DrawerItem(Icons.Filled.PhoneAndroid, "双机互联", "直连服务 + 集群名册") { onOpen(Overlay.PEERS) } }
             item { DrawerItem(Icons.Filled.Devices, "远程控制台", "直连控制手机/电脑") { onOpen(Overlay.REMOTE) } }

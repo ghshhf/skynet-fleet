@@ -38,9 +38,6 @@ OP_EXEC = "exec"              # node + cmd
 OP_PUSH = "push"              # node + path + data(b64)
 OP_PULL = "pull"              # node + path
 
-# ---- L1 能力注册表 ----
-CAPABILITIES = "capabilities" # node -> commander: 上报/更新能力列表
-
 # ---- L2 离线队列（Phase 4 体验）----
 QUEUE = "queue"              # commander -> node（上线重放）: {cmds:[{id, cmd}]}
 
@@ -49,14 +46,6 @@ CTX_PUT = "ctx_put"
 CTX_PUT_RESULT = "ctx_put_result"
 CTX_GET = "ctx_get"
 CTX_GET_RESULT = "ctx_get_result"
-CTX_SEARCH = "ctx_search"
-CTX_SEARCH_RESULT = "ctx_search_result"
-CTX_DEL = "ctx_del"
-CTX_DEL_RESULT = "ctx_del_result"
-
-# ---- 配对设备一次性令牌（卸载闸门 ②）----
-TOKEN_REQUEST = "token_req"   # node/install -> commander: {purpose, node}
-TOKEN_RESULT = "token_res"    # commander -> 请求方: {token}（也经手机下发）
 
 # ---- 共享算力（§九 dev_pick 路由选「谁能干」；§五 电脑=她的手跑重活）----
 COMPUTE = "compute"           # commander -> node: {id, prompt, model?}
@@ -86,14 +75,6 @@ VIDEO_STORY_RESULT = "video_story_result"  # node -> commander: {id, ok, path?, 
 CAP_REQ = "cap_req"           # node(她) -> commander: {cap, reason}
 CAP_GRANT = "cap_grant"       # commander -> node(她): {cap, session_min, token}
 CAP_DENY = "cap_deny"         # commander -> node(她): {cap, reason}
-
-# ---- 账号与分权（主号/分号，见 accounts.py）----
-LOGIN = "login"               # client -> commander: {user, password}
-LOGIN_RESULT = "login_res"    # commander -> client: {ok, token, role, exp, err}
-GRANT_MAKE = "grant_make"     # owner -> commander: {target, kind}
-GRANT_RESULT = "grant_res"    # commander -> owner: {code, uri, exp, err}
-GRANT_REDEEM = "grant_redeem"  # client -> commander: {code | uri}
-GRANT_REDEEM_RESULT = "grant_redeem_res"  # commander -> client: {ok, target, role, err}
 
 HEADER = 4  # 长度前缀字节数
 

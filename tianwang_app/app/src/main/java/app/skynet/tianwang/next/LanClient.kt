@@ -2,7 +2,6 @@ package app.skynet.tianwang.next
 
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -45,15 +44,20 @@ object LanClient {
         val started = System.nanoTime()
         var outText = ""
         val r = withSocket(target, token, timeoutMs) { input, output, _ ->
-            writeLine(output, request)
-            val line = readLine(input) ?: throw IllegalStateException("对端没回包（连接被关）")
+            LanProto.writeLine(output, request)
+            val line = LanProto.readLine(input, LanProto.MAX_REPLY_LINE + 64 * 1024)
+                ?: throw IllegalStateException("对端没回包（连接被关）")
             outText = line
             Unit
         }
         val ms = (System.nanoTime() - started) / 1_000_000
         if (!r.ok) return Reply(false, "", r.err, ms, r.via)
-        if (outText.length > 8 * 1024 * 1024) {
-            return Reply(true, outText.take(8 * 1024 * 1024) + "\n…（回包超过 8MB，已截断）", "", ms, r.via)
+        if (outText.length > LanProto.MAX_REPLY_LINE) {
+            return Reply(
+                true,
+                outText.take(LanProto.MAX_REPLY_LINE) + "\n…（回包超过 8MB，已截断）",
+                "", ms, r.via,
+            )
         }
         return Reply(true, outText, "", ms, r.via)
     }
@@ -87,17 +91,17 @@ object LanClient {
                 .put("bytes", n)
                 .put("dir", if (down) "down" else "up")
                 .toString()
-            writeLine(output, head)
+            LanProto.writeLine(output, head)
             val started = System.nanoTime()
             val buf = ByteArray(64 * 1024)
             if (down) {
-                val ack = readLine(input) ?: throw IllegalStateException("对端没回测速头")
+                val ack = LanProto.readLine(input) ?: throw IllegalStateException("对端没回测速头")
                 val ackJson = JSONObject(ack)
                 if (ackJson.optString("lan") == "error") throw IllegalStateException(ackJson.optString("err"))
                 var left = n
                 while (left > 0) {
                     val got = input.read(buf, 0, minOf(left, buf.size))
-                    if (got < 0) break
+                    if (got < 0) throw IllegalStateException("测速下行中断：对端提前关闭，未传完 $n 字节")
                     left -= got
                 }
             } else {
@@ -110,10 +114,12 @@ object LanClient {
                 output.flush()
             }
             val ms = (System.nanoTime() - started) / 1_000_000.0
-            val tail = readLine(input) ?: ""
-            reported = if (tail.isNotBlank()) {
-                runCatching { JSONObject(tail).optString("human") }.getOrDefault("")
-            } else ""
+            val tail = LanProto.readLine(input) ?: throw IllegalStateException("对端没回测速回执")
+            val tailJson = runCatching { JSONObject(tail) }.getOrNull()
+            if (tailJson?.optBoolean("ok", true) == false) {
+                throw IllegalStateException(tailJson.optString("err", "对端测速未完成"))
+            }
+            reported = tailJson?.optString("human").orEmpty()
             if (reported.isBlank()) reported = LanProto.speedLine(n, ms)
         }
         return if (r.ok) Speed(true, reported, "", r.via) else Speed(false, "", r.err, r.via)
@@ -155,11 +161,11 @@ object LanClient {
             val input = BufferedInputStream(s.getInputStream(), 64 * 1024)
             val output = BufferedOutputStream(s.getOutputStream(), 64 * 1024)
 
-            writeLine(output, JSONObject()
+            LanProto.writeLine(output, JSONObject()
                 .put("lan", "hello")
                 .put("token", token)
                 .toString())
-            val hello = readLine(input) ?: throw IllegalStateException("对端没回 hello")
+            val hello = LanProto.readLine(input) ?: throw IllegalStateException("对端没回 hello")
             val helloJson = JSONObject(hello)
             if (helloJson.optString("lan") != "ok") {
                 throw IllegalStateException(helloJson.optString("err", "对端拒绝连接"))
@@ -189,22 +195,5 @@ object LanClient {
         } finally {
             runCatching { socket?.close() }
         }
-    }
-
-    private fun readLine(input: InputStream): String? {
-        val buf = ByteArrayOutputStream(256)
-        while (true) {
-            val b = input.read()
-            if (b < 0) return if (buf.size() == 0) null else buf.toString("UTF-8")
-            if (b == '\n'.code) return buf.toString("UTF-8")
-            if (buf.size() >= LanProto.MAX_LINE) throw IllegalStateException("对端回包超过 256KB")
-            buf.write(b)
-        }
-    }
-
-    private fun writeLine(output: OutputStream, line: String) {
-        output.write(line.toByteArray(Charsets.UTF_8))
-        output.write('\n'.code)
-        output.flush()
     }
 }

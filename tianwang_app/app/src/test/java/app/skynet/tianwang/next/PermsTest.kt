@@ -74,10 +74,9 @@ class PermsTest {
     }
 
     @Test
-    fun notificationAndClipboardAreIndependentOfAccessibility() {
+    fun notificationFollowsGrantIndependentOfAccessibility() {
         val env = PermEnv(notificationGranted = true)
         assertEquals(PermState.READY, row(env, "notif.read").state)
-        assertEquals(PermState.READY, row(env, "clipboard").state)
 
         val off = PermEnv()
         assertEquals(PermState.NEEDS_GRANT, row(off, "notif.read").state)
@@ -98,12 +97,6 @@ class PermsTest {
         assertEquals(PermState.READY, row(owner, "device.restrict").state)
         assertEquals(PermState.READY, row(owner, "device.reboot").state)
         assertTrue(row(owner, "device.reboot").next.contains("self.owner.reboot"))
-    }
-
-    @Test
-    fun rootFollowsHint() {
-        assertEquals(PermState.NEEDS_ROOT, row(PermEnv(), "root").state)
-        assertEquals(PermState.READY, row(PermEnv(rootAvailable = true), "root").state)
     }
 
     @Test

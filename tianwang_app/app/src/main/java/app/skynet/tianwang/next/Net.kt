@@ -178,42 +178,6 @@ object Net {
         } finally { c.disconnect() }
     }
 
-    suspend fun getCaps(): Map<String, List<Capability>> = withContext(Dispatchers.IO) {
-        val c = auth(Api.endpoint(loadConfig().url, "/api/caps"))
-        try {
-            if (c.responseCode != 200) return@withContext emptyMap()
-            val root = JSONObject(c.readBody())
-            val groups = mutableMapOf<String, List<Capability>>()
-            root.optJSONObject("groups")?.let { g ->
-                val caps = root.optJSONArray("caps")?.toCapabilities() ?: emptyList()
-                for (k in g.keys()) {
-                    val names = g.optJSONArray(k) ?: JSONArray()
-                    val list = mutableListOf<Capability>()
-                    for (i in 0 until names.length()) {
-                        val n = names.optString(i)
-                        caps.firstOrNull { it.name == n }?.let { list.add(it) }
-                    }
-                    groups[k] = list
-                }
-            }
-            groups
-        } finally { c.disconnect() }
-    }
-
-    suspend fun execTool(name: String, args: Map<String, Any>): ToolResult =
-        withContext(Dispatchers.IO) {
-            val c = auth(Api.endpoint(loadConfig().url, "/api/tool/exec"))
-            c.requestMethod = "POST"
-            c.setRequestProperty("Content-Type", "application/json")
-            c.doOutput = true
-            c.outputStream.write(JSONObject().put("name", name).put("args", JSONObject(args)).toString().encodeToByteArray())
-            try {
-                if (c.responseCode != 200) return@withContext ToolResult(false, err = "HTTP ${c.responseCode}")
-                val r = JSONObject(c.readBody())
-                ToolResult(r.optBoolean("ok", false), r.optString("data", "").ifEmpty { r.optString("text", "") }, r.optString("err", ""))
-            } finally { c.disconnect() }
-        }
-
     /**
      * 编队节点快照。数据全部来自云侧 /api/nodes —— 本机信息、注册表成员、
      * 控制面是否可用。拉不到就返回空并带上原因，绝不塞占位节点糊弄界面。
@@ -269,26 +233,6 @@ object Net {
         }
     }
 
-    suspend fun getTasks(): TaskBoard = withContext(Dispatchers.IO) {
-        val c = auth(Api.endpoint(loadConfig().url, "/api/tasks"))
-        try {
-            if (c.responseCode != 200) return@withContext TaskBoard()
-            val root = JSONObject(c.readBody())
-            val phases = mutableListOf<Phase>()
-            root.optJSONArray("phases")?.let { a ->
-                for (i in 0 until a.length()) {
-                    val p = a.optJSONObject(i) ?: continue
-                    phases.add(Phase(p.optString("id"), p.optString("name"), p.optBoolean("done")))
-                }
-            }
-            val commits = mutableListOf<String>()
-            root.optJSONArray("recent_commits")?.let { a ->
-                for (i in 0 until a.length()) commits.add(a.optString(i))
-            }
-            TaskBoard(phases, commits, root.optString("branch"))
-        } finally { c.disconnect() }
-    }
-
     /** 对话：POST /api/agent，逐事件回调。手机端因此接到真实工具卡 + 回答。 */
     suspend fun streamAgent(
         question: String,
@@ -313,20 +257,28 @@ object Net {
                 return@withContext
             }
             val parser = SseParser()
+            var stopped = false
             c.inputStream.bufferedReader().useLines { lines ->
                 for (line in lines) {
-                    parser.feed(line)?.let { dispatch(it.event, it.data, steps, onStep, onAnswer) }
+                    if (stopped) break
+                    parser.feed(line)?.let { e ->
+                        if (dispatch(e.event, e.data, steps, onStep, onAnswer, onError)) stopped = true
+                    }
                 }
             }
-            parser.flush()?.let { dispatch(it.event, it.data, steps, onStep, onAnswer) }
+            if (!stopped) {
+                parser.flush()?.let { dispatch(it.event, it.data, steps, onStep, onAnswer, onError) }
+            }
         } catch (e: Exception) {
             onError(e.message ?: e.javaClass.simpleName)
         } finally { c.disconnect() }
     }
 
-    private fun dispatch(event: String, data: String, steps: MutableList<ToolCall>,
-                         onStep: (ToolCall) -> Unit, onAnswer: (String, List<ToolCall>) -> Unit) {
-        val j = runCatching { JSONObject(data) }.getOrNull() ?: return
+    /** 返回 true 表示收到 error 终态，调用方应立刻终止 SSE 读取。 */
+    fun dispatch(event: String, data: String, steps: MutableList<ToolCall>,
+                 onStep: (ToolCall) -> Unit, onAnswer: (String, List<ToolCall>) -> Unit,
+                 onError: (String) -> Unit): Boolean {
+        val j = runCatching { JSONObject(data) }.getOrNull() ?: return false
         when (event) {
             "step" -> {
                 val cap = j.optString("cap")
@@ -347,10 +299,19 @@ object Net {
                 }
             }
             "status" -> { /* 轮次/总结状态，UI 暂不需要逐条 */ }
+            "meta" -> { /* 服务端回显 question，UI 不需要逐条 */ }
+            "error" -> {
+                // agent_server.py 的 __error__ 分支发 {"err": "..."}；不处理会让对话页永久卡「生成中」
+                val msg = j.optString("err").ifBlank { j.optString("error", "") }
+                    .ifBlank { "云端报错（服务端未给原因）" }
+                onError(msg)
+                return true
+            }
             "answer" -> {
                 onAnswer(j.optString("answer", ""), steps.toList())
             }
         }
+        return false
     }
 
     private fun HttpURLConnection.readBody(): String =
@@ -367,34 +328,11 @@ fun JSONArray.toGateways(): List<Gateway> {
         out.add(Gateway(
             id = p.optString("id"),
             status = if (p.optBoolean("alive")) "活" else "死",
-            endpoint = p.optString("base").replace("http://", "").replace("https://", ""),
+            // 保留完整协议头：https 网关不能强拼成 http（见 ModelCatalog.cloud）
+            endpoint = Api.normalizeBase(p.optString("base")),
             latencyMs = p.optInt("latency_ms", 0),
             modelCount = (p.optJSONArray("models")?.length() ?: 0),
-            note = p.optString("note", ""),
         ))
     }
     return out
 }
-
-fun JSONArray.toCapabilities(): List<Capability> {
-    val out = mutableListOf<Capability>()
-    for (i in 0 until length()) {
-        val c = optJSONObject(i) ?: continue
-        val params = mutableListOf<CapParam>()
-        c.optJSONArray("params")?.let { a ->
-            for (k in 0 until a.length()) {
-                val p = a.optJSONObject(k) ?: continue
-                params.add(CapParam(p.optString("name"), p.optString("type", "str"), p.optString("desc", ""), p.optBoolean("required")))
-            }
-        }
-        out.add(Capability(
-            name = c.optString("name"), title = c.optString("title"),
-            domain = c.optString("domain"), params = params,
-            sideEffect = c.optBoolean("side_effect"), destructive = c.optBoolean("destructive"),
-            approval = c.optString("approval", "auto"), note = c.optString("note", ""),
-        ))
-    }
-    return out
-}
-
-fun String.urlEnc(): String = URLEncoder.encode(this, "UTF-8")

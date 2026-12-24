@@ -125,7 +125,8 @@ fun ResourcesScreen() {
         val f = ResourceApi.feed(topic, if (reset) 0 else (next ?: 0), session)
         items = if (reset) f.items else items + f.items
         next = f.next
-        topics = (topics + f.items.flatMap { it.tags }).distinct().take(12)
+        topics = (topics + f.items.flatMap { it.tags }.map { ResourceLogic.localizeTag(it) })
+            .distinct().take(12)
         // 零请求先把规则封面 / 已缓存 OG 铺满这一页：卡片立刻有图有标题，
         // 不等后台预热，也不出现「先一堆文字、再转圈、最后出图」。
         val instant = runCatching { ResourceApi.previewInstant(f.items.map { it.url }) }
@@ -148,7 +149,8 @@ fun ResourcesScreen() {
                 val failed = o.optJSONArray("failed")
                 val tail = if (failed != null && failed.length() > 0) " · ${failed.optString(0)}" else ""
                 "抓取 ${o.optInt("sources")}/${o.optInt("sources_total")} 个源，" +
-                    "新增 ${o.optInt("new")} 条，合并 ${o.optInt("merged")} 条$tail"
+                    "新增 ${o.optInt("new")} 条，复用 ${o.optInt("hit")} 条，" +
+                    "缓存清理 ${o.optInt("evicted")} 条$tail"
             }
             if (items.isEmpty()) info = "本机还没有资源，稍后再下拉刷新一次"
             refreshing = false
@@ -265,6 +267,16 @@ fun ResourcesScreen() {
 
     LaunchedEffect(topic) { load(true) }
 
+    // 英文标题/摘要就地中文化；离线或翻译失败时保留原文并显示明确标注。
+    LaunchedEffect(items) {
+        val translated = runCatching { ResourceApi.translateCards(items) }.getOrNull()
+        if (translated != null && translated !== items) items = translated
+    }
+    LaunchedEffect(previews) {
+        val translated = runCatching { ResourceApi.translatePreviews(previews) }.getOrNull()
+        if (translated != null && translated !== previews) previews = translated
+    }
+
     // 首屏 / 每次滑动停下来，只补可见窗口那几条；文章打开时完全不抢带宽。
     LaunchedEffect(items, viewer) {
         if (viewer != null) return@LaunchedEffect
@@ -301,7 +313,7 @@ fun ResourcesScreen() {
                 FilterChip(
                     selected = topic == t,
                     onClick = { topic = t },
-                    label = { Text(t, fontSize = 11.sp) },
+                    label = { Text(ResourceLogic.localizeTag(t), fontSize = 11.sp) },
                 )
             }
         }
@@ -407,15 +419,20 @@ fun ResourcesScreen() {
     detail?.let { d ->
         AlertDialog(
             onDismissRequest = { detail = null },
-            title = { Text(d.card.title, maxLines = 3, fontSize = 16.sp) },
+            title = { Text(d.card.displayTitle, maxLines = 3, fontSize = 16.sp) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    if (d.card.summary.isNotBlank()) {
-                        Text(d.card.summary, fontSize = 13.sp)
+                    if (d.card.displaySummary.isNotBlank()) {
+                        Text(d.card.displaySummary, fontSize = 13.sp)
+                    }
+                    if (d.card.trNote.isNotBlank()) {
+                        Text(d.card.trNote, fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 3.dp))
                     }
                     if (d.card.tags.isNotEmpty()) {
                         Text(
-                            d.card.tags.joinToString("  #") { it },
+                            d.card.tags.joinToString("  #") { ResourceLogic.localizeTag(it) },
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(top = 8.dp),
@@ -438,7 +455,8 @@ fun ResourcesScreen() {
                             modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
                         )
                         d.actions.take(8).forEach {
-                            Text("${it.action}  ${it.text}", fontSize = 10.sp, maxLines = 2)
+                            Text("${ResourceLogic.localizeAction(it.action)}  ${it.text}",
+                                fontSize = 10.sp, maxLines = 2)
                         }
                     }
                 }
@@ -479,7 +497,7 @@ fun ResourcesScreen() {
     commentFor?.let { c ->
         AlertDialog(
             onDismissRequest = { commentFor = null },
-            title = { Text("评论：${c.title.take(18)}", fontSize = 15.sp) },
+            title = { Text("评论：${c.displayTitle.take(18)}", fontSize = 15.sp) },
             text = {
                 OutlinedTextField(
                     value = commentText,
@@ -545,19 +563,24 @@ private fun ResourceRow(
                     }
                 }
                 Text(
-                    c.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2,
+                    c.displayTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2,
                     modifier = Modifier.clickable(onClick = onOpen).padding(top = 4.dp),
                 )
-                if (c.summary.isNotBlank()) {
-                    Text(c.summary, fontSize = 13.sp, maxLines = 3, color = dim,
+                if (c.displaySummary.isNotBlank()) {
+                    Text(c.displaySummary, fontSize = 13.sp, maxLines = 3, color = dim,
                         modifier = Modifier.padding(top = 3.dp))
+                }
+                if (c.trNote.isNotBlank()) {
+                    Text(c.trNote, fontSize = 10.sp, color = dim, maxLines = 1,
+                        modifier = Modifier.padding(top = 2.dp))
                 }
                 if (c.url.startsWith("http", true)) {
                     PreviewBlock(preview, c, onOpen, onImage, autoPlayActive, mutedPlayer)
                 }
                 if (c.tags.isNotEmpty()) {
-                    Text(c.tags.take(4).joinToString("  #") { it }, fontSize = 11.sp,
-                        color = acc, maxLines = 1, modifier = Modifier.padding(top = 4.dp))
+                    Text(c.tags.take(4).joinToString("  #") { ResourceLogic.localizeTag(it) },
+                        fontSize = 11.sp, color = acc, maxLines = 1,
+                        modifier = Modifier.padding(top = 4.dp))
                 }
                 if (c.why.isNotBlank()) {
                     Text(c.why + if (c.score != 0.0) " · ${"%.2f".format(c.score)}" else "",
@@ -611,8 +634,8 @@ private fun PreviewBlock(
     val shape = RoundedCornerShape(12.dp)
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     val site = p?.site?.takeIf { it.isNotBlank() } ?: c.domain
-    val head = p?.title?.takeIf { it.isNotBlank() } ?: c.title
-    val desc = p?.description?.takeIf { it.isNotBlank() } ?: c.summary
+    val head = p?.displayTitle?.takeIf { it.isNotBlank() } ?: c.displayTitle
+    val desc = p?.displayDescription?.takeIf { it.isNotBlank() } ?: c.displaySummary
     // 优先用抓取阶段抽到的原生封面，抓不到再退 OG / 规则封面。
     val img = c.image.takeIf { it.isNotBlank() } ?: p?.image?.takeIf { it.isNotBlank() }
     val isVideo = c.kind == "video" || c.video.isNotBlank()
@@ -676,9 +699,14 @@ private fun PreviewBlock(
             Text(site, fontSize = 10.5.sp, color = dim, maxLines = 1)
             Text(head, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2,
                 modifier = Modifier.padding(top = 2.dp))
-            if (desc.isNotBlank() && desc != c.summary) {
+            if (desc.isNotBlank() && desc != c.displaySummary) {
                 Text(desc, fontSize = 11.5.sp, color = dim, maxLines = 2,
                     modifier = Modifier.padding(top = 3.dp))
+            }
+            val note = p?.trNote ?: c.trNote
+            if (note.isNotBlank()) {
+                Text(note, fontSize = 10.sp, color = dim, maxLines = 1,
+                    modifier = Modifier.padding(top = 2.dp))
             }
         }
     }
@@ -704,7 +732,7 @@ private fun kindLabel(k: String): String = when (k) {
     "page" -> "页面"
     "space" -> "空间"
     "dataset" -> "数据集"
-    else -> k.ifBlank { "资源" }
+    else -> "资源"
 }
 
 private fun avatarColor(s: String): Color {

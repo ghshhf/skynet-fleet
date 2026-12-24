@@ -36,9 +36,13 @@ class LanServerTest {
         }
     }
 
-    private class Wire(socket: Socket) {
+    private class Wire(private val socket: Socket) {
         val input: InputStream = BufferedInputStream(socket.getInputStream())
         val output: OutputStream = BufferedOutputStream(socket.getOutputStream())
+
+        fun shutdownOutput() = socket.shutdownOutput()
+
+        fun close() = socket.close()
 
         fun line(text: String) {
             output.write(text.toByteArray(Charsets.UTF_8))
@@ -201,6 +205,56 @@ class LanServerTest {
                 .put("bytes", 1024).put("dir", "up").toString())
             val reply = JSONObject(w.read())
             assertEquals("error", reply.getString("lan"))
+        }
+    }
+
+    @Test
+    fun mcpReplyAbove256KBIsDelivered() {
+        val payload = "x".repeat(300 * 1024)
+        withServer(handler = { line ->
+            val id = runCatching { JSONObject(line).opt("id") }.getOrNull()
+            JSONObject().put("jsonrpc", "2.0").put("id", id)
+                .put("result", JSONObject().put("text", payload)).toString()
+        }) { server ->
+            val r = LanClient.call(
+                LanProto.Target("localhost", server.boundPort), token,
+                LanProto.toolRequest("self_status", JSONObject()), 15_000,
+            )
+            assertTrue(r.err, r.ok)
+            assertTrue(r.text.length > payload.length)
+        }
+    }
+
+    @Test
+    fun oversizedMcpReplyIsTruncated() {
+        val payload = "x".repeat(LanProto.MAX_REPLY_LINE + 1024)
+        withServer(handler = { line ->
+            val id = runCatching { JSONObject(line).opt("id") }.getOrNull()
+            JSONObject().put("jsonrpc", "2.0").put("id", id)
+                .put("result", JSONObject().put("text", payload)).toString()
+        }) { server ->
+            val r = LanClient.call(
+                LanProto.Target("localhost", server.boundPort), token,
+                LanProto.toolRequest("self_status", JSONObject()), 30_000,
+            )
+            assertTrue(r.err, r.ok)
+            assertTrue(r.text.contains("已截断"))
+            assertTrue(r.text.length < LanProto.MAX_REPLY_LINE + 200)
+        }
+    }
+
+    @Test
+    fun incompleteSpeedUploadIsNotReportedAsOk() {
+        withServer { server ->
+            val w = connect(server)
+            w.line(JSONObject().put("lan", "speed").put("token", token)
+                .put("bytes", 256 * 1024).put("dir", "up").toString())
+            w.output.write(ByteArray(1024))
+            w.output.flush()
+            w.shutdownOutput()
+            val tail = JSONObject(w.read())
+            assertEquals(false, tail.optBoolean("ok", true))
+            w.close()
         }
     }
 }

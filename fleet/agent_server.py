@@ -19,6 +19,8 @@
   POST /api/compute/ask  用电脑/API 算力回答一句话（手机不落 key）
   POST /api/agent      SSE：一轮 agent loop，逐事件推 step/answer/error
   POST /api/tool/exec  工具箱单点执行（人直接点一个能力，不绕 LLM）
+  GET  /api/tts        文字合成语音 → audio/wav
+  POST /api/voice/recognize  裸音频 → 识别文字（同进程复用语音模块）
   GET  /api/resources  混合信息流（topic/limit/cursor/session + 可选 kind/domain 筛选）
   GET  /api/resources/detail?id=   资源详情（多源出处 + 行为）
   GET  /api/resources/search?q=    资源搜索
@@ -48,7 +50,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 # 让脚本直接 `python fleet/agent_server.py` 也能 import 同包
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _ROOT)
 
 from fleet import text as _fleet_text  # noqa: E402  外部命令输出统一走判定链
 
@@ -148,6 +151,7 @@ class FleetAgentServer:
         self.bind_port = port
         self._journal = None            # 懒加载，见 journal()
         self._rc = None                 # 资源中心：首请求再开 SQLite
+        self._voice = None              # 对话语音模块：首请求再加载
 
     # --- 懒加载 registry：catalog.build 会注册能力表 + 探测设备，首请求再建 ----------
     def registry(self):
@@ -182,6 +186,22 @@ class FleetAgentServer:
                 if self._rc is None:
                     self._rc = RC.ResourceCenter()
         return self._rc
+
+    def dialog_voice(self):
+        """按文件路径加载仓库根的对话语音模块，避开同名的命令式语音模块。"""
+        if self._voice is None:
+            with self._lock:
+                if self._voice is None:
+                    import importlib.util
+                    path = os.path.join(_ROOT, "voice.py")
+                    spec = importlib.util.spec_from_file_location(
+                        "fleet_dialog_voice", path)
+                    if spec is None or spec.loader is None:
+                        raise RuntimeError("找不到对话语音模块")
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    self._voice = mod
+        return self._voice
 
     @staticmethod
     def _q1(q, key, default=""):
@@ -623,6 +643,70 @@ class FleetAgentServer:
                         except Exception:
                             pass
 
+            def _voice_recognize(self):
+                """POST /api/voice/recognize：裸音频进 → {"ok": true, "text": ...}。
+
+                与 /api/tts 同侧同进程复用仓库根语音模块；GUI 服务默认随机端口与
+                一次性令牌，不适合做默认网关的转发目标。
+                """
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self._send(400, {"ok": False, "err": "Content-Length 不是整数"})
+                    return
+                if n <= 0:
+                    self._send(400, {"ok": False, "err": "空音频：请求体是 0 字节"})
+                    return
+                limit = 32 * 1024 * 1024
+                if n > limit:
+                    self._send(400, {"ok": False,
+                                     "err": "音频太大：%d 字节（上限 %d）" % (n, limit)})
+                    return
+                raw = self.rfile.read(n)
+                try:
+                    v = server.dialog_voice()
+                except Exception as e:
+                    self._send(503, {"ok": False, "err": "语音模块不可用：%s" % e})
+                    return
+                tmp_dir = v.TMP_DIR
+                try:
+                    os.makedirs(tmp_dir, exist_ok=True)
+                except OSError as e:
+                    self._send(500, {"ok": False, "err": "临时目录不可用：%s" % e})
+                    return
+                stamp = int(time.time() * 1000)
+                src = os.path.join(tmp_dir, "api_%d_%s.bin" %
+                                   (stamp, secrets.token_hex(4)))
+                wav = src
+                try:
+                    with open(src, "wb") as f:
+                        f.write(raw)
+                    if raw[:4] != b"RIFF":
+                        wav = os.path.join(tmp_dir, "api_%d_%s.wav" %
+                                           (stamp, secrets.token_hex(4)))
+                        if not v.any_to_wav(src, wav):
+                            self._send(503, {"ok": False,
+                                             "err": "收到非 wav 音频（头 %s），转换工具不可用"
+                                                    % raw[:4].hex()})
+                            return
+                    text, meta = v.transcribe(wav, language="zh")
+                except Exception as e:
+                    self._send(500, {"ok": False,
+                                     "err": "识别失败：%s: %s" % (type(e).__name__, e)})
+                    return
+                finally:
+                    for p in {src, wav}:
+                        try:
+                            if p and os.path.exists(p):
+                                os.remove(p)
+                        except OSError:
+                            pass
+                body = (text or "").strip()
+                if not body and isinstance(meta, dict) and meta.get("error"):
+                    self._send(500, {"ok": False, "err": "识别失败：%s" % meta["error"]})
+                    return
+                self._send(200, {"ok": True, "text": body, "meta": meta})
+
             def do_GET(self):
                 path = urlparse(self.path).path
                 q = parse_qs(urlparse(self.path).query)
@@ -682,10 +766,14 @@ class FleetAgentServer:
                 path = urlparse(self.path).path
                 if path not in ("/api/agent", "/api/tool/exec",
                                 "/api/compute/ask", "/api/resources/act",
-                                "/api/resources/import"):
+                                "/api/resources/import",
+                                "/api/voice/recognize"):
                     self._send(404, {"ok": False, "err": "no route: %s" % path})
                     return
                 if not self._auth():
+                    return
+                if path == "/api/voice/recognize":
+                    self._voice_recognize()
                     return
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
@@ -876,6 +964,16 @@ def _selftest():
     if c != 200 or not tk.get("phases"):
         fails.append("tasks 阶段列表为空或端点异常: %r" % (tk,))
 
+    # 8) /api/voice/recognize：裸二进制路由在 JSON 解析之前分流，空音频回 400
+    req = urllib.request.Request(base + "/api/voice/recognize",
+                                 data=b"", headers=hdr)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            fails.append("voice/recognize 空音频应当 400，却回 %d" % r.status)
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            fails.append("voice/recognize 空音频返回 %d 不是 400" % e.code)
+
     P.probe_all, P.snapshot = _real_probe_all, _real_snapshot
     srv.stop()
     if fails:
@@ -883,7 +981,7 @@ def _selftest():
         for f in fails:
             print("  - " + f)
         return 1
-    print("agent_server selftest: OK（health/providers/caps/agent-SSE/tool-exec 全过）")
+    print("agent_server selftest: OK（health/providers/caps/agent-SSE/tool-exec/voice 全过）")
     return 0
 
 

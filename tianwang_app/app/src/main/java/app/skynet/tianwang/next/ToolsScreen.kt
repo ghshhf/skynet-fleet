@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
@@ -65,6 +66,7 @@ fun ToolsScreen(
     onOpenDevice: () -> Unit,
     onOpenAbout: () -> Unit,
     onOpenImage: () -> Unit,
+    onOpenVideo: () -> Unit,
     speakOn: Boolean,
     onToggleSpeak: () -> Unit,
 ) {
@@ -89,6 +91,9 @@ fun ToolsScreen(
         },
         ToolAction("本机出图", "提示词 → 本机 NPU 出片", Icons.Filled.Brush) {
             onOpenImage()
+        },
+        ToolAction("本机出视频", "关键帧 + 运镜 → 本机 mp4", Icons.Filled.Movie) {
+            onOpenVideo()
         },
         ToolAction("朗读", if (speakOn) "当前：开" else "当前：关",
             if (speakOn) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff) {

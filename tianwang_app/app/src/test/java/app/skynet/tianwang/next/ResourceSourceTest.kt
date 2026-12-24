@@ -96,6 +96,21 @@ class ResourceSourceTest {
     }
 
     @Test
+    fun 实体与属性共用统一解析() {
+        assertEquals("标题 😀 & 更多", ResourceCrawler.stripTags("<![CDATA[标题 &#128512; &amp; 更多]]>"))
+        val xml = """
+            <rss><item>
+              <title>条目</title>
+              <link>https://example.com/a</link>
+              <media:content URL='https://cdn.example.com/a.jpg' MEDIUM=image />
+            </item></rss>
+        """.trimIndent()
+        val hits = ResourceCrawler.parseFeedXml(xml, "订阅")
+        assertEquals(1, hits.size)
+        assertEquals("https://cdn.example.com/a.jpg", hits[0].image)
+    }
+
+    @Test
     fun 英文判定与切换脚本() {
         assertTrue(
             ArticleTranslator.isEnglish(

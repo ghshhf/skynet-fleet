@@ -34,6 +34,8 @@ object PosterLogic {
 
     fun layoutNames(): String = LAYOUTS.keys.sorted().joinToString(", ")
 
+    data class Crop(val left: Int, val top: Int, val right: Int, val bottom: Int)
+
     /** cover 裁切：返回缩放后的 (宽,高)，中心裁切由调用方做。 */
     fun coverSize(srcW: Int, srcH: Int, dstW: Int, dstH: Int): Pair<Int, Int> {
         val srcAr = srcW.toDouble() / srcH
@@ -45,6 +47,22 @@ object PosterLogic {
             val nw = dstW
             nw to (dstW / srcAr).toInt()
         }
+    }
+
+    /** 在源图坐标内取与目标同宽高比的最大居中矩形，供单次 drawBitmap 裁切缩放。 */
+    fun coverCrop(srcW: Int, srcH: Int, dstW: Int, dstH: Int): Crop {
+        val sw = srcW.coerceAtLeast(1)
+        val sh = srcH.coerceAtLeast(1)
+        val srcAr = sw.toDouble() / sh
+        val dstAr = dstW.coerceAtLeast(1).toDouble() / dstH.coerceAtLeast(1)
+        val (cw, ch) = if (srcAr > dstAr) {
+            (sh * dstAr).toInt().coerceIn(1, sw) to sh
+        } else {
+            sw to (sw / dstAr).toInt().coerceIn(1, sh)
+        }
+        val left = (sw - cw) / 2
+        val top = (sh - ch) / 2
+        return Crop(left, top, left + cw, top + ch)
     }
 
     fun rgbToHls(r: Double, g: Double, b: Double): DoubleArray {
@@ -166,11 +184,14 @@ object PosterEngine {
         val c = Canvas(canvas)
         c.drawColor(if (dark) 0xFF0E0F12.toInt() else 0xFFFAF9F6.toInt())
 
-        val (nw, nh) = PosterLogic.coverSize(src.width, src.height, W, imgH)
-        val scaled = Bitmap.createScaledBitmap(src, nw, nh, true)
-        val left = (nw - W) / 2
-        val top = (nh - imgH) / 2
-        c.drawBitmap(scaled, Rect(left, top, left + W, top + imgH), Rect(0, 0, W, imgH), null)
+        // 单次 drawBitmap 完成 cover 裁切与缩放，不再生成整幅中间 Bitmap。
+        val crop = PosterLogic.coverCrop(src.width, src.height, W, imgH)
+        c.drawBitmap(
+            src,
+            Rect(crop.left, crop.top, crop.right, crop.bottom),
+            Rect(0, 0, W, imgH),
+            Paint(Paint.FILTER_BITMAP_FLAG),
+        )
 
         if (full) {
             val grad = LinearGradient(
@@ -183,6 +204,7 @@ object PosterEngine {
         val small = Bitmap.createScaledBitmap(src, 64, 64, true)
         val px = IntArray(64 * 64)
         small.getPixels(px, 0, 64, 0, 0, 64, 64)
+        small.recycle()
         val ac = PosterLogic.accent(px)
         val ink = if (dark) 0xFFF7F6F3.toInt() else 0xFF16161A.toInt()
 

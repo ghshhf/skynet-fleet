@@ -40,7 +40,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * 全屏看图：点开卡片封面就铺满屏，支持双指缩放、拖动、双击复位。
- * 复用卡片那套 ImageCache，不重复吃流量；加载失败提示用浏览器看原图。
+ * 与卡片共享磁盘缓存，按全屏目标尺寸采样；加载失败提示用浏览器看原图。
  */
 @Composable
 fun ImageLightbox(url: String, onClose: () -> Unit) {
@@ -48,7 +48,9 @@ fun ImageLightbox(url: String, onClose: () -> Unit) {
     var bmp by remember(url) { mutableStateOf<ImageBitmap?>(null) }
     var loading by remember(url) { mutableStateOf(true) }
     LaunchedEffect(url) {
-        bmp = withContext(Dispatchers.IO) { runCatching { ImageCache.load(ctx, url) }.getOrNull() }
+        bmp = withContext(Dispatchers.IO) {
+            runCatching { ImageCache.load(ctx, url, ImageCache.LIGHTBOX_MAX_SIDE) }.getOrNull()
+        }
         loading = false
     }
     var scale by remember { mutableStateOf(1f) }

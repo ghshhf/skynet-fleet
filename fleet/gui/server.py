@@ -38,6 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 from .. import device_auth as DEVAUTH
+from .. import bridge_client as BRIDGE
 from .. import pair as PAIR
 from .. import pairtls as PTLS
 from ..catalog import build
@@ -764,10 +765,6 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(self._cardstore())
         if path == "/api/cardstore/search":
             return self._json(self._cardstore_search())
-        if path == "/api/cardstore/detail":
-            return self._json(self._cardstore_detail())
-        if path == "/api/card/lint":
-            return self._json(self._card_lint())
         if path == "/api/audio/presets":
             return self._json(self._audio_presets())
         if path == "/api/skills":
@@ -810,6 +807,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "room": os.environ.get("SKYNET_PAIR_ROOM", ""),
                 "secret": os.environ.get("SKYNET_PAIR_SECRET", ""),
             })
+        if path == "/api/bridge/config":
+            return self._json(BRIDGE.discover_config())
         if path == "/api/compute/probe":
             # 探测是网络操作（最长 25s），用 POST。放 GET 里会被浏览器预取/缓存
             # 在背后悄悄发起，白烧额度。
@@ -861,10 +860,6 @@ class _Handler(BaseHTTPRequestHandler):
             return self._post_compute_route(body)
         if path == "/api/card/use":
             return self._post_card_use(body)
-        if path == "/api/card/fetch":
-            return self._post_card_fetch(body)
-        if path == "/api/card/ingest":
-            return self._post_card_ingest(body)
         if path == "/api/audio/synth":
             return self._post_audio_synth(body)
         if path == "/api/memory/delete":
@@ -879,7 +874,30 @@ class _Handler(BaseHTTPRequestHandler):
             return self._post_skill_rollback(body)
         if path == "/api/phone/mcp":
             return self._post_phone_mcp(body)
+        if path == "/api/bridge/cmd":
+            return self._post_bridge_cmd(body)
         self._err(404, f"没有这个接口: {path}")
+
+    def _post_bridge_cmd(self, body):
+        """孩子端只读控制台：一次握手批量取回原始数据，只放行只读指令。"""
+        cfg = BRIDGE.discover_config()
+        url = str(body.get("url") or cfg["url"]).strip()
+        room = str(body.get("room") or cfg["room"]).strip()
+        secret = str(body.get("secret") or cfg["secret"]).strip()
+        token = str(body.get("token") or cfg["token"]).strip()
+        cmds = body.get("cmds")
+        if isinstance(cmds, str):
+            cmds = [cmds]
+        if not isinstance(cmds, list) or not 1 <= len(cmds) <= 40:
+            return self._err(400, "cmds 需要 1–40 条指令")
+        cmds = [str(c).strip() for c in cmds if str(c).strip()]
+        if not cmds:
+            return self._err(400, "cmds 不能为空")
+        try:
+            with BRIDGE.BridgeConsole(url, room, secret, token) as bc:
+                return self._json(bc.run(cmds, per_cmd_timeout=25))
+        except Exception as e:
+            return self._err(502, "孩子端连接失败：" + str(e))
 
     def _post_phone_mcp(self, body):
         """PC 遥控页的代理：{url, room, secret, tool, args} → 手机上那个工具。
@@ -1251,7 +1269,7 @@ class _Handler(BaseHTTPRequestHandler):
                 })
             if jobs_out["stale"]:
                 notes.append("有 %d 个作业租约过期还在 running：节点掉线没回报，"
-                             "跑一次 job reap 会退回队列换机重跑" % jobs_out["stale"])
+                             "待 reap 后退回队列换机重跑" % jobs_out["stale"])
         except Exception as e:
             notes.append("作业账本读不到：%s" % (str(e)[:80]))
 
@@ -1282,9 +1300,6 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 phone["note"] = "读不到手机状态：%s" % (r.err or "原因不明")
 
-        # ---- 5) 两台本机网关（有缓存文件才报，没有就 null，不假装） ----
-        gws = self._gateway_digest()
-
         return {
             "ok": True,
             "ts": now,
@@ -1295,47 +1310,8 @@ class _Handler(BaseHTTPRequestHandler):
             "jobs": jobs_out,
             "artifacts": art_out,
             "phone": phone,
-            "gateways": gws,
             "notes": notes,
         }
-
-    @staticmethod
-    def _gateway_digest():
-        """两台本机免费网关的当前账：活几条、几条在等额度刷新。
-
-        只读缓存文件，**不触发探活**——总览页必须秒开，不能因为探活卡 30 秒。
-        要刷新就点「重探」按钮（/api/llm/refresh），或者命令行跑 gateway_pool。
-        缓存不存在时返回 None，前端显示「没探过」，而不是显示 0。
-        """
-        import json as _json
-        p = os.path.expanduser(os.environ.get(
-            "FLEET_GW_HEALTH", "~/.workbuddy/gateway_health.json"))
-        try:
-            with open(p, encoding="utf-8") as fh:
-                d = _json.load(fh)
-        except (OSError, ValueError):
-            return None
-        now = time.time()
-        out = {}
-        for name, gw in (d.get("gateways") or {}).items():
-            ms = gw.get("models") or {}
-            live = [m for m, r in ms.items() if r.get("ok")]
-            waiting = [m for m, r in ms.items() if not r.get("ok")]
-            quota = [m for m in waiting
-                     if (ms[m].get("kind") in ("quota", "rate"))]
-            # 最近一次「等 TTL 到期」的时间：过期后会自动重探，所以给前端看
-            soonest = None
-            for m in waiting:
-                t = float(ms[m].get("ts") or 0) + float(ms[m].get("ttl") or 0)
-                if soonest is None or t < soonest:
-                    soonest = t
-            out[name] = {"total": len(ms), "live": len(live),
-                         "waiting": len(waiting), "quota_waiting": len(quota),
-                         "probed_at": gw.get("probed_at"),
-                         "next_reprobe_in": (max(0, int(soonest - now))
-                                             if soonest else None),
-                         "live_models": live[:6]}
-        return out or None
 
     def _cards(self):
         import persona_card as pc
@@ -1388,53 +1364,6 @@ class _Handler(BaseHTTPRequestHandler):
                 "query": d.get("query", ""), "total": d.get("total", 0),
                 "items": d.get("items", []), "skip": d.get("skip", 0),
                 "limit": d.get("limit", 24)}
-
-    def _cardstore_detail(self):
-        q = urlparse(self.path).query
-        p = parse_qs(q)
-        cid = (p.get("id") or [""])[0]
-        if not cid:
-            return self._err(400, "缺少 id（要查哪张卡）")
-        r = self.fleet.call("card.detail", args={
-            "source": (p.get("source") or ["aicc"])[0], "id": cid})
-        if not r.get("ok"):
-            return self._err(400, r.get("err", "查不到这张卡"))
-        return self._json({"ok": True, **(r.get("data") or {})})
-
-    def _card_lint(self):
-        q = urlparse(self.path).query
-        p = parse_qs(q)
-        path = (p.get("path") or [""])[0]
-        if not path:
-            return self._err(400, "缺少 path（要体检哪张卡）")
-        r = self.fleet.call("card.lint", args={"path": path})
-        if not r.get("ok"):
-            return self._err(400, r.get("err", "体检失败"))
-        return self._json({"ok": True, **(r.get("data") or {})})
-
-    def _post_card_fetch(self, body):
-        """下载一张卡。**走 registry.call**（副作用 ⇒ 要审批）。"""
-        cid = (body.get("id") or "").strip()
-        if not cid:
-            return self._err(400, "缺少 id（要下哪张卡）")
-        args = {"source": (body.get("source") or "aicc").strip(), "id": cid}
-        if body.get("force"):
-            args["force"] = True
-        r = self.fleet.call("card.fetch", args=args, tag=body.get("tag", ""),
-                             session=body.get("session", ""))
-        if not r.get("ok"):
-            return self._json({"ok": False, "err": r.get("err", "下载失败")}, 200)
-        return self._json({"ok": True, **(r.get("data") or {})})
-
-    def _post_card_ingest(self, body):
-        """把投递口里的卡入库。**走 registry.call**（副作用 ⇒ 要审批）。"""
-        r = self.fleet.call("card.ingest",
-                            args={"move": bool(body.get("move", True))},
-                            tag=body.get("tag", ""),
-                            session=body.get("session", ""))
-        if not r.get("ok"):
-            return self._json({"ok": False, "err": r.get("err", "入库失败")}, 200)
-        return self._json({"ok": True, **(r.get("data") or {})})
 
     # ---------------- 代码生成音频 ----------------
     #

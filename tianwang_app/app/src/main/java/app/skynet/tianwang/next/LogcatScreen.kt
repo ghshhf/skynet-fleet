@@ -46,10 +46,10 @@ fun LogcatScreen() {
     }
 
     fun save() {
-        if (log.isBlank()) { notice = "没有可保存的日志。"; return }
+        if (shown.isBlank()) { notice = "没有可保存的日志。"; return }
         val f = File(LinuxRuntime.workspace(), "logcat_${System.currentTimeMillis()}.txt")
-        runCatching { f.writeText(log, Charsets.UTF_8) }
-        notice = "已保存到：${f.absolutePath}"
+        runCatching { f.writeText(shown, Charsets.UTF_8) }
+        notice = "已保存过滤后日志（${shown.lineSequence().count()} 行）：${f.absolutePath}"
     }
 
     fun clear() {
@@ -80,10 +80,15 @@ fun LogcatScreen() {
         }
 
         Spacer(Modifier.height(10.dp))
-        FeatureSection("日志（${shown.lineSequence().count()} 行）")
+        FeatureSection("日志（${shown.lineSequence().count()} 行${if (shown.length > 8000) " · 页面仅显示前 8000 字" else ""}）")
         FeatureCard {
             Text(shown.take(8000), fontSize = 9.5.sp, lineHeight = 13.sp,
                 color = MaterialTheme.colorScheme.onSurface)
+            if (shown.length > 8000) {
+                Spacer(Modifier.height(4.dp))
+                Text("…（已截断 ${shown.length - 8000} 字；点「保存」可存过滤后全文）",
+                    fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         Spacer(Modifier.height(20.dp))
     }

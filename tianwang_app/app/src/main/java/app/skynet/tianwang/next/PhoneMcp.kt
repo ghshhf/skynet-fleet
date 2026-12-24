@@ -651,6 +651,28 @@ object PhoneMcp {
         ),
     ) + WebTool.tools
 
+    /** 不经 PhoneSelf 分派的能力：前缀整段转发或专有分支。 */
+    private val directPrefixes = listOf("self_code_", "self_tty_", "self_mcp_")
+    private val directNames = setOf(
+        "self_model_mode", "self_model_tune", "self_model_dl_start",
+        "self_model_dl_status", "self_model_dl_cancel", "self_model_list", "self_model_select",
+    )
+
+    /** 工具名 → PhoneSelf 能力名；从 [tools] 派生，避免两份名单漂移。 */
+    private val selfNames: Map<String, String> = tools
+        .asSequence()
+        .map { it.name }
+        .filter { it.startsWith("self_") && directPrefixes.none { p -> it.startsWith(p) } }
+        .filter { it !in directNames }
+        .associate { name ->
+            val parts = name.split("_", limit = 3)
+            val capability = parts[0] + "." + parts[1] +
+                if (parts.size > 2) "." + parts[2] else ""
+            name to capability
+        }
+
+    internal fun selfCapabilityName(mcpName: String): String? = selfNames[mcpName]
+
     private val core = McpCore(
         tools = { toolList() },
         actionsAllowed = { SafeMode.allowsActions() },
@@ -789,67 +811,8 @@ object PhoneMcp {
             }
             return r
         }
-        val selfName = when (mcpName) {
-            "self_status" -> "self.status"
-            "self_ui_dump" -> "self.ui.dump"
-            "self_ui_find" -> "self.ui.find"
-            "self_ui_tap" -> "self.ui.tap"
-            "self_ui_tap_at" -> "self.ui.tap_at"
-            "self_ui_swipe" -> "self.ui.swipe"
-            "self_ui_text" -> "self.ui.text"
-            "self_ui_scroll" -> "self.ui.scroll"
-            "self_ui_key" -> "self.ui.key"
-            "self_ui_wait" -> "self.ui.wait"
-            "self_app_launch" -> "self.app.launch"
-            "self_app_open_url" -> "self.app.open_url"
-            "self_app_list" -> "self.app.list"
-            "self_ui_screenshot" -> "self.ui.screenshot"
-            "self_notif_list" -> "self.notif.list"
-            "self_notif_clear" -> "self.notif.clear"
-            "self_clipboard_get" -> "self.clipboard.get"
-            "self_clipboard_set" -> "self.clipboard.set"
-            "self_file_read" -> "self.file.read"
-            "self_file_write" -> "self.file.write"
-            "self_battery_status" -> "self.battery.status"
-            "self_audio_volume" -> "self.audio.volume"
-            "self_audio_set_volume" -> "self.audio.set_volume"
-            "self_net_status" -> "self.net.status"
-            "self_device_info" -> "self.device.info"
-            "self_screen_state" -> "self.screen.state"
-            "self_diag" -> "self.diag"
-            "self_audit" -> "self.audit"
-            "self_lan_status" -> "self.lan.status"
-            "self_lan_start" -> "self.lan.start"
-            "self_lan_stop" -> "self.lan.stop"
-            "self_lan_call" -> "self.lan.call"
-            "self_lan_speed" -> "self.lan.speed"
-            "self_peer_add" -> "self.peer.add"
-            "self_peer_remove" -> "self.peer.remove"
-            "self_peer_list" -> "self.peer.list"
-            "self_peer_probe" -> "self.peer.probe"
-            "self_peer_pick" -> "self.peer.pick"
-            "self_peer_call" -> "self.peer.call"
-            "self_agent_goal" -> "self.agent.goal"
-            "self_peer_goal" -> "self.peer.goal"
-            "self_model_ask" -> "self.model.ask"
-            "self_api_ask" -> "self.api.ask"
-            "self_peer_pool" -> "self.peer.pool"
-            "self_dns_resolve" -> "self.dns.resolve"
-            "self_ddns_status" -> "self.ddns.status"
-            "self_ddns_config" -> "self.ddns.config"
-            "self_ddns_publish" -> "self.ddns.publish"
-            "self_ddns_watch" -> "self.ddns.watch"
-            "self_perm_matrix" -> "self.perm.matrix"
-            "self_shizuku_status" -> "self.shizuku.status"
-            "self_shizuku_request" -> "self.shizuku.request"
-            "self_shell_exec" -> "self.shell.exec"
-            "self_owner_status" -> "self.owner.status"
-            "self_owner_provision" -> "self.owner.provision"
-            "self_owner_grant_perm" -> "self.owner.grant_perm"
-            "self_owner_restriction" -> "self.owner.restriction"
-            "self_owner_reboot" -> "self.owner.reboot"
-            else -> return ToolResult(false, err = "未知工具：$mcpName")
-        }
+        val selfName = selfNames[mcpName]
+            ?: return ToolResult(false, err = "未知工具：$mcpName")
         val map = LinkedHashMap<String, Any?>()
         val keys = args.keys()
         while (keys.hasNext()) {

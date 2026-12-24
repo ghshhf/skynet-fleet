@@ -100,8 +100,6 @@ def main(argv=None):
                     help="隧道端口（手机端 Prefs 默认就是 8000；两端要同一个数）")
     ap.add_argument("--lan", action="store_true",
                     help="局域网模式：绑 0.0.0.0（必须同时固定 FLEET_GUI_TOKEN，否则拒绝启动）")
-    ap.add_argument("--no-tray", action="store_true",
-                    help="不起托盘（关了窗口就退出，给无人值守/容器用）")
     ap.add_argument("--quit-on-close", action="store_true",
                     help="点窗口的叉就退出（默认是藏到托盘里继续跑）")
     ap.add_argument("--autostart", action="store_true",
@@ -209,12 +207,11 @@ def main(argv=None):
     # 静默启动（开机自启）只有在托盘真能起来时才成立：
     # 没有托盘还隐藏窗口 = 一个看不见也点不到、只能去任务管理器杀的进程。
     tray_available = False
-    if not args.no_tray:
-        try:
-            import pystray  # noqa: F401
-            tray_available = True
-        except Exception:
-            tray_available = False
+    try:
+        import pystray  # noqa: F401
+        tray_available = True
+    except Exception:
+        tray_available = False
     hidden_start = bool(args.autostart) and tray_available
 
     window = webview.create_window(

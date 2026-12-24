@@ -131,7 +131,6 @@ def _chat(payload, on_delta=None):
     args = {"messages": messages}
     if model.lower() in L.MODEL_CLASSES:
         args["class"] = model.lower()
-        args["_class_name"] = model.lower()
     elif model:
         args["model"] = model
     for k in ("temperature", "max_tokens", "top_p", "session", "timeout",
@@ -239,7 +238,6 @@ class Handler(BaseHTTPRequestHandler):
         t0 = t0 or time.time()
         started = {"ok": False}
         dead = {"ok": False}
-        first = {"at": None}
         mid = "chatcmpl-tianwang-%d" % int(time.time() * 1000)
         model_name = payload.get("model")
 
@@ -420,7 +418,8 @@ def _warmup_loop(delay=3.0, gap=1.0):
     for cls in classes:
         try:
             t0 = time.time()
-            data, err = _chat({"class": cls, "max_tokens": 4,
+            # _chat 按 model 名查 L.MODEL_CLASSES 转成 llmgw.chat 的 class 参数
+            data, err = _chat({"model": cls, "max_tokens": 4,
                                "messages": [{"role": "user", "content": "1"}]})
             tw = data or {}
             print("[%s] [llmgw] warmup %-7s %s %.2fs via=%s %s"

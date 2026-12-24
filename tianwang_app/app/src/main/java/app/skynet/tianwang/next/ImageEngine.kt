@@ -2,13 +2,17 @@ package app.skynet.tianwang.next
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -16,7 +20,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import kotlin.math.min
 
 /**
  * 本机出图：手机自己 exec 自带的 diffusion 引擎，自己发请求、自己存图。
@@ -36,7 +42,13 @@ object ImageEngine {
     const val DEFAULT_UPSCALE_PORT = 8084
     private const val PREF = "tianwang_image"
 
-    /** 一台手机上同一时刻只能有一个 diffusion 进程（HTP 独占）。 */
+    /**
+     * 一台手机上同一时刻只能有一个 diffusion 进程（HTP 独占）。
+     * 这个闸门由图像与视频引擎共用：VideoEngine 持锁跑完整帧链，
+     * 期间任何 ImageEngine.ensureStarted/generate 都会排队，绝不并发拉进程或打断生成。
+     */
+    internal val diffusionGate = Mutex()
+
     @Volatile private var process: Process? = null
     @Volatile private var started: StartKey? = null
     private val logLines = ArrayDeque<String>()
@@ -149,8 +161,17 @@ object ImageEngine {
         started = null
     }
 
+    /** 与 VideoEngine 共用的串行闸门；持锁期间不会并发启动第二个 HTP 进程。 */
+    internal suspend fun <T> withDiffusionGate(block: suspend () -> T): T =
+        diffusionGate.withLock { block() }
+
     /** 参数没变且活着就复用；变了先 kill 再拉（HTP 独占，kill 后留 1.5s）。 */
     suspend fun ensureStarted(
+        ctx: Context, model: String, w: Int, h: Int,
+    ): Result<String> = withDiffusionGate { ensureStartedUnlocked(ctx, model, w, h) }
+
+    /** 闸门内调用版本（VideoEngine 持锁编排整段帧链时用，避免重入死锁）。 */
+    internal suspend fun ensureStartedUnlocked(
         ctx: Context, model: String, w: Int, h: Int,
     ): Result<String> = withContext(Dispatchers.IO) {
         val p = port(ctx)
@@ -242,10 +263,31 @@ object ImageEngine {
         cfg: Float,
         seed: Long,
         style: String? = null,
+        image: String? = null,
+        denoiseStrength: Double? = null,
+        // onProgress 必须留在末尾：ImageScreen 用尾随 lambda 传进度回调
+        onProgress: (String) -> Unit = {},
+    ): Result<ByteArray> = withDiffusionGate {
+        generateUnlocked(ctx, prompt, negative, w, h, steps, cfg, seed,
+            style, image, denoiseStrength, onProgress)
+    }
+
+    /** 闸门内调用版本；image/denoiseStrength 仅在 img2img 时非空，文生图路径零变化。 */
+    internal suspend fun generateUnlocked(
+        ctx: Context,
+        prompt: String,
+        negative: String,
+        w: Int, h: Int,
+        steps: Int,
+        cfg: Float,
+        seed: Long,
+        style: String? = null,
+        image: String? = null,
+        denoiseStrength: Double? = null,
         onProgress: (String) -> Unit = {},
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
         val (p, n) = ImageEngineLogic.applyStyle(prompt, negative, style)
-        val body = ImageEngineLogic.payload(p, n, w, h, steps, cfg, seed)
+        val body = ImageEngineLogic.payload(p, n, w, h, steps, cfg, seed, image, denoiseStrength)
         val req = Request.Builder()
             .url("http://127.0.0.1:${port(ctx)}/generate")
             .post(body.toRequestBody("application/json".toMediaType()))
@@ -285,24 +327,75 @@ object ImageEngine {
         }
     }
 
-    fun decode(bytes: ByteArray): ImageBitmap? = runCatching {
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+    /** 按目标长边采样解码；不传 maxSide 时保持全尺寸。OOM 自动加倍采样重试。 */
+    fun decode(bytes: ByteArray, maxSide: Int = 0): ImageBitmap? = runCatching {
+        decodeBitmap(bytes, maxSide)?.asImageBitmap()
     }.getOrNull()
 
-    /** 把编码图片解成裸 RGB（长度 w*h*3），喂给 native /upscale。 */
-    internal fun rgbBytes(bytes: ByteArray): ByteArray? = runCatching {
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-        val w = bmp.width; val h = bmp.height
-        val argb = IntArray(w * h)
-        bmp.getPixels(argb, 0, w, 0, 0, w, h)
-        val rgb = ByteArray(w * h * 3)
-        var i = 0
-        for (px in argb) {
-            rgb[i++] = (px shr 16 and 0xFF).toByte()
-            rgb[i++] = (px shr 8 and 0xFF).toByte()
-            rgb[i++] = (px and 0xFF).toByte()
+    internal fun decodeBitmap(
+        bytes: ByteArray,
+        maxSide: Int = 0,
+        applyExif: Boolean = true,
+    ): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bound = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bound)
+        if (bound.outWidth <= 0 || bound.outHeight <= 0) return null
+        val opaque = ImageDecodeLogic.isJpeg(bytes)
+        var sample = ImageDecodeLogic.sampleSize(bound.outWidth, bound.outHeight, maxSide)
+        while (true) {
+            val opt = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = if (ImageDecodeLogic.use565(opaque, maxSide))
+                    Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+            }
+            val bmp = runCatching {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opt)
+            }.getOrNull()
+            if (bmp != null) {
+                return if (applyExif) applyOrientation(bmp, ImageDecodeLogic.exifOrientation(bytes))
+                else bmp
+            }
+            if (sample >= ImageDecodeLogic.MAX_SAMPLE) return null
+            sample *= 2
         }
-        rgb
+    }
+
+    internal fun applyOrientation(bmp: Bitmap, orientation: Int): Bitmap {
+        if (orientation == 1) return bmp
+        val m = Matrix()
+        when (orientation) {
+            2 -> m.postScale(-1f, 1f)
+            3 -> m.postRotate(180f)
+            4 -> m.postScale(1f, -1f)
+            5 -> { m.postRotate(90f); m.postScale(1f, -1f) }
+            6 -> m.postRotate(90f)
+            7 -> { m.postRotate(270f); m.postScale(1f, -1f) }
+            8 -> m.postRotate(270f)
+            else -> return bmp
+        }
+        val out = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (out !== bmp) bmp.recycle()
+        return out
+    }
+
+    /** 把编码图片解成裸 RGB（长度 w*h*3），喂给 native /upscale；逐行读取避免整图 ARGB 拷贝。 */
+    internal fun rgbBytes(bytes: ByteArray): ByteArray? = runCatching {
+        // 放大协议按调用方传入的 w×h 解释裸 RGB，故不套 EXIF 旋转以免尺寸错位。
+        val bmp = decodeBitmap(bytes, applyExif = false) ?: return null
+        try {
+            val w = bmp.width; val h = bmp.height
+            val rgb = ByteArray(w * h * 3)
+            val row = IntArray(w)
+            var off = 0
+            for (y in 0 until h) {
+                bmp.getPixels(row, 0, w, 0, y, w, 1)
+                off = ImageDecodeLogic.appendRgbRow(row, rgb, off)
+            }
+            rgb
+        } finally {
+            bmp.recycle()
+        }
     }.getOrNull()
 
     // ---------- 4× 放大（独立 upscaler_mode 服务） ----------
@@ -563,9 +656,12 @@ object ImageEngineLogic {
         return null
     }
 
+    /** img2img 时传 base64 PNG 与去噪强度；两者均为 null 时与文生图请求逐字一致。 */
     fun payload(
         prompt: String, negative: String, w: Int, h: Int,
         steps: Int, cfg: Float, seed: Long,
+        image: String? = null,
+        denoiseStrength: Double? = null,
     ): String = JSONObject().apply {
         put("prompt", prompt)
         put("negative_prompt", negative)
@@ -576,6 +672,8 @@ object ImageEngineLogic {
         put("output_format", "png")
         put("show_diffusion_process", false)
         if (seed >= 0) put("seed", seed)
+        if (!image.isNullOrBlank()) put("image", image)
+        if (denoiseStrength != null) put("denoise_strength", denoiseStrength.coerceIn(0.0, 1.0))
     }.toString()
 
     /**
@@ -593,5 +691,118 @@ object ImageEngineLogic {
                 else event to runCatching { JSONObject(raw) }.getOrNull()
             }
         }
+    }
+}
+
+/** 纯逻辑：采样率、像素格式、EXIF 方向、缓存键与 RGB 行打包，可 JVM 单测。 */
+object ImageDecodeLogic {
+
+    const val MAX_SAMPLE = 64
+    const val CARD_MAX_SIDE = 800
+    const val LIGHTBOX_MAX_SIDE = 1600
+
+    /** 按目标长边计算 2 的幂采样率；maxSide<=0 或异常宽高返回 1。 */
+    fun sampleSize(srcW: Int, srcH: Int, maxSide: Int): Int {
+        if (maxSide <= 0 || srcW <= 0 || srcH <= 0) return 1
+        val longest = maxOf(srcW, srcH)
+        var s = 1
+        while (s < MAX_SAMPLE && longest / s > maxSide) s *= 2
+        return s
+    }
+
+    /** 采样后尺寸上界，用于内存预算估算。 */
+    fun decodedSize(srcW: Int, srcH: Int, sample: Int): Pair<Int, Int> {
+        val s = sample.coerceIn(1, MAX_SAMPLE)
+        return ((srcW + s - 1) / s) to ((srcH + s - 1) / s)
+    }
+
+    fun isJpeg(bytes: ByteArray): Boolean =
+        bytes.size >= 3 &&
+            bytes[0] == 0xFF.toByte() &&
+            bytes[1] == 0xD8.toByte() &&
+            bytes[2] == 0xFF.toByte()
+
+    /** 不透明 JPEG 缩略图用 RGB_565，像素内存减半；带透明或大图保真。 */
+    fun use565(isJpeg: Boolean, maxSide: Int): Boolean = isJpeg && maxSide in 1..1024
+
+    fun sha1Hex(s: String): String =
+        MessageDigest.getInstance("SHA-1").digest(s.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    /** 磁盘缓存按原始 URL 索引，跨尺寸复用同一份编码字节。 */
+    fun diskKey(url: String): String = sha1Hex(url)
+
+    /** 内存缓存键纳入目标长边，避免卡片缩略图与全屏图互相覆盖。 */
+    fun memKey(url: String, maxSide: Int): String = sha1Hex("$url#$maxSide")
+
+    /** JPEG APP1 Exif 的 Orientation；非 JPEG 或无 EXIF 返回 1。 */
+    fun exifOrientation(bytes: ByteArray): Int {
+        if (!isJpeg(bytes)) return 1
+        var p = 2
+        val n = bytes.size
+        while (p + 4 <= n) {
+            if (bytes[p] != 0xFF.toByte()) { p++; continue }
+            while (p < n && bytes[p] == 0xFF.toByte()) p++
+            if (p >= n) break
+            val marker = bytes[p++].toInt() and 0xFF
+            if (marker == 0xD9 || marker == 0xDA) break
+            if (marker == 0x01 || marker in 0xD0..0xD7) continue
+            if (p + 2 > n) break
+            val len = ((bytes[p].toInt() and 0xFF) shl 8) or (bytes[p + 1].toInt() and 0xFF)
+            if (len < 2 || p + len > n) break
+            val seg = p + 2
+            val segLen = len - 2
+            if (marker == 0xE1 && segLen >= 8 &&
+                bytes[seg] == 'E'.code.toByte() && bytes[seg + 1] == 'x'.code.toByte() &&
+                bytes[seg + 2] == 'i'.code.toByte() && bytes[seg + 3] == 'f'.code.toByte() &&
+                bytes[seg + 4] == 0.toByte() && bytes[seg + 5] == 0.toByte()
+            ) {
+                return readExifOrientation(bytes, seg + 6, seg + segLen)
+            }
+            p += len
+        }
+        return 1
+    }
+
+    private fun readExifOrientation(b: ByteArray, start: Int, end: Int): Int {
+        if (start + 8 > end) return 1
+        val le = b[start] == 'I'.code.toByte() && b[start + 1] == 'I'.code.toByte()
+        val be = b[start] == 'M'.code.toByte() && b[start + 1] == 'M'.code.toByte()
+        if (!le && !be) return 1
+        fun u16(i: Int): Int =
+            if (le) (b[i].toInt() and 0xFF) or ((b[i + 1].toInt() and 0xFF) shl 8)
+            else ((b[i].toInt() and 0xFF) shl 8) or (b[i + 1].toInt() and 0xFF)
+        fun u32(i: Int): Long =
+            if (le) (b[i].toLong() and 0xFF) or ((b[i + 1].toLong() and 0xFF) shl 8) or
+                ((b[i + 2].toLong() and 0xFF) shl 16) or ((b[i + 3].toLong() and 0xFF) shl 24)
+            else ((b[i].toLong() and 0xFF) shl 24) or ((b[i + 1].toLong() and 0xFF) shl 16) or
+                ((b[i + 2].toLong() and 0xFF) shl 8) or (b[i + 3].toLong() and 0xFF)
+        if (u16(start + 2) != 42) return 1
+        val offset = u32(start + 4)
+        if (offset < 0 || offset > (end - start - 2).toLong()) return 1
+        val ifd = start + offset.toInt()
+        val count = min(u16(ifd), 512)
+        for (i in 0 until count) {
+            val e = ifd + 2 + i * 12
+            if (e + 12 > end) break
+            if (u16(e) == 0x0112) {
+                val v = u16(e + 8)
+                return if (v in 1..8) v else 1
+            }
+        }
+        return 1
+    }
+
+    fun needsSwap(orientation: Int): Boolean = orientation in 5..8
+
+    /** 把一行 ARGB 打包进裸 RGB 输出，返回新偏移。 */
+    fun appendRgbRow(argb: IntArray, out: ByteArray, offset: Int): Int {
+        var o = offset
+        for (px in argb) {
+            out[o++] = (px shr 16 and 0xFF).toByte()
+            out[o++] = (px shr 8 and 0xFF).toByte()
+            out[o++] = (px and 0xFF).toByte()
+        }
+        return o
     }
 }

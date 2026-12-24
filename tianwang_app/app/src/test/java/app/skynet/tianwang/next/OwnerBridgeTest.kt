@@ -12,7 +12,6 @@ class OwnerBridgeTest {
         assertTrue(OwnerBridge.Status(false, true, false).line().contains("self.owner.provision"))
         assertTrue(OwnerBridge.Status(false, false, true).line().contains("Dhizuku"))
         assertTrue(OwnerBridge.Status(false, false, false).line().contains("provision"))
-        assertTrue(OwnerBridge.Status(true, true, false).usable)
     }
 
     @Test

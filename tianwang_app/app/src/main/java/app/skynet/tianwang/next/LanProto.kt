@@ -1,5 +1,8 @@
 package app.skynet.tianwang.next
 
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
@@ -19,10 +22,14 @@ import java.security.SecureRandom
 object LanProto {
     const val DEFAULT_PORT = 18765
     const val MAX_LINE = 256 * 1024
+    const val MAX_REPLY_LINE = 8 * 1024 * 1024
     const val SERVICE_TYPE = "_skynet._tcp."
     const val MAX_SPEED_BYTES = 64 * 1024 * 1024
 
-    data class Target(val host: String, val port: Int = DEFAULT_PORT) {
+    data class Target(
+        val host: String,
+        val port: Int = DEFAULT_PORT,
+    ) {
         /** `[v6]:port` 或 `v4:port`，日志与工具入参都用这一种写法。 */
         fun endpoint(): String = "${bracket(host)}:$port"
     }
@@ -117,11 +124,8 @@ object LanProto {
                     val addr = ia.address ?: continue
                     val fam = familyOf(addr)
                     if (fam == Family.LOOPBACK || fam == Family.OTHER) continue
-                    val host = if (addr is Inet6Address && addr.isLinkLocalAddress) {
-                        "${addr.hostAddress}%${nif.name}"
-                    } else {
-                        addr.hostAddress ?: continue
-                    }
+                    val host = scopedHost(addr, nif.name)
+                    if (host.isBlank()) continue
                     out += LocalAddr(nif.name, host, fam, ia.networkPrefixLength.toInt())
                 }
             }
@@ -129,6 +133,35 @@ object LanProto {
         return out.sortedWith(
             compareByDescending<LocalAddr> { score(it.family) }.thenBy { it.iface }
         )
+    }
+
+    /** 链路本地 IPv6 补 `%网卡`；已知网卡名优先，否则按地址反查。 */
+    fun scopedHost(addr: InetAddress, iface: String? = null): String {
+        val raw = addr.hostAddress ?: return ""
+        if (addr !is Inet6Address || !addr.isLinkLocalAddress || raw.contains('%')) return raw
+        val name = iface?.takeIf { it.isNotBlank() }
+            ?: runCatching { NetworkInterface.getByInetAddress(addr)?.name }.getOrNull()
+        return if (name.isNullOrBlank()) raw else "$raw%$name"
+    }
+
+    /** 按行读一帧；到达 EOF 且无字节时返回 null，超限抛异常，由调用方决定怎么报错。 */
+    fun readLine(input: InputStream, maxBytes: Int = MAX_LINE): String? {
+        val buf = ByteArrayOutputStream(256)
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (buf.size() == 0) null else buf.toString("UTF-8")
+            if (b == '\n'.code) return buf.toString("UTF-8")
+            if (buf.size() >= maxBytes) {
+                throw IllegalStateException("对端回包超过 ${maxBytes / 1024}KB")
+            }
+            buf.write(b)
+        }
+    }
+
+    fun writeLine(output: OutputStream, line: String) {
+        output.write(line.toByteArray(Charsets.UTF_8))
+        output.write('\n'.code)
+        output.flush()
     }
 
     /** 从地址字符串猜类型，给「对端给的地址能不能直连」这类提示用。 */

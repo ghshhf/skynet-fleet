@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.sp
 
 /**
  * 设置族：对照 DSH Go 拆得很细的设置面 —— interface / privacy / notification /
- * voice / media / performance / reply_prefs / language / safe_mode / background_guide。
+ * media / performance / reply_prefs / language / safe_mode / background_guide。
  *
  * 天网原来只有一个 SettingsScreen 大杂烩。这里按「一组开关 = 一页」拆开，
  * 每档开关都落 [KB]，页面之间不互相覆盖。开关只改本机标记，不谎称联动到
@@ -48,11 +48,6 @@ object SettingGroups {
         ToggleSpec("ntf_ask", "需要确认时提醒", "工具卡等你点头时提醒", true),
         ToggleSpec("ntf_fail", "失败提醒", "执行失败或断线时提醒", true),
         ToggleSpec("ntf_bg", "后台常驻提示", "前台服务被系统限制时提示"),
-    )
-    val voicePage = listOf(
-        ToggleSpec("voi_input", "语音输入", "长按说话转文字"),
-        ToggleSpec("voi_auto", "自动朗读回复", "回复完成后念出来"),
-        ToggleSpec("voi_local", "优先本地识别", "有本地模型时先走本机"),
     )
     val mediaPage = listOf(
         ToggleSpec("med_preview", "图片预览", "分享/生成的图先看再发", true),
@@ -120,8 +115,6 @@ fun ToggleGroupScreen(title: String, sub: String, items: List<ToggleSpec>) {
     "隐私与分享", "统计、打码、剪贴板与通知读取，默认最保守。", SettingGroups.privacyPage)
 @Composable fun NotificationSettingsScreen() = ToggleGroupScreen(
     "通知设置", "哪类事件该提醒你，逐档开关。", SettingGroups.notifyPage)
-@Composable fun VoiceSettingsScreen() = ToggleGroupScreen(
-    "语音设置", "语音输入、朗读、本地识别优先。", SettingGroups.voicePage)
 @Composable fun MediaSettingsScreen() = ToggleGroupScreen(
     "媒体设置", "图片/视频的预览、保存与压缩策略。", SettingGroups.mediaPage)
 @Composable fun PerformanceSettingsScreen() = ToggleGroupScreen(

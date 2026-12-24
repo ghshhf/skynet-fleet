@@ -169,15 +169,6 @@ _avail_cache = {}          # (host, port) -> (at, ok)
 _avail_lk = threading.Lock()
 
 
-def invalidate_available(host=None, port=None):
-    """起停 commander 之后主动清缓存——否则「刚起来」会在 TTL 内仍显示不可达。"""
-    with _avail_lk:
-        if host is None and port is None:
-            _avail_cache.clear()
-        else:
-            _avail_cache.pop((host or default_host(), int(port or default_port())), None)
-
-
 def available(host=None, port=None, ttl=None):
     """控制面是否可达（只探端口，不认证）—— 用于 probe 与「诚实报错」文案。
 

@@ -139,12 +139,8 @@ object ShareInbox {
 object ShareIntake {
     fun absorb(intent: Intent?): Boolean {
         val i = intent ?: return false
-        val action = i.action ?: return false
-        val text = when (action) {
-            Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)
-            Intent.ACTION_PROCESS_TEXT -> i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
-            else -> null
-        } ?: return false
+        if (i.action != Intent.ACTION_SEND) return false
+        val text = i.getStringExtra(Intent.EXTRA_TEXT) ?: return false
         val kind = when {
             text.trim().startsWith("http://", true) || text.trim().startsWith("https://", true) -> "link"
             else -> "text"

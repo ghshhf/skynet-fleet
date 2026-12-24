@@ -1,6 +1,5 @@
 package app.skynet.tianwang.next
 
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.UnknownHostException
 
@@ -73,12 +72,5 @@ object Dns6 {
         .map { it.host }
 
     /** 链路本地地址补上 `%网卡`；DNS 返回的地址没有作用域，补不出来就原样返回。 */
-    fun scoped(addr: InetAddress): String {
-        val host = addr.hostAddress ?: return "?"
-        if (addr is Inet6Address && addr.isLinkLocalAddress && addr.scopeId == 0) {
-            val iface = runCatching { java.net.NetworkInterface.getByInetAddress(addr)?.name }.getOrNull()
-            if (!iface.isNullOrBlank()) return "$host%$iface"
-        }
-        return host
-    }
+    fun scoped(addr: InetAddress): String = LanProto.scopedHost(addr).ifBlank { "?" }
 }

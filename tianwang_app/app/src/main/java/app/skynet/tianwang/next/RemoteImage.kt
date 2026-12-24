@@ -1,6 +1,7 @@
 package app.skynet.tianwang.next
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.foundation.Image
@@ -36,7 +37,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -54,9 +54,16 @@ import androidx.compose.ui.draw.alpha
  * 内存 LRU + 私有目录磁盘缓存，重复滑动不再重复吃流量。
  */
 object ImageCache {
+    const val CARD_MAX_SIDE = ImageDecodeLogic.CARD_MAX_SIDE
+    const val LIGHTBOX_MAX_SIDE = ImageDecodeLogic.LIGHTBOX_MAX_SIDE
     private const val MAX_BYTES = 2 * 1024 * 1024
+    private const val MAX_MEM_BYTES = 24 * 1024 * 1024
     private const val TTL = 7 * 24 * 3600_000L
-    private val mem = LruCache<String, ImageBitmap>(64)
+    private data class Entry(val image: ImageBitmap, val bytes: Int)
+    // 按字节而非条目数淘汰，避免几十张大缩略图把堆吃满。
+    private val mem = object : LruCache<String, Entry>(MAX_MEM_BYTES) {
+        override fun sizeOf(key: String, value: Entry): Int = value.bytes
+    }
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
@@ -65,13 +72,8 @@ object ImageCache {
     // 同时最多下 2 张图；卡片图不该拖慢正文加载。
     private val gate = Semaphore(2)
 
-    private fun key(url: String): String {
-        val d = MessageDigest.getInstance("SHA-1").digest(url.toByteArray())
-        return d.joinToString("") { "%02x".format(it) }
-    }
-
     private fun file(ctx: Context, url: String): File =
-        File(File(ctx.cacheDir, "preview_img").apply { mkdirs() }, key(url) + ".bin")
+        File(File(ctx.cacheDir, "preview_img").apply { mkdirs() }, ImageDecodeLogic.diskKey(url) + ".bin")
 
     private suspend fun download(url: String): ByteArray? = gate.withPermit {
         val req = Request.Builder().url(url)
@@ -84,7 +86,8 @@ object ImageCache {
             if (body.contentLength() > MAX_BYTES) return null
             val t = body.contentType()?.toString() ?: ""
             if (t.isNotBlank() && !t.startsWith("image/")) return null
-            val out = ByteArrayOutputStream()
+            val hint = body.contentLength().coerceIn(0L, MAX_BYTES.toLong()).toInt()
+            val out = ByteArrayOutputStream(hint)
             val buf = ByteArray(8192)
             body.byteStream().use { s ->
                 var total = 0
@@ -122,8 +125,10 @@ object ImageCache {
         }
     }
 
-    suspend fun load(ctx: Context, url: String): ImageBitmap? {
-        mem.get(url)?.let { return it }
+    /** 按目标长边采样、按需应用 EXIF 旋转；编码字节在磁盘按 URL 共享，内存按尺寸分键。 */
+    suspend fun load(ctx: Context, url: String, maxSide: Int = CARD_MAX_SIDE): ImageBitmap? {
+        val mk = ImageDecodeLogic.memKey(url, maxSide)
+        mem.get(mk)?.let { return it.image }
         val f = file(ctx, url)
         val bytes = if (f.exists() && System.currentTimeMillis() - f.lastModified() < TTL) {
             runCatching { f.readBytes() }.getOrNull()
@@ -133,15 +138,28 @@ object ImageCache {
         if (bytes.size < 64) return null
         val bound = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bound)
-        val maxSide = maxOf(bound.outWidth, bound.outHeight)
-        if (maxSide <= 0) return null
-        var sample = 1
-        while (maxSide / sample > 800) sample *= 2
-        val opt = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opt) ?: return null
-        val ib = bmp.asImageBitmap()
-        mem.put(url, ib)
-        return ib
+        if (bound.outWidth <= 0 || bound.outHeight <= 0) return null
+        val use565 = ImageDecodeLogic.use565(ImageDecodeLogic.isJpeg(bytes), maxSide)
+        val orientation = ImageDecodeLogic.exifOrientation(bytes)
+        var sample = ImageDecodeLogic.sampleSize(bound.outWidth, bound.outHeight, maxSide)
+        while (true) {
+            val opt = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = if (use565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+            }
+            val bmp = runCatching {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opt)
+            }.getOrNull()
+            if (bmp != null) {
+                val out = ImageEngine.applyOrientation(bmp, orientation)
+                val bpp = if (out.config == Bitmap.Config.RGB_565) 2 else 4
+                val entry = Entry(out.asImageBitmap(), bpp * out.width * out.height)
+                mem.put(mk, entry)
+                return entry.image
+            }
+            if (sample >= ImageDecodeLogic.MAX_SAMPLE) return null
+            sample *= 2
+        }
     }
 }
 

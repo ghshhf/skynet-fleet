@@ -56,6 +56,7 @@ fun FleetScreen(modifier: Modifier = Modifier) {
     var dev by remember { mutableStateOf<DeviceProfile?>(null) }
     var plan by remember { mutableStateOf<InferencePlan?>(null) }
     var snap by remember { mutableStateOf<FleetSnapshot?>(null) }
+    var loadErr by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
@@ -67,7 +68,9 @@ fun FleetScreen(modifier: Modifier = Modifier) {
             if (firstLocal != null) plan = Dev.plan(App.ctx, firstLocal.fileMb, Prefs.mode, firstLocal)
         }
         if (Net.hasConfig()) {
-            runCatching { Net.getNodes() }.onSuccess { snap = it }
+            runCatching { Net.getNodes() }
+                .onSuccess { snap = it }
+                .onFailure { loadErr = it.message ?: it.javaClass.simpleName }
         }
         loading = false
     }
@@ -159,7 +162,8 @@ fun FleetScreen(modifier: Modifier = Modifier) {
                     Text(
                         when {
                             !Net.hasConfig() -> "可选：在「设置」登记局域网节点"
-                            s == null -> "数据未到，不显示占位节点"
+                            s == null -> if (loadErr.isBlank()) "数据未到，不显示占位节点" else "数据未到：$loadErr"
+                            s.err.isNotBlank() -> "数据未到：${s.err}"
                             s.cpAvailable -> "控制面可用 · 注册表已连"
                             else -> "控制面不可用${if (s.cpErr.isBlank()) "" else "：" + s.cpErr}"
                         },
@@ -178,7 +182,7 @@ fun FleetScreen(modifier: Modifier = Modifier) {
         }
 
         val s = snap
-        if (s != null) {
+        if (s != null && s.err.isBlank()) {
             val all = buildList {
                 s.self?.let { add(it) }
                 addAll(s.nodes)

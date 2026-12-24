@@ -2,7 +2,6 @@ package app.skynet.tianwang.next
 
 import android.content.Context
 import android.os.Build
-import java.io.File
 
 /**
  * 能力上限由**通道**决定，不由模型决定。
@@ -17,7 +16,6 @@ enum class PermState(val label: String) {
     READY("可用"),
     NEEDS_GRANT("待授权"),
     NEEDS_SHIZUKU("需 Shizuku"),
-    NEEDS_ROOT("需 Root"),
     UNSUPPORTED("不适用"),
 }
 
@@ -29,7 +27,6 @@ data class PermEnv(
     val shizukuAuthorized: Boolean = false,
     val shellBound: Boolean = false,
     val screenshotSupported: Boolean = true,
-    val rootAvailable: Boolean = false,
     val deviceOwner: Boolean = false,
     val lanRunning: Boolean = false,
     val ddnsConfigured: Boolean = false,
@@ -93,10 +90,6 @@ object Perms {
                 if (env.notificationGranted) "已可用：self.notif.list"
                 else "系统设置 → 通知使用权 → 勾选「天网 Next」",
             ),
-            PermRow(
-                "clipboard", "读写剪贴板", "普通权限", PermState.READY,
-                "已可用；Android 10+ 后台读剪贴板可能被系统拒绝",
-            ),
             PermRow("shell.exec", "跨 App shell（uid 2000）", "Shizuku", shizukuState(env), shizukuNext(env)),
             PermRow("settings.put", "改系统设置（secure / global）", "Shizuku", shizukuState(env), shizukuNext(env)),
             PermRow("app.install", "安装 / 卸载应用", "Shizuku", shizukuState(env), shizukuNext(env)),
@@ -146,12 +139,6 @@ object Perms {
                 "device.reboot", "远程重启设备", "设备所有者",
                 if (env.deviceOwner) PermState.READY else PermState.NEEDS_GRANT, ownerNext(env),
             ),
-            PermRow(
-                "root", "root shell", "Root",
-                if (env.rootAvailable) PermState.READY else PermState.NEEDS_ROOT,
-                if (env.rootAvailable) "检测到 su：可自建 root 通道（未接）"
-                else "未检测到 root；Shizuku 已覆盖绝大多数需要",
-            ),
         )
     }
 
@@ -176,7 +163,6 @@ object Perms {
                     else -> "未运行"
                 }
             ).append('\n')
-            append("Root：").append(if (env.rootAvailable) "检测到 su" else "未检测到").append('\n')
             append("设备所有者：").append(if (env.deviceOwner) "已就绪" else "未就绪").append('\n')
             append("局域网直连：").append(if (env.lanRunning) "运行中" else "未启动").append('\n')
             append("动态 IPv6 名字：").append(
@@ -189,7 +175,7 @@ object Perms {
             append("—— 可用 ").append(count[PermState.READY] ?: 0)
             append(" / 待授权 ").append(count[PermState.NEEDS_GRANT] ?: 0)
             append(" / 需 Shizuku ").append(count[PermState.NEEDS_SHIZUKU] ?: 0)
-            append(" / 不适用 ").append((count[PermState.UNSUPPORTED] ?: 0) + (count[PermState.NEEDS_ROOT] ?: 0))
+            append(" / 不适用 ").append(count[PermState.UNSUPPORTED] ?: 0)
             append(" ——\n")
             for (r in list) {
                 append("· ").append(r.id.padEnd(15))
@@ -214,20 +200,10 @@ object Perms {
             shizukuAuthorized = sz.authorized,
             shellBound = ShizukuBridge.bound(),
             screenshotSupported = Build.VERSION.SDK_INT >= 30,
-            rootAvailable = hasRootHint(),
             deviceOwner = OwnerBridge.status(ctx).deviceOwner,
             lanRunning = LanHub.running,
             ddnsConfigured = Prefs.ddnsProvider != Ddns.PROVIDER_OFF,
             ddnsPublished = Prefs.ddnsEnabled && Prefs.ddnsLastIp.isNotBlank(),
         )
     }
-
-    /** 只看 su 文件在不在，不执行任何命令；只作为「有没有 root」的弱提示。 */
-    fun hasRootHint(): Boolean = ROOT_PATHS.any {
-        runCatching { File(it).exists() }.getOrDefault(false)
-    }
-
-    private val ROOT_PATHS = listOf(
-        "/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su",
-    )
 }

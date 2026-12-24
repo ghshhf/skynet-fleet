@@ -2,7 +2,6 @@ package app.skynet.tianwang.next
 
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -123,7 +122,7 @@ class LanServer(
         val input = BufferedInputStream(socket.getInputStream(), 64 * 1024)
         val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
 
-        val first = readLine(input) ?: return
+        val first = LanProto.readLine(input) ?: return
         val head = runCatching { JSONObject(first) }.getOrNull()
         if (head == null) {
             errorLine(output, "首帧不是 JSON")
@@ -143,7 +142,6 @@ class LanServer(
                     .put("lan", "ok")
                     .put("name", deviceName)
                     .put("proto", 1)
-                    .put("ipv6", LanProto.localAddresses().any { it.host.contains(':') })
                 // 自述字段可以被 meta 补，但不能覆盖 lan/name/proto 这些协议字段。
                 runCatching { meta() }.getOrNull()?.let { extra ->
                     val keys = extra.keys()
@@ -152,7 +150,7 @@ class LanServer(
                         if (!reply.has(k)) reply.put(k, extra.get(k))
                     }
                 }
-                writeLine(output, reply.toString())
+                LanProto.writeLine(output, reply.toString())
             }
             else -> {
                 errorLine(output, "首帧必须是 hello 或 speed")
@@ -161,7 +159,7 @@ class LanServer(
         }
 
         while (true) {
-            val line = readLine(input) ?: break
+            val line = LanProto.readLine(input) ?: break
             if (line.isBlank()) continue
             // 测速可以复用已鉴权的连接：hello 之后直接发一条 speed 头，后面跟二进制。
             val probe = runCatching { JSONObject(line) }.getOrNull()
@@ -180,7 +178,7 @@ class LanServer(
                         .put("message", "手机内部错误：${t.javaClass.simpleName}"))
                     .toString()
             } ?: continue
-            writeLine(output, reply)
+            LanProto.writeLine(output, reply)
         }
     }
 
@@ -195,7 +193,7 @@ class LanServer(
         val started = System.nanoTime()
 
         if (down) {
-            writeLine(output, JSONObject().put("lan", "speed").put("ok", true).put("bytes", bytes).toString())
+            LanProto.writeLine(output, JSONObject().put("lan", "speed").put("ok", true).put("bytes", bytes).toString())
             var left = bytes
             while (left > 0) {
                 val n = minOf(left, buf.size)
@@ -210,10 +208,16 @@ class LanServer(
                 if (n < 0) break
                 left -= n
             }
+            if (left > 0) {
+                LanProto.writeLine(output, JSONObject()
+                    .put("lan", "speed").put("ok", false)
+                    .put("err", "对端提前断开，未传完 $bytes 字节").toString())
+                return
+            }
         }
 
         val ms = (System.nanoTime() - started) / 1_000_000.0
-        writeLine(output, JSONObject()
+        LanProto.writeLine(output, JSONObject()
             .put("lan", "speed")
             .put("ok", true)
             .put("bytes", bytes)
@@ -222,24 +226,7 @@ class LanServer(
             .toString())
     }
 
-    private fun readLine(input: InputStream): String? {
-        val buf = ByteArrayOutputStream(256)
-        while (true) {
-            val b = input.read()
-            if (b < 0) return if (buf.size() == 0) null else buf.toString("UTF-8")
-            if (b == '\n'.code) return buf.toString("UTF-8")
-            if (buf.size() >= LanProto.MAX_LINE) return null
-            buf.write(b)
-        }
-    }
-
-    private fun writeLine(output: OutputStream, line: String) {
-        output.write(line.toByteArray(Charsets.UTF_8))
-        output.write('\n'.code)
-        output.flush()
-    }
-
     private fun errorLine(output: OutputStream, message: String) {
-        writeLine(output, JSONObject().put("lan", "error").put("err", message).toString())
+        LanProto.writeLine(output, JSONObject().put("lan", "error").put("err", message).toString())
     }
 }

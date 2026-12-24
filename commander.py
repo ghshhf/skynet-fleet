@@ -3,8 +3,8 @@
 - 节点密码认证后注册，获得会话令牌；注册带 capabilities[]；
 - 维持节点表 + 心跳；离线命令进队列，上线自动重放（Phase 4 体验）；
 - 持有 SharedContext（L3 跨设备记忆，海马体）；节点经协议读写；
-- 配对设备一次性令牌（卸载闸门 ②）；她的能力请求路由到用户批准（P4）。
-- 运维侧 REPL：nodes / exec / broadcast / push / pull / ctx_* / token / cap / queue。
+- 她的能力请求路由到用户批准（P4）；作业与产物走 fleet.jobs / fleet.artifacts。
+- 运维侧 REPL：nodes / exec / broadcast / push / pull / ctx_* / cap / queue / job / artifact。
 
 用法：
   python commander.py                      # 服务 + REPL（本机控他机）
@@ -65,9 +65,6 @@ _QUEUE_LK = threading.Lock()
 QUEUE_PATH = os.environ.get(
     "FLEET_QUEUE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_queue.json"))
 
-TOKENS = {}                              # token -> {node, purpose, exp}
-_TOKEN_LK = threading.Lock()
-
 # 入网凭据账本（PSK 哈希 -> 绑定的节点名）。扫码入网后节点用它认证，撤销也在这里。
 ENROLL_LEDGER = os.environ.get(
     "FLEET_ENROLL_LEDGER",
@@ -86,17 +83,6 @@ RULES_PATH = os.environ.get(
     "FLEET_RULES",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_automation", "adskip_rules.json"))
 _RULES_MOD = None
-
-# 发现账本：局域网里「看见过」的设备。**不等于入网**，只是记下来供人过目。
-DISCOVERY_PATH = os.environ.get(
-    "FLEET_DISCOVERY_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "discovered.json"))
-
-# 扩散扫描账本：整个网段的在场设备（含多网段）。与发现账本分开存，
-# 因为一个是「精细指纹」、一个是「全段底数」，混在一起会看不出哪条路生效。
-SWEEP_PATH = os.environ.get(
-    "FLEET_SWEEP_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "swept.json"))
 
 # ---- 多控制面仲裁（一个意图绝不割裂）----
 # 全编队只有一个领袖控制面能发令；其它待机（只读 REPL），领袖死了备用自动接管。
@@ -175,24 +161,18 @@ def _session_cleanup(name):
     留一枚凭据在账本里，等于把那台机器的钥匙挂在门上——机器换人用，
     下一个人照样能认证进来。清理项：
       ① 入网凭据（PSK）——撤了它才真的进不来；
-      ② 卸载/配对令牌（内存）——同机会话内签发的令牌一并作废；
-      ③ 该节点的离线队列——临时机不会「下次上线」，留着就是永久垃圾命令；
-      ④ 写流水审计——清了几样要有据可查（E-7 可逐条删）。
+      ② 该节点的离线队列——临时机不会「下次上线」，留着就是永久垃圾命令；
+      ③ 写流水审计——清了几样要有据可查（E-7 可逐条删）。
 
     诚实边界：L3 里它写过的上下文**不清**（那是编队的记忆，属于她/用户，
     不属于那台机器）；节点自己沙箱目录里的文件也不清（不在本进程权限范围内，
     由节点的 --session 模式自己负责）。
     """
-    out = {"psk": 0, "tokens": 0, "queued": 0}
+    out = {"psk": 0, "queued": 0}
     try:
         out["psk"] = enroll.revoke(ENROLL_LEDGER, name)
     except enroll.EnrollError as e:
         print(f"  [清理] 入网账本不可用，跳过 PSK 撤销：{e}", flush=True)
-    with _TOKEN_LK:
-        gone = [t for t, v in TOKENS.items() if v.get("node") == name]
-        for t in gone:
-            TOKENS.pop(t, None)
-        out["tokens"] = len(gone)
     with _QUEUE_LK:
         q = OFFLINE_QUEUE.pop(name, [])
         if q:
@@ -204,7 +184,7 @@ def _session_cleanup(name):
     try:
         _journal().log(
             "task", name,
-            f"临时节点下机清理：凭据 {out['psk']} 枚 / 令牌 {out['tokens']} 个 / "
+            f"临时节点下机清理：凭据 {out['psk']} 枚 / "
             f"丢弃排队命令 {out['queued']} 条",
             topic=f"node:forget:{name}", status="done")
     except Exception:
@@ -227,7 +207,7 @@ def _apply_hits(name, hits):
         elif a == "cleanup":
             out = _session_cleanup(name)
             print(f"  [策略:{rname}] 临时节点凭据已清："
-                  f"凭据 {out['psk']} / 令牌 {out['tokens']} / 排队 {out['queued']}", flush=True)
+                  f"凭据 {out['psk']} / 排队 {out['queued']}", flush=True)
         elif a == "drop":
             _drop_node_silent(name)
             print(f"  [策略:{rname}] {name} 已从节点表摘除", flush=True)
@@ -281,7 +261,7 @@ def _drop_node_silent(name):
     「钥匙留在门上」正是这个项目最不能犯的错。
 
     所以：摘之前先看它是不是临时节点（info.session），是就先补一个 session_end
-    事件，让「临时节点-下机即清」策略照常执行（撤 PSK / 作废令牌 / 丢队列）。
+    事件，让「临时节点-下机即清」策略照常执行（撤 PSK / 丢队列）。
 
     与 `_drop_node` 的差别只在**要不要发 node_offline**：硬断线时连接已经没了，
     再发一次 node_offline 会重复降级告警。
@@ -583,18 +563,10 @@ def _restore_queue():
     return saved
 
 
-def _issue_token(name, purpose="uninstall"):
-    tok = os.urandom(8).hex()
-    with _TOKEN_LK:
-        TOKENS[tok] = {"node": name, "purpose": purpose, "exp": time.time() + 600}
-    return tok
-
-
 def _auth_ok(name, pw, global_pw):
     """认证两路：①全局安装密码 ②扫码入网的节点凭据（绑死节点名）。
 
-    凭据走 `enroll` 账本而不是内存里的 `TOKENS`——TOKENS 是「卸载令牌」，10 分钟过期；
-    节点凭据必须扛得住重启，两者寿命不同，不能混用一份表。
+    凭据走 `enroll` 账本：节点凭据必须扛得住重启，不能用只活在内存里的临时串。
     """
     if pw and global_pw and hmac.compare_digest(pw.encode("utf-8"), global_pw.encode("utf-8")):
         return True
@@ -678,31 +650,12 @@ def _handle_node(conn, password):
                 if DEBUG:
                     print(f"[dbg] <- {name} {t} id={m.get('id')}", flush=True)
                 _resolve_pending(m.get("id"), m)
-            elif t == common.CAPABILITIES:
-                # 节点不报能力名，还报「说明书」（参数 schema）——编排据此知道怎么调它
-                def _upd(d):
-                    if d.get(name):
-                        d[name]["capabilities"] = m.get("caps", [])
-                        if m.get("specs"):
-                            d[name]["capability_specs"] = m["specs"]
-                REGISTRY.with_lock(_upd)
-                REGISTRY.observe(name, {"capabilities": m.get("caps", [])})
             elif t == common.CTX_PUT:
                 r = _ctx().put(m.get("ns"), m.get("key"), m.get("val"))
                 common.send_msg(conn, {"t": common.CTX_PUT_RESULT, "id": m.get("id"), **r})
             elif t == common.CTX_GET:
                 r = _ctx().get(m.get("ns"), m.get("key"))
                 common.send_msg(conn, {"t": common.CTX_GET_RESULT, "id": m.get("id"), **r})
-            elif t == common.CTX_SEARCH:
-                r = _ctx().search(m.get("ns"), m.get("query", ""), m.get("k", 10))
-                common.send_msg(conn, {"t": common.CTX_SEARCH_RESULT, "id": m.get("id"), "rows": r})
-            elif t == common.CTX_DEL:
-                r = _ctx().delete(m.get("ns"), m.get("key"))
-                common.send_msg(conn, {"t": common.CTX_DEL_RESULT, "id": m.get("id"), **r})
-            elif t == common.TOKEN_REQUEST:
-                tok = _issue_token(name, m.get("purpose", "uninstall"))
-                common.send_msg(conn, {"t": common.TOKEN_RESULT, "id": m.get("id"), "token": tok})
-                print(f"[*] 节点 {name} 请求一次性令牌（{m.get('purpose')}），已下发: {tok}", flush=True)
             elif t == common.CAP_REQ:
                 _route_capability_request(name, m, conn)
             else:
@@ -1343,14 +1296,6 @@ def _ctx_del(ns, key):
     print("  ", _ctx().delete(ns, key))
 
 
-def _cmd_token(name):
-    if not _gate("token"):
-        return
-    tok = _issue_token(name, "uninstall")
-    print(f"  一次性令牌（配对设备经手机下发）：{tok}  （10min 有效）")
-    print(f"  卸载/停止时：install_windows.py --uninstall --name {name} --token {tok}")
-
-
 def _advertise():
     """载荷里写「节点该往哪儿连」的地址。
 
@@ -1864,7 +1809,7 @@ def _cmd_ui(node, package, use_vision=False, rounds=6):
         print("   ", line)
 
 
-def _cmd_sweep(save=True):
+def _cmd_sweep():
     """扩散扫描：把「ARP 表里有的」扩成「整个网段在场的」。
 
     与 discover 的分工（两个不是重复的）：
@@ -1889,22 +1834,15 @@ def _cmd_sweep(save=True):
         print(f"  周边 WiFi {len(w['networks'])} 个")
     elif w.get("note"):
         print("  ·", w["note"])
-    if save:
-        try:
-            with open(SWEEP_PATH, "w", encoding="utf-8") as f:
-                json.dump(r, f, ensure_ascii=False, indent=2)
-            print(f"  已记入扫描账本 {SWEEP_PATH}（{r.get('count', 0)} 台）")
-        except OSError as e:
-            print(f"  账本写入失败: {e}")
     return r
 
 
-def _cmd_discover(save=True, do_ports=True):
+def _cmd_discover(do_ports=True):
     """主动发现局域网设备：自己不报名也要把它们找出来。
 
     三条路：组播询问（SSDP/mDNS，设备自报型号最准）+ 邻居表/OUI（零打扰）
     + 特征端口组合（海康 9000+554+23+8080 这类招牌组合）。
-    铁律：**只探测、不入网**。发现结果进账本，要变成节点仍需在设备上装 agent 并入网。
+    铁律：**只探测、不入网**。结果直接打印，要变成节点仍需在设备上装 agent 并入网。
     """
     if not _gate("discover"):
         return None
@@ -1912,13 +1850,6 @@ def _cmd_discover(save=True, do_ports=True):
     print("  扫描中（组播 + 邻居表 + 端口指纹）…", flush=True)
     r = disc.discover(do_ports=do_ports)
     print(disc.format_table(r))
-    if save:
-        try:
-            with open(DISCOVERY_PATH, "w", encoding="utf-8") as f:
-                json.dump(r, f, ensure_ascii=False, indent=2)
-            print(f"  已记入发现账本 {DISCOVERY_PATH}（{r.get('count', 0)} 台）")
-        except OSError as e:
-            print(f"  账本写入失败: {e}")
     print("  发现 != 入网：这些设备只是「看见了」，要纳入编队得在它上面装 agent 再 enroll。")
     return r
 
@@ -2153,7 +2084,7 @@ def _cmd_intent(text):
 def repl():
     print("cmd> nodes | exec <节点> <命令> | broadcast <命令> | push <节点> <文件> | pull <节点> <远程> [输出]")
     print("      | ctx_put <ns> <key> <值> | ctx_get <ns> <key> | ctx_search <ns> <查询> | ctx_del <ns> <key>")
-    print("      | token <节点> | queue <节点> | compute <提示词> | computemap <p1;p2;...> | computepool")
+    print("      | queue <节点> | compute <提示词> | computemap <p1;p2;...> | computepool")
     print("      | relay_fetch <节点> <URL>   # 经节点 SkyNet relay 代取网页（节点需先 --relay-port 启动 relay）")
     print("      | enroll <节点> [有效期秒] | enroll_list | enroll_revoke <节点>   # 扫码入网（离线验签）")
     print("      | ui <节点> <包名|*> [--vision] | rules | rules_get [版本] | rules_put <文件> [备注] | rules_rollback <版本>")
@@ -2174,6 +2105,8 @@ def repl():
     print("      | can <能力>                # 能力自描述：谁能干这件事 + 参数怎么填")
     print("      | nodecaps                  # 编队能力总览（与 caps 分工：那个是她的能力矩阵）")
     print("      | audit [n]                 # 控制面审计流水（谁在什么时候调了什么）")
+    print("      | job submit <cap> [JSON] | job list [状态] | job show <id> | job cancel <id> | job reap | job pump <节点>")
+    print("      | artifact list [kind] | artifact get <id> [输出路径] | artifact put <路径> [kind] | artifact gc")
     while True:
         try:
             line = input("cmd> ").strip()
@@ -2228,9 +2161,6 @@ def repl():
             sp = rest.split(" ", 1)
             if len(sp) == 2:
                 _ctx_del(sp[0], sp[1])
-        elif op == "token":
-            if rest:
-                _cmd_token(rest)
         elif op == "enroll":
             sp = rest.split()
             if sp:
@@ -2330,7 +2260,7 @@ def repl():
 def self_test(host, port, password):
     """本地回路自检：起服务 + 多节点，证明身体 Phase 0–4 + 她授权闭环 + 反向推送。"""
     global SELF_TEST, RULES_PATH, QUEUE_PATH, PERSONA_PATH, ENROLL_LEDGER, JOURNAL_PATH
-    global ARBITER_PATH, SWEEP_PATH, DISCOVERY_PATH, NODES_PATH, REGISTRY
+    global ARBITER_PATH, NODES_PATH, REGISTRY
     SELF_TEST = True
     os.environ["FLEET_CTX"] = ":memory:"
     # 自检不碰 ~/.fleet 下的真实密钥：给本进程一份固定测试密钥
@@ -2345,14 +2275,11 @@ def self_test(host, port, password):
     JOURNAL_PATH = os.path.join(tdir, f"fleet_journal_st_{os.getpid()}.db")
     # 仲裁状态也走临时文件：自检里要模拟「另一台更高 rank 的控制面」
     ARBITER_PATH = os.path.join(tdir, f"fleet_arbiter_st_{os.getpid()}.json")
-    # 扫描/发现账本同样不能落到仓库里（一次自检就能写出一份真设备清单）
-    SWEEP_PATH = os.path.join(tdir, f"fleet_sweep_st_{os.getpid()}.json")
-    DISCOVERY_PATH = os.path.join(tdir, f"fleet_discovered_st_{os.getpid()}.json")
     # 节点表也走临时文件：一次自检不该往 ~/.fleet 留下一堆假节点历史
     NODES_PATH = os.path.join(tdir, f"fleet_nodes_st_{os.getpid()}.json")
     REGISTRY = registry.NodeTable(NODES_PATH, interval=0)
     for _p in (RULES_PATH, QUEUE_PATH, PERSONA_PATH, ENROLL_LEDGER, JOURNAL_PATH,
-               ARBITER_PATH, SWEEP_PATH, DISCOVERY_PATH, NODES_PATH):
+               ARBITER_PATH, NODES_PATH):
         if os.path.exists(_p):
             os.remove(_p)
     import node_agent
@@ -2458,13 +2385,12 @@ def self_test(host, port, password):
     if not _wait_online("PC-Net"):
         raise AssertionError("PC-Net 在 10 秒内没有上线（session 模式应已上报）")
     print("  上线: True（session 模式已上报）")
-    # 预置「能再进来」的东西：一枚入网凭据 + 一条排队命令 + 一枚卸载令牌。
+    # 预置「能再进来」的东西：一枚入网凭据 + 一条排队命令。
     # 不预置就分不清「清理跑过了」和「本来就没东西可清」。
     _psk = "psk-" + os.urandom(6).hex()
     enroll.register_psk(ENROLL_LEDGER, _psk, "PC-Net")
     _enqueue("PC-Net", "echo 网吧那台不会真的回来了")
-    _net_tok = _issue_token("PC-Net", "uninstall")
-    print(f"  预置：凭据 1 枚 / 排队 1 条 / 令牌 1 个 -> 下机应全清")
+    print(f"  预置：凭据 1 枚 / 排队 1 条 -> 下机应全清")
     sk = REGISTRY.with_lock(lambda d: (d.get("PC-Net") or {}).get("sock"))
     # 🔴 要测的是「**真下机**」这条路径 ⇒ 必须先让客户端**别再重连**。
     #   否则 node_agent 3 秒后就重连并同名接管服务端注册表，
@@ -2485,9 +2411,7 @@ def self_test(host, port, password):
         _left_psk = [r for r in enroll.list_psks(ENROLL_LEDGER) if r["node"] == "PC-Net"]
         with _QUEUE_LK:
             _left_q = len(OFFLINE_QUEUE.get("PC-Net", []))
-        with _TOKEN_LK:
-            _left_tok = sum(1 for v in TOKENS.values() if v.get("node") == "PC-Net")
-        if not _left_psk and not _left_q and not _left_tok:
+        if not _left_psk and not _left_q:
             break
         time.sleep(0.05)
     print(f"  下机后在线: {bool(REGISTRY.with_lock(lambda d: d.get('PC-Net')))}"
@@ -2495,11 +2419,8 @@ def self_test(host, port, password):
     left_psk = [r for r in enroll.list_psks(ENROLL_LEDGER) if r["node"] == "PC-Net"]
     with _QUEUE_LK:
         left_q = len(OFFLINE_QUEUE.get("PC-Net", []))
-    with _TOKEN_LK:
-        left_tok = sum(1 for v in TOKENS.values() if v.get("node") == "PC-Net")
-    print(f"  清理结果：凭据余 {len(left_psk)} / 排队余 {left_q} / 令牌余 {left_tok}"
-          f"（应全 0）")
-    assert not left_psk and not left_q and not left_tok, (left_psk, left_q, left_tok)
+    print(f"  清理结果：凭据余 {len(left_psk)} / 排队余 {left_q}（应全 0）")
+    assert not left_psk and not left_q, (left_psk, left_q)
     _audit = [r for r in _journal().recent(hours=1, kinds=("task",))
               if "临时节点下机清理" in (r.get("body") or "")]
     print(f"  审计留痕：流水里有 {len(_audit)} 条清理记录（E-7 可逐条删）")
@@ -2528,7 +2449,6 @@ def self_test(host, port, password):
     }))
     _r_psk = "psk-" + os.urandom(6).hex()
     enroll.register_psk(ENROLL_LEDGER, _r_psk, _TESTNAME)
-    _r_tok = _issue_token(_TESTNAME, "uninstall")
     # 2) 同名重连：新世代接管（这正是 node_agent 重连时发生的事）
     REGISTRY.with_lock(lambda d: d.__setitem__(_TESTNAME, {
         "sock": None, "token": "t-new", "gen": _gen_new,
@@ -2540,24 +2460,18 @@ def self_test(host, port, password):
     _still_here = bool(REGISTRY.with_lock(lambda d: d.get(_TESTNAME)))
     _cur_gen = REGISTRY.with_lock(lambda d: (d.get(_TESTNAME) or {}).get("gen"))
     _r_left_psk = [r for r in enroll.list_psks(ENROLL_LEDGER) if r["node"] == _TESTNAME]
-    with _TOKEN_LK:
-        _r_left_tok = sum(1 for v in TOKENS.values() if v.get("node") == _TESTNAME)
     print(f"  旧连接收尾后仍在册: {_still_here}（应 True：新连接没被误杀）")
     print(f"  当前世代: {_cur_gen}（应等于新世代 {_gen_new}）")
-    print(f"  重连后凭据余 {len(_r_left_psk)} / 令牌余 {_r_left_tok}（应各 1：节点还在线，不该清）")
+    print(f"  重连后凭据余 {len(_r_left_psk)}（应 1：节点还在线，不该清）")
     assert _dropped is None, "旧世代的收尾不该摘掉新世代的节点"
     assert _still_here, "旧连接的收尾把新连接误杀了（会变成幽灵节点）"
     assert _cur_gen == _gen_new, "节点条目被旧世代覆盖了"
     assert len(_r_left_psk) == 1, "节点还在线却把凭据清了（重连 ≠ 下机）"
-    assert _r_left_tok == 1, "节点还在线却把令牌清了（重连 ≠ 下机）"
     # 4) 现在真下机：新世代的连接断开 ⇒ 必须清理
     _drop_node(_TESTNAME, expect_gen=_gen_new)
     _r2 = [r for r in enroll.list_psks(ENROLL_LEDGER) if r["node"] == _TESTNAME]
-    with _TOKEN_LK:
-        _r2t = sum(1 for v in TOKENS.values() if v.get("node") == _TESTNAME)
-    print(f"  真下机后：凭据余 {len(_r2)} / 令牌余 {_r2t}（应各 0：钥匙不许留在门上）")
+    print(f"  真下机后：凭据余 {len(_r2)}（应 0：钥匙不许留在门上）")
     assert not _r2, "真下机了凭据却没清（钥匙留在门上）"
-    assert not _r2t, "真下机了令牌却没清"
 
     print("\n=== 反向推送 bootstrap（第三原则，loopback 校验）===", flush=True)
     # 端口 0 = 系统随机分配：并发自检时固定 9100 会直接撞 10048。
@@ -2580,9 +2494,6 @@ def self_test(host, port, password):
     _cmd_ui("Her-Phone", "com.demo.app")      # 无 adb：应回「规则来源=控制面 v1」，证明规则已下发
     _cmd_rules_rollback(1)
     print(f"  回滚后当前版本 = {_rules().list_versions(RULES_PATH)[0][0]}（应为 2，历史保留）")
-
-    print("\n=== 配对设备一次性令牌（卸载闸门 ②）===", flush=True)
-    _cmd_token("PC-A")
 
     print("\n=== 扫码入网（一次性载荷 / 离线验签 / 凭据绑节点）===", flush=True)
     uri = _cmd_enroll("PC-QR", ttl=600)

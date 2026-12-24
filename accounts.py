@@ -53,7 +53,7 @@ ORDER_OPS = (
     "rules_put", "rules_rollback", "enroll", "enroll_revoke", "token",
     "intent", "cap_grant", "accounts", "discover", "sweep",
     # 感知与手：扫描看底盘（nearby）；让手机动手（phone）
-    "nearby", "phone", "ir",
+    "nearby", "phone",
 )
 # 分号唯一允许的动作：看自己名下设备（只读）
 SUB_OPS = ("view_own",)

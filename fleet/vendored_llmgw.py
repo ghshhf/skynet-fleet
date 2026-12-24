@@ -38,10 +38,17 @@ LLMGW_CAPABILITIES = [
                params=(Param("messages", "json", True, "OpenAI 格式消息列表"),
                        Param("model", "str", doc="单模型；或用 models 给候选链"),
                        Param("models", "json", doc="候选模型链，前一个失败/限流自动换下一个"),
+                       Param("class", "str", doc="模型分类（claude/gpt/cn/coder/big/fast/vision/flash/auto），"
+                                                 "走分类链；与 model 二选一"),
+                       Param("cls", "str", doc="class 的别名"),
                        Param("endpoint", "str", doc="端点名 ofm/zen-gate 或自定义 base；缺省第一个可用"),
                        Param("key", "str", doc="自定义端点 key"),
                        Param("max_tokens", "int", doc="默认 1024"),
                        Param("temperature", "float", doc="缺省走网关默认"),
+                       Param("top_p", "float", doc="核采样概率；缺省走网关默认"),
+                       Param("tools", "json", doc="OpenAI function calling 工具列表"),
+                       Param("tool_choice", "json", doc="工具选择策略（auto/none/指定函数）"),
+                       Param("fanout", "int", doc="并发抢跑条数，默认 1（串行），上限 FANOUT_MAX"),
                        Param("timeout", "int", doc="秒，默认 120"),
                        Param("stream", "bool", doc="流式：返回 ttft_s/chunks/partial；"
                                                   "首字节前失败换上游，首字节后断流保留已得内容"),

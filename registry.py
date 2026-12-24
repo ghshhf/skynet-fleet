@@ -20,8 +20,7 @@ import time
 import common
 
 # 落盘字段白名单：宁少不多，新增字段要显式加进来，避免哪天把凭据顺手写出去
-KEEP = ("platform", "info", "capabilities", "models", "gpu", "ram_gb",
-        "session", "tags")
+KEEP = ("platform", "info", "capabilities")
 NEVER = ("sock", "token", "password", "psk", "secret")
 
 VERSION = 1

@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -83,11 +82,10 @@ import org.json.JSONObject
  * 的 [lan_mcp_server]，两者讲同一套「hello + tools/call」协议，本页只是它的控制器。
  */
 @Composable
-fun RemoteConsoleScreen(onBack: () -> Unit) {
+fun RemoteConsoleScreen() {
     val scope = rememberCoroutineScope()
     var running by remember { mutableStateOf(LanHub.running) }
     var port by remember { mutableStateOf(LanHub.port) }
-    var token by remember { mutableStateOf(Prefs.lanToken) }
 
     var peers by remember { mutableStateOf(LanHub.peers()) }
     var discovered by remember { mutableStateOf(LanHub.discovered()) }
@@ -234,7 +232,6 @@ fun RemoteConsoleScreen(onBack: () -> Unit) {
             val r = LanHub.start(App.ctx, rotate = false)
             running = LanHub.running
             port = LanHub.port
-            token = Prefs.lanToken
             if (!r.ok) resultText = "开直连失败：${r.err}"
         }
     }
@@ -480,7 +477,7 @@ fun RemoteConsoleScreen(onBack: () -> Unit) {
                         Text("  ${LanProto.bracket(it.host)}:$port  · ${it.family.label}",
                             fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface)
                     }
-                    Text("口令只在本机与对端之间用；不要发到群里或进截图。换口令：关掉再开。",
+                    Text("口令只在本机与对端之间用；不要发到群里或进截图。",
                         fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 4.dp))
                 } else {
@@ -538,7 +535,7 @@ fun RemoteConsoleScreen(onBack: () -> Unit) {
                 modifier = Modifier.padding(start = 4.dp, top = 6.dp))
         }
         peers.forEach { p ->
-            PeerRow(p = p, onlineHint = "",
+            PeerRow(p = p,
                 onClick = {
                     selected = p
                     meta = null
@@ -686,10 +683,7 @@ fun RemoteConsoleScreen(onBack: () -> Unit) {
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier
                                     .padding(end = 6.dp, bottom = 6.dp)
-                                    .clickable {
-                                        // 把工具名预填到参数框提示里，直接调用
-                                        doCall(p, t, argStr)
-                                    },
+                                    .clickable { doCall(p, t, argStr) },
                             ) {
                                 Text(t, fontSize = 10.5.sp,
                                     color = MaterialTheme.colorScheme.primary,
@@ -771,7 +765,6 @@ fun RemoteConsoleScreen(onBack: () -> Unit) {
 @Composable
 private fun PeerRow(
     p: PeerBook.Peer,
-    onlineHint: String,
     onClick: () -> Unit,
     onRemove: () -> Unit,
     selected: Boolean,

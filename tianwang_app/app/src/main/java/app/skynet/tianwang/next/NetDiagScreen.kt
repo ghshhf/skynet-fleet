@@ -12,6 +12,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** 把用户输入安全包成 shell 单引号字面量，防 `sh -c` 命令注入。 */
+private fun shQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
 /**
  * 网络诊断：手机自己用 /system/bin 里的 ping / ip / cat /etc/resolv.conf 看清楚
  * 自己的网络状况。纯 Android shell 层，不需要 proot、不需要联网（ping 本身是测连通性）。
@@ -48,12 +51,17 @@ fun NetDiagScreen() {
             Spacer(Modifier.height(8.dp))
             FeatureActions(
                 "Ping 公共 DNS" to { run("Ping 8.8.8.8", "ping -c 4 8.8.8.8") },
-                "Ping 网关" to { run("Ping 网关", "ip route 2>/dev/null || cat /proc/net/route") },
+                "Ping 网关" to {
+                    run("Ping 网关", """gw=${'$'}(ip route 2>/dev/null | awk '/^default/ {print ${'$'}3; exit}'); if [ -z "${'$'}gw" ]; then echo 未找到默认网关; else ping -c 4 "${'$'}gw"; fi""")
+                },
             )
             Spacer(Modifier.height(6.dp))
             FeatureActions(
-                "Ping 自定义" to { run("Ping $host", "ping -c 4 $host") },
-                "DNS 解析" to { run("DNS 解析 $host", "nslookup $host 2>/dev/null || getent hosts $host || cat /etc/resolv.conf") },
+                "Ping 自定义" to { val q = shQuote(host); run("Ping $host", "ping -c 4 $q") },
+                "DNS 解析" to {
+                    val q = shQuote(host)
+                    run("DNS 解析 $host", "nslookup $q 2>/dev/null || getent hosts $q || cat /etc/resolv.conf")
+                },
             )
             Spacer(Modifier.height(6.dp))
             FeatureActions(

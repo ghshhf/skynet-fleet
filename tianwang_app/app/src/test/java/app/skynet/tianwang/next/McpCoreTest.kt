@@ -44,6 +44,14 @@ class McpCoreTest {
     }
 
     @Test
+    fun initializeInstructionsDescribeSideEffectGate() {
+        val out = JSONObject(core().handleLine(req(1, "initialize").toString())!!)
+        val instructions = out.getJSONObject("result").getString("instructions")
+        assertTrue("说明要覆盖外部 MCP 的副作用闸门", instructions.contains("外部 MCP"))
+        assertTrue(instructions.contains("允许操作"))
+    }
+
+    @Test
     fun toolsListMarksSideEffects() {
         val out = JSONObject(core().handleLine(req(2, "tools/list").toString())!!)
         val tools = out.getJSONObject("result").getJSONArray("tools")

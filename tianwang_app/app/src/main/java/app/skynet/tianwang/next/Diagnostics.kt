@@ -104,10 +104,10 @@ object Diagnostics {
         sb.append("## 权限矩阵\n\n```\n")
         sb.append(Perms.format(env)).append("\n```\n\n")
 
-        sb.append("## 最近动作（内存审计，最多 20 条）\n\n")
+        sb.append("## 最近动作（本机审计，最多 20 条）\n\n")
         val acts = runCatching { ActionLog.list(20) }.getOrDefault(emptyList())
         if (acts.isEmpty()) {
-            sb.append("（本次启动还没有远控动作）\n")
+            sb.append("（还没有远控动作）\n")
         } else {
             for (a in acts) {
                 sb.append("- ").append(stamp(a.at)).append(" · ").append(a.name)
@@ -190,11 +190,6 @@ fun DiagnosticsScreen() {
                         MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            }
-            item {
-                TextButton(onClick = { note = "共 ${lines.size} 行 / ${text.length} 字" }) {
-                    Text("到底了 · 点这里看统计")
-                }
             }
         }
     }

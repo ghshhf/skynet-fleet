@@ -31,11 +31,9 @@
 
 全离线：不联网、不读外部数据、不碰真设备。
 """
-import json
 import os
 import random
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -215,43 +213,25 @@ def test_incremental_equiv():
 # ================================================================ ⑤ 探活不许自己抛
 
 def test_probe_never_raises():
-    print("\n⑤ re_llm 探活：models.json 是裸 list 时不许崩", flush=True)
+    print("\n⑤ re_llm 探活：后端链异常时不许崩", flush=True)
+    from fleet import ai_backends as AB
     from fleet import re_llm
-    tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
-                                      encoding="utf-8")
-    tmp.write(json.dumps([
-        {"name": "★裸list端点", "url": "http://127.0.0.1:1/v1", "id": "m1"},
-        {"name": "已下线端点", "url": "http://127.0.0.1:2/v1", "id": "m2"},
-    ]))
-    tmp.close()
-    old = re_llm.MODELS_JSON
-    re_llm.MODELS_JSON = tmp.name
     try:
         ok, why = re_llm.available()
-        check(ok is True, "裸 list 也能读出端点（ok=%r, why=%r）" % (ok, why))
-        check("裸list端点" in why, "读到的确实是 list 里的那条（%r）" % (why,))
-        ents = re_llm._live_entries()
-        check(len(ents) == 1, "「已下线」那条被跳过（实得 %d 条）" % len(ents))
+        check(isinstance(ok, bool) and isinstance(why, str) and why,
+              "available() 返回 (bool, 非空说明)")
+        old = AB.healthy_backends
+        try:
+            AB.healthy_backends = lambda: []
+            ok2, why2 = re_llm.available()
+            check(ok2 is False and why2, "无后端时返回 (False, 原因) 而不是抛")
+            AB.healthy_backends = lambda: (_ for _ in ()).throw(RuntimeError("weird"))
+            ok3, why3 = re_llm.available()
+            check(ok3 is False and why3, "后端状态异常时也不抛")
+        finally:
+            AB.healthy_backends = old
     except Exception as e:
         check(False, "探活抛异常了：%s: %s" % (type(e).__name__, e))
-    finally:
-        re_llm.MODELS_JSON = old
-        os.unlink(tmp.name)
-
-    # 垃圾内容也不许抛
-    tmp2 = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
-                                       encoding="utf-8")
-    tmp2.write('{"weird": 1}')
-    tmp2.close()
-    re_llm.MODELS_JSON = tmp2.name
-    try:
-        ok, why = re_llm.available()
-        check(ok is False and why, "无端点时返回 (False, 原因) 而不是抛")
-    except Exception as e:
-        check(False, "非法形状抛异常了：%s" % e)
-    finally:
-        re_llm.MODELS_JSON = old
-        os.unlink(tmp2.name)
 
 
 # ================================================================ ⑥ 单流切帧

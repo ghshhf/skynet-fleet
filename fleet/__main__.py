@@ -111,14 +111,12 @@ def _cmd_call(reg, cap_name, device="", args=None, assume_yes=False):
 
 
 def _cmd_crew(reg, as_json, argv):
-    """角色编队：名册 / 容量闸 / 契约。
+    """角色编队：名册 / 契约。
 
     子命令：
       roster           角色名册（谁、什么后端、能用哪些能力、能往下派几层）
-      gate             容量闸当前状态
       contract         五段式契约说明 + 给模型的格式条款
     """
-    from .agents import capacity as cap
     from .agents import contract as ct
     from .agents import roster
 
@@ -146,17 +144,6 @@ def _cmd_crew(reg, as_json, argv):
             return 1
         return 0
 
-    if sub == "gate":
-        gate = cap.CapacityGate(capacity=4, max_depth=1)
-        snap = gate.snapshot()
-        if as_json:
-            print(json.dumps(snap, ensure_ascii=False, indent=2))
-            return 0
-        print(f"容量闸：容量 {snap['capacity']} / 已占 {snap['in_use']} / "
-              f"空闲 {snap['free']}，深度上限 {snap['max_depth']}")
-        print("默认容量 4（不是 8）：16GB 内存 + 多个角色打同一个免费端点抢额度。")
-        return 0
-
     if sub == "contract":
         if as_json:
             print(json.dumps({"sections": list(ct.SECTIONS),
@@ -170,7 +157,7 @@ def _cmd_crew(reg, as_json, argv):
         return 0
 
     print(f"未知 crew 子命令: {sub}\n"
-          f"可用：roster / gate / contract", file=sys.stderr)
+          f"可用：roster / contract", file=sys.stderr)
     return 1
 
 

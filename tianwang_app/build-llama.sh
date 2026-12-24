@@ -6,8 +6,8 @@
 #   这里用独立 cmake + NDK 工具链编出 libfleet_llama.so，丢进 jniLibs，
 #   Gradle 只管打包。Java 侧一行 loadLibrary("fleet_llama")，无 .so 加载顺序问题。
 #
-# 2026-11-07 改成「可复现构建」：
-#   · NDK / cmake / ninja 全靠探测，不再写死 G:\sdk 这种只在一台机器上成立的路径；
+# 可复现构建：
+#   · NDK / cmake / ninja 全靠探测，不依赖固定安装位置；
 #   · 仓库里没有 llama.cpp 源码时，按固定 tag 自动浅克隆到 third_party/llama.cpp；
 #   · 编之前先校验上游 API 与 llama_jni.cpp 对得上（上游改签名要立刻报错，
 #     而不是等 APK 装机后 loadLibrary 失败）。
@@ -39,30 +39,88 @@ find_bin() {
   done
   return 1
 }
-CMAKE="$(find_bin cmake /g/Python312/Scripts/cmake "$(command -v cmake || true)" || true)"
-NINJA="$(find_bin ninja \
-    /g/winlibs-*/mingw64/bin/ninja \
-    "$(command -v ninja || true)" || true)"
+unix_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -u "$1" 2>/dev/null || printf '%s' "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+drive_roots() {
+  local l d
+  for l in c d e f g h i j k l m n o p q r s t u v w x y z; do
+    for d in "/$l" "/mnt/$l"; do
+      [ -d "$d" ] || continue
+      printf '%s\n' "$d"
+    done
+  done
+}
+
+find_tool() {
+  local name="$1" root top c p
+  p="$(command -v "$name" 2>/dev/null || true)"
+  [ -n "$p" ] && { printf '%s' "$p"; return 0; }
+  while IFS= read -r root; do
+    [ -d "$root" ] || continue
+    for top in "$root"/*; do
+      [ -d "$top" ] || continue
+      case "$(basename "$top")" in
+        _tools|DevTools|dev|tools|Python*|winlibs*|Program\ Files|Program\ Files\ \(x86\)|scoop|CMake*) ;;
+        *) continue ;;
+      esac
+      while IFS= read -r c; do
+        [ -x "$c" ] && { printf '%s' "$c"; return 0; }
+      done < <(find "$top" -maxdepth 4 -type f \( -name "$name" -o -name "$name.exe" \) 2>/dev/null)
+    done
+  done < <(drive_roots)
+  return 1
+}
+
+CMAKE="$(find_tool cmake || true)"
+NINJA="$(find_tool ninja || true)"
 [ -n "$CMAKE" ] || die "找不到 cmake（装一个，或把 cmake 加进 PATH）"
 [ -n "$NINJA" ] || die "找不到 ninja（装一个，或把 ninja 加进 PATH）"
 
-# ---- 定位 NDK：环境变量优先，其次在常见 SDK 目录里挑版本最高的 ----
+# ---- 定位 SDK / NDK：环境变量 → local.properties → 各盘浅层探测 ----
+find_android_sdk() {
+  local d root top c
+  for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" \
+           "$HOME/Android/Sdk" "$HOME/AppData/Local/Android/Sdk"; do
+    [ -n "$d" ] && [ -d "$d/ndk" ] && { printf '%s' "$d"; return 0; }
+  done
+  if [ -f "$HERE/local.properties" ]; then
+    d="$(sed -n 's/^sdk\.dir=//p' "$HERE/local.properties" | tr -d '\r' \
+        | sed 's/\\:/:/g; s/\\\\/\\/g' | head -1)"
+    if [ -n "$d" ]; then
+      d="$(unix_path "$d")"
+      [ -d "$d/ndk" ] && { printf '%s' "$d"; return 0; }
+    fi
+  fi
+  while IFS= read -r root; do
+    [ -d "$root" ] || continue
+    for top in "$root"/*; do
+      [ -d "$top" ] || continue
+      while IFS= read -r c; do
+        [ -d "$c/ndk" ] && { printf '%s' "$c"; return 0; }
+      done < <(find "$top" -maxdepth 3 -type d \( -iname 'android-sdk*' -o -iname 'sdk' \) 2>/dev/null)
+    done
+  done < <(drive_roots)
+  return 1
+}
+
 pick_ndk() {
   local d
   for d in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${ANDROID_NDK:-}"; do
     [ -f "$d/build/cmake/android.toolchain.cmake" ] && { printf '%s' "$d"; return 0; }
   done
-  local roots=("${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" /tmp/android-sdk /g/sdk)
-  local root best=""
-  for root in "${roots[@]}"; do
-    [ -n "$root" ] || continue
-    [ -d "$root/ndk" ] || continue
-    for d in "$root"/ndk/*; do
-      [ -f "$d/build/cmake/android.toolchain.cmake" ] || continue
-      if [ -z "$best" ] || [ "$(basename "$d")" \> "$(basename "$best")" ]; then
-        best="$d"
-      fi
-    done
+  local sdk best=""
+  sdk="$(find_android_sdk)" || return 1
+  for d in "$sdk"/ndk/*; do
+    [ -f "$d/build/cmake/android.toolchain.cmake" ] || continue
+    if [ -z "$best" ] || [ "$(basename "$d")" \> "$(basename "$best")" ]; then
+      best="$d"
+    fi
   done
   [ -n "$best" ] && printf '%s' "$best"
 }
@@ -92,11 +150,8 @@ grep -q 'llama_sampler_init_grammar' "$LLAMA_SRC/include/llama.h" \
 m2u() { cygpath -m "$1" 2>/dev/null || printf '%s' "$1"; }
 BUILD_ROOT="$HERE/build/native"
 
-# ---- KleidiAI 源码预置（2026-11-15）----
-# llama.cpp 的 GGML_CPU_KLEIDIAI 会用 FetchContent 从 github.com/releases 拉
-# kleidiai-*-src.tar.gz；本机系统直连出口对 github.com:443 走 HTTP/2 会断流
-# （status 16），而 api.github.com 的同 tag tarball 正常。
-# 改用 API 通道取源码解压到固定目录，再用 FETCHCONTENT_SOURCE_DIR_KLEIDIAI
+# ---- KleidiAI 源码预置 ----
+# 用 API 通道取源码解压到工程内目录，再用 FETCHCONTENT_SOURCE_DIR_KLEIDIAI
 # 指过去：CMake 不下载、不校验 URL_HASH，换机器重跑本脚本也能编。
 # 关掉 KleidiAI 时这段自动跳过，不产生任何网络动作。
 KLEIDIAI_ARG=()
@@ -122,14 +177,9 @@ fi
 # ggml-vulkan 的 CMake 用 find_package(Vulkan COMPONENTS glslc REQUIRED)，
 # 默认只认系统 VulkanSDK；Android 交叉编译时把编译器显式顶上去即可。
 #
-# 🔴 2026-11-15：NDK r26d 自带 glslc 是 shaderc v2022.3 / SPIR-V 1.0，
-#    coopmat / integer-dot / bf16 / fp8 七个扩展全被判 "not supported"，
-#    量化专用 shader 变体根本没编进去 —— 这正是 Mali-G925 上 batch GEMM
-#    固定慢 ~13.5s 的土壤。改用 shaderc v2026.5-dev 让变体真正编出来。
-#    获取方式：python third_party/glslc-new/fetch_glslc.py
-#    （Google shaderc 官方 Windows 预编译包 232MB，脚本走 HTTP Range 只取
-#     glslc.exe + shaderc_shared.dll 两个文件，避免大文件直连被重置）。
-#    删掉 third_party/glslc-new/ 就是回退到 NDK 旧编译器，一行都不用改。
+# 优先用 shaderc v2026.5-dev 编出量化专用 shader 变体（旧 NDK glslc 不支持
+# coopmat / integer-dot / bf16 / fp8 扩展）。获取方式：
+# python third_party/glslc-new/fetch_glslc.py；删掉该目录即回退到 NDK glslc。
 VULKAN_ARGS=()
 GLSLC="$HERE/third_party/glslc-new/glslc.exe"
 if [ ! -x "$GLSLC" ]; then
@@ -185,11 +235,8 @@ fi
 
 for ABI in $ABIS; do
   BUILD="$BUILD_ROOT/$ABI"
-  # 2026-11-15：默认仍是「干净重编」以保证可复现，但允许 KEEP_BUILD=1 走增量。
-  # 开 Vulkan 后每个 .comp 要 glslc → .spv → .cpp → .o 两轮编译，155 个着色器
-  # 加 18 秒的宿主 vulkan-shaders-gen，全删重建一次就是几十秒；改 Kotlin / 只调
-  # JNI 时这些产物一个都不该重编。CMake 自己会检测 CMakeLists / 编译参数变化并
-  # 触发必要的重配，所以增量不会编出过期产物。
+  # 默认干净重编以保证可复现；KEEP_BUILD=1 走增量，复用 shader/微内核产物。
+  # CMake 会检测 CMakeLists / 编译参数变化并触发重配，不会编出过期产物。
   if [ "${KEEP_BUILD:-0}" = "1" ] && [ -f "$BUILD/build.ninja" ]; then
     say "-------- 增量配置 $ABI（KEEP_BUILD=1，复用 shader/微内核产物）--------"
   else

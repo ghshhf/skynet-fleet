@@ -174,4 +174,41 @@ class PhoneMcpToolsTest {
         assertFalse(o.getJSONObject("result").getBoolean("isError"))
         assertTrue(called)
     }
+
+    @Test
+    fun selfCapabilityNamesCoverEveryDelegatedTool() {
+        assertEquals("self.ui.tap_at", PhoneMcp.selfCapabilityName("self_ui_tap_at"))
+        assertEquals("self.owner.grant_perm", PhoneMcp.selfCapabilityName("self_owner_grant_perm"))
+        assertEquals("self.diag", PhoneMcp.selfCapabilityName("self_diag"))
+        assertEquals("self.model.ask", PhoneMcp.selfCapabilityName("self_model_ask"))
+        assertEquals(null, PhoneMcp.selfCapabilityName("self_code_run"))
+        assertEquals(null, PhoneMcp.selfCapabilityName("mcp__pc__search"))
+        val delegated = PhoneMcp.toolList().filter {
+            it.name.startsWith("self_") &&
+                !it.name.startsWith("self_code_") &&
+                !it.name.startsWith("self_tty_") &&
+                !it.name.startsWith("self_mcp_") &&
+                it.name !in setOf(
+                    "self_model_mode", "self_model_tune", "self_model_dl_start",
+                    "self_model_dl_status", "self_model_dl_cancel", "self_model_list",
+                    "self_model_select",
+                )
+        }
+        assertTrue(delegated.isNotEmpty())
+        for (t in delegated) {
+            val cap = PhoneMcp.selfCapabilityName(t.name)
+            assertTrue("工具 ${t.name} 缺少 PhoneSelf 能力名", cap != null && cap.startsWith("self."))
+        }
+    }
+
+    @Test
+    fun externalToolsGroupUnderMcpDomain() {
+        val tools = listOf(
+            McpTool("self_mcp_servers", "服务列表", JSONObject()),
+            McpTool("mcp__pc__search", "外部搜索", JSONObject(), sideEffect = true),
+        )
+        val entries = CapabilityCatalog.entries(tools, emptyList())
+        assertEquals(2, entries.size)
+        assertTrue(entries.all { it.domain == "外部 MCP" })
+    }
 }

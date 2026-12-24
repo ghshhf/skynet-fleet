@@ -120,7 +120,7 @@ object LanHub {
             if (running) sb.append(':').append(port) else sb.append("（端口待启动）")
             sb.append('\n')
         }
-        sb.append("\n口令：").append(mask(Prefs.lanToken))
+        sb.append("\n口令：").append(PeerBook.mask(Prefs.lanToken))
             .append("（完整口令只在 self.lan.start 回执里出现）\n")
         val peers = runCatching { discovery?.peerList() ?: emptyList() }.getOrDefault(emptyList())
         sb.append("发现：")
@@ -565,13 +565,7 @@ object LanHub {
         val raw = str(args["host"])
         if (raw.isBlank()) return null
         val port = int(args["port"], LanProto.DEFAULT_PORT)
-        val parsed = LanProto.parse(raw, port) ?: return null
-        // host 里已经写了端口就用它；否则用 port 参数。别让 `[fe80::1]:9000` 被默认端口覆盖。
-        val explicit = raw.let { s ->
-            (s.startsWith("[") && s.substringAfter(']', "").startsWith(":")) ||
-                s.count { it == ':' } == 1
-        }
-        return LanProto.Target(parsed.host, if (explicit) parsed.port else port)
+        return LanProto.parse(raw, port)
     }
 
     private fun pairingText(token: String): String = buildString {
@@ -586,9 +580,6 @@ object LanHub {
         append("口令即授权：谁拿到口令，就能调用本机全部工具（包括写操作）。")
         append("要收回，跑 self.lan.start rotate=true 换口令；已入册的对端要重新填新口令。")
     }
-
-    private fun mask(token: String): String =
-        if (token.length <= 8) "未设置" else token.take(4) + "…" + token.takeLast(4)
 
     private fun str(v: Any?): String = when (v) {
         null -> ""

@@ -1,5 +1,6 @@
 package app.skynet.tianwang.next
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -33,12 +34,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 
 /**
  * 本机出图：提示词 → 手机自己跑 diffusion → 图片就在这一页。
@@ -144,7 +149,7 @@ fun ImageScreen(
             ) { status = it }
             r.onSuccess { bytes ->
                 lastBytes = bytes
-                bitmap = ImageEngine.decode(bytes)
+                bitmap = withContext(Dispatchers.IO) { ImageEngine.decode(bytes) }
                 status = if (bitmap == null) "引擎回了数据，但解不出图片" else
                     "出好了 · ${bytes.size / 1024} KB · ${size.first}×${size.second}"
                 android.util.Log.i("TianwangImage", "出图成功 ${bytes.size} 字节 · ${status}")
@@ -167,7 +172,7 @@ fun ImageScreen(
             ImageEngine.upscale(ctx, src, size.first, size.second) { status = it }
                 .onSuccess { (bytes, dims) ->
                     upBytes = bytes
-                    upBitmap = ImageEngine.decode(bytes)
+                    upBitmap = withContext(Dispatchers.IO) { ImageEngine.decode(bytes) }
                     upSize = "${dims.first}×${dims.second}"
                     status = "放大好了 · ${dims.first}×${dims.second} · ${bytes.size / 1024} KB"
                     android.util.Log.i("TianwangImage", "放大成功 ${dims.first}×${dims.second} ${bytes.size} 字节")
@@ -183,33 +188,39 @@ fun ImageScreen(
 
     fun poster() {
         val srcBytes = upBytes ?: lastBytes ?: return
-        // PosterEngine 走 Canvas，要 android.graphics.Bitmap，不是 Compose ImageBitmap。
-        val src = android.graphics.BitmapFactory.decodeByteArray(srcBytes, 0, srcBytes.size)
-        if (src == null) {
-            err = "排版失败：底图解不出来"
-            return
-        }
         if (posterBusy) return
         posterBusy = true
         err = ""
         saved = ""
         scope.launch {
-            val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                PosterEngine.build(
-                    src,
-                    title = posterTitle.trim(),
-                    sub = posterSub.trim(),
-                    tag = posterTag.trim(),
-                    layout = posterLayout,
-                )
+            val r = runCatching {
+                withContext(Dispatchers.IO) {
+                    val lay = PosterLogic.LAYOUTS[posterLayout]
+                        ?: error("未知版式「$posterLayout」，可选：${PosterLogic.layoutNames()}")
+                    val src = ImageEngine.decodeBitmap(srcBytes, maxOf(lay.w, lay.imgH))
+                        ?: error("底图解不出来")
+                    try {
+                        val bmp = PosterEngine.build(
+                            src,
+                            title = posterTitle.trim(),
+                            sub = posterSub.trim(),
+                            tag = posterTag.trim(),
+                            layout = posterLayout,
+                        ).getOrThrow()
+                        val bytes = ByteArrayOutputStream().use { s ->
+                            bmp.compress(Bitmap.CompressFormat.PNG, 100, s)
+                            s.toByteArray()
+                        }
+                        Triple(bmp.asImageBitmap(), bytes, "${bmp.width}×${bmp.height}")
+                    } finally {
+                        src.recycle()
+                    }
+                }
             }
-            r.onSuccess { bmp ->
-                val stream = java.io.ByteArrayOutputStream()
-                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, stream)
-                val bytes = stream.toByteArray()
+            r.onSuccess { (img, bytes, sizeText) ->
                 posterBytes = bytes
-                posterBitmap = bytes.let { ImageEngine.decode(it) }
-                posterSize = "${bmp.width}×${bmp.height}"
+                posterBitmap = img
+                posterSize = sizeText
                 status = "成片好了 · $posterSize · ${bytes.size / 1024} KB（$posterLayout）"
                 android.util.Log.i("TianwangImage", "成片成功 $posterSize ${bytes.size} 字节")
             }.onFailure { e ->

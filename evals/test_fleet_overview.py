@@ -6,12 +6,10 @@
   · 没跑过作业 = None（未知），不是 0%
   · 离线设备要排在最前（出问题的先看见）
   · 手机读不到就说读不到，不给假空
-  · 网关缓存不存在 = None，不是 0
   · 租约过期还在 running 必须报出来，不然就是僵尸活
 
 跑法：python evals/test_fleet_overview.py
 """
-import json
 import os
 import sys
 import tempfile
@@ -24,9 +22,6 @@ sys.path.insert(0, ROOT)
 TMP = tempfile.mkdtemp()
 os.environ["FLEET_JOBS"] = os.path.join(TMP, "jobs.json")
 os.environ["FLEET_ARTIFACTS"] = os.path.join(TMP, "arts")
-GW = os.path.join(TMP, "gateway_health.json")
-os.environ["FLEET_GW_HEALTH"] = GW
-
 from fleet.gui.server import _Handler          # noqa: E402
 from fleet import jobs as J                    # noqa: E402
 from fleet import imgscale                     # noqa: E402
@@ -62,8 +57,7 @@ class FakeReg:
 
 def overview(rows=None, **kw):
     reg = FakeReg(rows if rows is not None else [], **kw)
-    shim = types.SimpleNamespace(fleet=types.SimpleNamespace(registry=reg),
-                                 _gateway_digest=_Handler._gateway_digest)
+    shim = types.SimpleNamespace(fleet=types.SimpleNamespace(registry=reg))
     return _Handler._fleet(shim)
 
 
@@ -145,35 +139,7 @@ o = overview([d_row("host:local")])
 check("没有手机" in (o["phone"].get("note") or ""),
       "压根没有手机类设备 → 说法不同：%r" % o["phone"].get("note"))
 
-print("=== 7) 网关：没缓存就是 None，不是 0 ===")
-if os.path.exists(GW):
-    os.remove(GW)
-o = overview([d_row("host:local")])
-check(o["gateways"] is None, "没探过 → gateways=None（0/0 会被读成「全挂」）")
-
-print("=== 8) 网关：缓存对了就统计对，且区分「等额度刷新」 ===")
-now = time.time()
-data = {"version": 1, "gateways": {
-    "zen": {"probed_at": now - 60, "models": {
-        "m/fast": {"ok": True, "sec": 0.9, "ts": now, "ttl": 21600, "kind": "ok"},
-        "m/slow": {"ok": True, "sec": 8.9, "ts": now, "ttl": 21600, "kind": "ok"},
-        "m/quota": {"ok": False, "note": "HTTP429", "ts": now - 100,
-                    "ttl": 600, "kind": "quota"},
-        "m/gone": {"ok": False, "note": "HTTP404", "ts": now - 100,
-                   "ttl": 21600, "kind": "gone"},
-    }},
-}}
-with open(GW, "w", encoding="utf-8") as f:
-    json.dump(data, f)
-o = overview([d_row("host:local")])
-g = (o["gateways"] or {}).get("zen") or {}
-check(g.get("total") == 4 and g.get("live") == 2, "4 条里活 2 条：%s" % g)
-check(g.get("quota_waiting") == 1, "429 那条算「等额度刷新」而不是「不可用」")
-check(g.get("next_reprobe_in") is not None and g["next_reprobe_in"] <= 600,
-      "给了「最快多少秒后自动重探」：%r" % g.get("next_reprobe_in"))
-check(len(g.get("live_models") or []) == 2, "live_models 带出来了")
-
-print("=== 9) 总览是只读聚合：调的是只读能力 ===")
+print("=== 7) 总览是只读聚合：调的是只读能力 ===")
 # state.read 是只读能力；如果哪天有人改成调 input.tap，这条会拦不住，
 # 但至少保证「手机快照走的是 state.read 这条已知只读的路」。
 calls = []
@@ -186,13 +152,12 @@ class WatchReg(FakeReg):
 
 
 reg = WatchReg([d_row("phone:main", kind="android")], state={"brief": "电 55%"})
-shim = types.SimpleNamespace(fleet=types.SimpleNamespace(registry=reg),
-                             _gateway_digest=_Handler._gateway_digest)
+shim = types.SimpleNamespace(fleet=types.SimpleNamespace(registry=reg))
 o = _Handler._fleet(shim)
 check(calls == ["state.read"], "只调了 state.read：%s" % calls)
 check(o["phone"]["brief"] == "电 55%", "brief 原样透传")
 
-print("=== 10) 缩略器：手机截图 4MB 才需要它，它自己得靠得住 ===")
+print("=== 8) 缩略器：手机截图 4MB 才需要它，它自己得靠得住 ===")
 imgscale._selftest()
 
 print()

@@ -13,7 +13,6 @@ data class ChatMsg(
     val at: Long = System.currentTimeMillis(),
     val streaming: Boolean = false,
     val failed: String = "",
-    val media: List<Media> = emptyList(),   // 生成的图/视频 —— 手机端已具备生成能力，这里只渲染
     /** 这一轮的实测性能（本地推理才有）。UI 拿它显示 tok/s，别让人凭感觉猜快慢。 */
     val stats: GenStats? = null,
 ) {
@@ -42,7 +41,6 @@ data class Session(
     val msgs: List<ChatMsg> = emptyList(),
     val modelId: String = "",
     val at: Long = System.currentTimeMillis(),
-    val tokens: Int = 0,
     /** 置顶：常驻历史列表最前，不被后续会话挤下去。 */
     val pinned: Boolean = false,
 )
@@ -88,12 +86,6 @@ object Demo {
     @Volatile
     var modelDir: String = ""
 
-    /**
-     * 🔴 这里原本写死了四条节点和三个会话（「1号机/2号机/旧笔记本」「手机版界面重构」…），
-     * 2026-10-25 全删：节点改由云侧 /api/nodes 供给（见 Net.getNodes），
-     * 会话目前还没做持久化，就老实空着 —— 让人看见「空」比看见「假」有价值。
-     */
-    val sessions: List<Session> = emptyList()
 }
 
 /**
@@ -176,50 +168,39 @@ object ModelCatalog {
     }
 
     /**
-     * 从云侧网关快照生成可选云模型。
-     * 网关活着且有模型列表就展开成一条条可选项；没模型就只给一条「网关」占位，
-     * 让用户至少能点进端点 —— 但绝不虚构模型名。
+     * 从云侧网关快照生成「电脑侧 Agent 网关」状态卡，不是一条可选直连模型。
+     *
+     * 云端这一条不是"另一台模型"，而是**电脑侧整套 Agent**：手机选中它后对话走
+     * Net.streamAgent → /api/agent，由电脑侧自己挑模型与工具（能反过来操作手机）。
+     * 因此 model 留空、不拼 http://（必须保留 https 原协议）；真正填了模型名的
+     * 直连对话模型在 LlmConfig.cloudModels()。
+     *
+     * 取舍：selected model 无法透传给 /api/agent（服务端按自身配置选模型），
+     * 所以把网关卡明确标成「状态展示」，避免让人误以为换了聊天模型。
      */
-    fun cloud(gateways: List<Gateway>, token: String): List<ModelProfile> {
+    fun cloud(gateways: List<Gateway>, _token: String): List<ModelProfile> {
         if (gateways.isEmpty()) return emptyList()
         val out = mutableListOf<ModelProfile>()
         for (gw in gateways) {
-            val base = "http://${gw.endpoint}"
-            // 🔴 说清楚「选云端意味着什么」（2026-10-26）：
-            //    云端这条不是"另一台模型"，而是**电脑侧整套 Agent** ——
-            //    它有 149 项能力、能调工具、能反过来操作这台手机。
-            //    不写这句，用户会以为只是换了个更聪明的聊天对象，指令那半就白瞎了。
             val capNote = if (gw.modelCount > 0) {
-                "在电脑侧执行 · 可调工具操作手机和电脑"
+                "在电脑侧执行 · 可调工具操作手机和电脑（模型由电脑侧自选）"
             } else {
                 "在电脑侧执行（这个网关没报模型数）"
             }
-            if (gw.modelCount > 0) {
-                // 具体模型名要再问一次 /v1/models，这里先按数量占位不可行（不编造）
-                // ⇒ 交给 Net.getGatewayModels 补全；此处只记录网关本身
-                out.add(
-                    ModelProfile(
-                        label = "${gw.id} · 网关（${gw.modelCount} 模型）",
-                        kind = BackendKind.CLOUD,
-                        target = base,
-                        model = "",
-                        ctx = 0,
-                        note = "${gw.endpoint} · ${gw.status} · $capNote",
-                    )
+            out.add(
+                ModelProfile(
+                    label = if (gw.modelCount > 0) {
+                        "${gw.id} · 电脑 Agent 网关（${gw.modelCount} 模型 · 状态展示）"
+                    } else {
+                        "${gw.id} · 电脑 Agent 网关（状态展示）"
+                    },
+                    kind = BackendKind.CLOUD,
+                    target = gw.endpoint,
+                    model = "",
+                    ctx = 0,
+                    note = "${gw.endpoint} · ${gw.status} · $capNote",
                 )
-            } else {
-                out.add(
-                    ModelProfile(
-                        label = "${gw.id} · 网关",
-                        kind = BackendKind.CLOUD,
-                        target = base,
-                        model = "",
-                        ctx = 0,
-                        note = "${gw.endpoint} · ${gw.status} · $capNote" +
-                            if (gw.note.isBlank()) "" else " · " + gw.note,
-                    )
-                )
-            }
+            )
         }
         return out
     }
@@ -232,19 +213,6 @@ data class Gateway(
     val endpoint: String = "",
     val latencyMs: Int = 0,
     val modelCount: Int = 0,
-    val note: String = "",
-)
-
-/** 一项能力（工具箱的数据源 —— 来自云侧 /api/caps，按 domain 分组）。 */
-data class Capability(
-    val name: String = "",
-    val title: String = "",
-    val domain: String = "",
-    val params: List<CapParam> = emptyList(),
-    val sideEffect: Boolean = false,
-    val destructive: Boolean = false,
-    val approval: String = "auto",
-    val note: String = "",
 )
 
 data class CapParam(
@@ -264,34 +232,9 @@ data class ToolResult(
     val mimeType: String = "image/jpeg",
 )
 
-/** 项目任务进度（来自云侧 /api/tasks）。 */
-data class Phase(
-    val id: String = "",
-    val name: String = "",
-    val done: Boolean = false,
-)
-
-data class TaskBoard(
-    val phases: List<Phase> = emptyList(),
-    val recentCommits: List<String> = emptyList(),
-    val branch: String = "",
-)
-
-/** 一条媒体附件（生成的图片 / 视频 —— 手机端已具备生成能力，这里只负责渲染）。 */
-data class Media(
-    val kind: Kind = Kind.IMAGE,
-    val uri: String = "",        // http(s) 或 file:// 或 content://
-    val caption: String = "",
-) {
-    enum class Kind { IMAGE, VIDEO }
-}
-
 /** 局域网节点配置（可选）；大模型 API 密钥另存 LlmConfig，与此无关。 */
 data class AgentConfig(
     val url: String = Api.DEFAULT_BASE,
     val token: String = "",
-) {
-    /** 地址要能收敛成绝对 URL（空串不行），token 不能空。 */
-    fun valid(): Boolean = Api.normalizeBase(url).isNotEmpty() && token.isNotBlank()
-}
+)
 

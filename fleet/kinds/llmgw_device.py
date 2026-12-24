@@ -201,8 +201,6 @@ KEYED_ENDPOINTS = [
      "cookie_file": os.path.join(os.path.expanduser("~"), ".fleet", "agentrouter_cookies.json"),
      "api_style": "responses",
      "ua": "codex_cli_rs/0.51.0 (Windows 11; x86_64) Windows",
-     # 可替代的客户端 UA（同一把钥匙，任选其一即可过①）
-     "ua_alts": ["claude-cli/2.1.7 (external, cli)", "Cline/3.9.0"],
      "note": "AgentRouter：new-api 部署的公益站（响应头 X-Oneapi-Request-Id 可证）。"
              "注册 $50、邀请再 $100、每日签到约 $20、官方明示无在线充值（enable_online_topup=false）。"
              "只有 4 个模型，全是 GPT 订阅号池 / Claude 号池转出来的，不是官方按量 API："
@@ -574,11 +572,6 @@ _HEALTH = {}
 HEALTH_FAIL_THRESHOLD = 3
 # 最近一次成功距今小于此值 → 强制 healthy（自愈恢复，哪怕之前连续失败）
 HEALTH_RECOVER_S = 180
-# in-flight leases（check-then-act 竞态关闭）：lease_id -> (gw, model, tokens, created_at)
-_LEASES = {}
-_LEASE_ID = [0]
-LEASE_MAX_AGE_S = 120
-
 # 持久化路径
 _STATE_DIR = os.path.join(os.path.expanduser("~"), ".fleet")
 _STATE_PATH = os.path.join(_STATE_DIR, "llmgw_state.json")
@@ -592,19 +585,11 @@ MODEL_FAILURE_WINDOW_S = 15 * 60      # 滑动窗口 15 分钟
 MODEL_FAILURE_THRESHOLD = 3           # 3 次失败 → bench
 MODEL_FAILURE_COOLDOWN_S = 10 * 60    # bench 10 分钟
 
-# bandit preset 权重（FreeLLMAPI scoring.ts BANDIT_PRESETS）
+# bandit 权重（FreeLLMAPI scoring.ts BANDIT_PRESETS；intelligence 维度恒为常数已移除）
 BANDIT_PRESETS = {
-    "balanced":   {"reliability": 0.5,  "speed": 0.25, "intelligence": 0.25},
-    "smartest":   {"reliability": 0.35, "speed": 0.1,  "intelligence": 0.55},
-    "fastest":    {"reliability": 0.35, "speed": 0.55, "intelligence": 0.1},
-    "reliable":   {"reliability": 0.7,  "speed": 0.15, "intelligence": 0.15},
+    "balanced": {"reliability": 0.5, "speed": 0.25},
 }
 BANDIT_PRESET = "balanced"
-
-# 模型能力层（FreeLLMAPI intelligence：tier × 1000 − √rank × 31）
-TIER_VALUE = {"Frontier": 4, "Large": 3, "Medium": 2, "Small": 1}
-MODEL_TIER = {}       # model -> tier label
-MODEL_RANK = {}       # model -> intelligence rank (1..1000, 1 = best)
 
 # hedge 并发扇出默认值 —— 11-01 起**默认 1（串行）**，并发改成显式诉求。
 #
@@ -619,7 +604,6 @@ MODEL_RANK = {}       # model -> intelligence rank (1..1000, 1 = best)
 # 而这个代价被**首字节超时**压到 8s（STREAM_FIRST_BYTE_TIMEOUT），比 40s 的整次超时快得多。
 # 需要抢跑时显式传 fanout=3，默认不给。
 HEDGE_FANOUT = 1
-SERIAL_FANOUT = 1
 # 硬上限：再急也不许超过这个数（防止调用方写 fanout=99 把上游打穿）
 FANOUT_MAX = 5
 
@@ -643,10 +627,6 @@ _NO_STREAM = set()
 # 成本权重：路由偏好「不烧额度 / 不烧钱的先上」。cost=0 的匿名端点因子恒为 1（老排序一字不变），
 # 只有显式声明成本的上游（cost>0，例如 AgentRouter 这类额度型聚合站）才被折价。
 COST_WEIGHT = 0.5
-
-# cooldown-probe：只探测 heuristic cooldown，不碰 authoritative/quota/credit/tier
-COOLDOWN_PROBE_MIN_ELAPSED_FRACTION = 0.5
-COOLDOWN_PROBE_MIN_REMAINING_S = 60
 
 # speed scoring（FreeLLMAPI scoring.ts）
 SPEED_SCALE_TOK_S = 60
@@ -1012,8 +992,6 @@ _LIMIT_AXIS_PATTERNS = [
     ("rpd",  r"requests?\s*per\s*day|\brpd\b"),
     ("rpm",  r"requests?\s*per\s*min(?:ute)?|\brpm\b"),
 ]
-_LIMIT_RE = re_compile_cache = None
-
 
 def _import_re():
     import re
@@ -1257,23 +1235,6 @@ def _speed_score(tok_per_sec, ttfb_ms):
     return THROUGHPUT_WEIGHT * tp + TTFB_WEIGHT * _ttfb_score(ttfb_ms)
 
 
-def _intelligence_composite(model):
-    """tier × 1000 − √rank × 31：tier 严格分级，rank 在 tier 内微调。"""
-    tier = MODEL_TIER.get(model, "Small")
-    rank = MODEL_RANK.get(model, 1000)
-    return TIER_VALUE.get(tier, 1) * 1000 - math.sqrt(max(1, rank)) * 31
-
-
-def _intelligence_score(composite, models_composites):
-    if not models_composites:
-        return 1.0
-    mn = min(models_composites.values())
-    mx = max(models_composites.values())
-    if mx <= mn:
-        return 1.0
-    return (composite - mn) / (mx - mn)
-
-
 def _headroom_factor(gw, model):
     """基于 learned limits + rate 窗口的配额 headroom，只降不升。"""
     k = _ckey(gw, model)
@@ -1316,8 +1277,12 @@ def _rate_limit_factor(gw, model):
     return 1 - (penalty / MAX_PENALTY) * RATE_LIMIT_MAX_DAMP
 
 
-def bandit_score(gw, model, models_for_intel=None):
-    """综合 bandit 得分：convex combination × headroom × rate-limit 守 rail。"""
+def bandit_score(gw, model):
+    """综合 bandit 得分：reliability/speed 加权 × headroom × rate-limit 守 rail。
+
+    原先的 intelligence 25% 维度因 MODEL_TIER/MODEL_RANK 全空，所有模型恒为
+    Small/1000（composite 19.7、score 1.0），是常数死维度，已移除。
+    """
     entry = _bandit_entry(gw, model)
     rel = _beta_posterior(entry["success"], entry["failure"])
 
@@ -1327,17 +1292,9 @@ def bandit_score(gw, model, models_for_intel=None):
     ttfb_ms = sum(ttfb_list) / len(ttfb_list) if ttfb_list else None
     spd = _speed_score(tok_per_sec, ttfb_ms)
 
-    comp = _intelligence_composite(model)
-    intel_map = {model: comp}
-    if models_for_intel:
-        for m in models_for_intel:
-            intel_map[m] = _intelligence_composite(m)
-    intel = _intelligence_score(comp, intel_map)
-
     weights = BANDIT_PRESETS[BANDIT_PRESET]
-    wsum = weights["reliability"] + weights["speed"] + weights["intelligence"] or 1
-    base = (weights["reliability"] * rel + weights["speed"] * spd +
-            weights["intelligence"] * intel) / wsum
+    wsum = weights["reliability"] + weights["speed"] or 1
+    base = (weights["reliability"] * rel + weights["speed"] * spd) / wsum
 
     headroom = _headroom_factor(gw, model)
     ratelimit = _rate_limit_factor(gw, model)
@@ -1393,31 +1350,6 @@ def record_failure(gw, model, err_text="", reason="other", retry_after_s=None):
     if reason in ("rate", "server", "context"):
         record_model_failure(model)
     _save_state()
-
-
-# ---------- in-flight lease（check-then-act 竞态关闭） ----------
-def _acquire_lease(gw, model, tokens=0):
-    with _LOCK:
-        _LEASE_ID[0] += 1
-        lid = _LEASE_ID[0]
-        _LEASES[lid] = (gw, model or "*", tokens, _now())
-        # 清理过期租约
-        cutoff = _now() - LEASE_MAX_AGE_S
-        for lid2, (g2, m2, t2, c2) in list(_LEASES.items()):
-            if c2 < cutoff:
-                _LEASES.pop(lid2, None)
-        return lid
-
-
-def _release_lease(lid):
-    with _LOCK:
-        _LEASES.pop(lid, None)
-
-
-def _in_flight_for(gw, model):
-    with _LOCK:
-        mk = model or "*"
-        return sum(1 for (g, m, _t, _c) in _LEASES.values() if g == gw and m == mk)
 
 
 # ---------- 出口：免费端点直连即可用，代理只是可选增强 ----------
@@ -2641,7 +2573,6 @@ def _build_candidates(gws, models, session=None, sticky_pref=None, chain=None):
     """
     now = _now()
     candidates = []
-    intel_models = list(models) if models else []
     for m in models:
         origin = _model_identity(m)
         for g in gws:
@@ -2653,7 +2584,7 @@ def _build_candidates(gws, models, session=None, sticky_pref=None, chain=None):
             cooled, remaining, source = is_cooled(g["name"], m)
             if cooled:
                 continue
-            score = bandit_score(g["name"], m, models_for_intel=intel_models)
+            score = bandit_score(g["name"], m)
             # 健康图谱：已知连续失败且不自愈的端点降权（不浪费 hedge 名额，但不完全丢弃 —
             # 万一是全部上游都临时抽风，仍会按降权顺序尝试，不至于直接返回「无候选」）
             healthy = not _is_health_filtered(g["name"], m)
@@ -2886,7 +2817,7 @@ def _h_models(cap, args, dev):
         "classes": {k: {"desc": v["desc"],
                         "chain": ["%s:%s" % (ep, m) for ep, m in v["chain"]]}
                     for k, v in MODEL_CLASSES.items()},
-        "class_hint": 'llmgw.chat 传 class="claude"/"gpt"/"cn"/"coder"/"big"/"fast"/"vision"，'
+        "class_hint": 'llmgw.chat 传 class="claude"/"gpt"/"cn"/"coder"/"big"/"fast"/"vision"/"flash"，'
                       "链内按序兜底；不传则 auto（bandit + 免费优先）",
     })
 
@@ -4507,7 +4438,6 @@ def _selftest():
         #       客户端拿到的仍然是完整 JSON（对上层无感）；
         #    ③ 上游不认 stream 时登记一次并回退非流式，不能每次都白撞一个 400。
         assert g0["HEDGE_FANOUT"] == 1, "默认扇出必须串行：并发是用额度买延迟"
-        assert g0["SERIAL_FANOUT"] == 1
         assert g0["FANOUT_MAX"] >= 1
         assert g0["STREAM_FIRST_BYTE_TIMEOUT"] > 0, "串行必须靠首字节闸换上游"
 

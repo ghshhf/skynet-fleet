@@ -27,8 +27,13 @@ data class LinkPreview(
     val image: String = "",
     val icon: String = "",
     val site: String = "",
+    val titleZh: String = "",
+    val descriptionZh: String = "",
+    val trNote: String = "",
 ) {
     val hasImage: Boolean get() = image.isNotBlank()
+    val displayTitle: String get() = titleZh.ifBlank { title }
+    val displayDescription: String get() = descriptionZh.ifBlank { description }
 }
 
 /** 纯解析逻辑：不碰 Android，JVM 单测直接跑。 */
@@ -37,31 +42,11 @@ object LinkPreviewLogic {
     private val META_TAG = Regex("<(meta|link)\\b[^>]*>", RegexOption.IGNORE_CASE)
     private val TITLE_TAG = Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
     private val IMG_TAG = Regex("<img\\b[^>]*>", RegexOption.IGNORE_CASE)
-    private val ATTR = Regex(
-        """([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"""
-    )
-    private val ENTITY = mapOf(
-        "&amp;" to "&", "&quot;" to "\"", "&#39;" to "'", "&apos;" to "'",
-        "&lt;" to "<", "&gt;" to ">", "&nbsp;" to " ", "&#x27;" to "'",
-    )
     private val IMAGE_EXT = Regex("""\.(jpe?g|png|webp|gif)(\?.*)?$""", RegexOption.IGNORE_CASE)
 
-    private fun attrs(tag: String): Map<String, String> {
-        val out = HashMap<String, String>()
-        for (m in ATTR.findAll(tag)) {
-            val v = m.groupValues[2].ifEmpty { m.groupValues[3].ifEmpty { m.groupValues[4] } }
-            out[m.groupValues[1].lowercase()] = v
-        }
-        return out
-    }
+    private fun attrs(tag: String): Map<String, String> = WebLogic.tagAttrs(tag)
 
-    fun clean(s: String): String {
-        // 先剥标签再解实体：否则 &lt;标题&gt; 解成 <标题> 后会被当成标签误删。
-        var v = s.replace(Regex("<[^>]+>"), " ")
-        for ((k, r) in ENTITY) v = v.replace(k, r, ignoreCase = true)
-        v = v.replace(Regex("""\s+"""), " ").trim()
-        return v.take(300)
-    }
+    fun clean(s: String): String = WebLogic.stripTags(s, 300)
 
     /** 相对地址按页面地址补全；协议相对 //host/x 也能处理。 */
     fun absolute(base: String, ref: String): String {
@@ -107,9 +92,7 @@ object LinkPreviewLogic {
         return ""
     }
 
-    fun domainOf(url: String): String = runCatching {
-        (URI(url).host ?: "").lowercase().removePrefix("www.")
-    }.getOrDefault("")
+    fun domainOf(url: String): String = WebLogic.domainOf(url)
 
     /** 从 HTML 头部解析 OG / Twitter Card / 常规 meta。 */
     fun parse(html: String, pageUrl: String): LinkPreview {
@@ -172,11 +155,13 @@ object LinkPreviewLogic {
     }
 }
 
-/** 预览缓存：跟着本机资源库走，不另开一份数据库。 */
+/** 预览缓存：跟着本机资源库走，按规范链接去重，容量与过期由资源缓存统一清理。 */
 object LinkPreviewStore {
-    private const val TTL = 7 * 24 * 3600_000L
-    private const val FAIL_TTL = 24 * 3600_000L
+    private const val TTL = ResourceCachePolicy.PREVIEW_TTL_MS
+    private const val FAIL_TTL = ResourceCachePolicy.PREVIEW_FAIL_TTL_MS
     @Volatile private var ready = false
+
+    private fun key(url: String): String = ResourceLogic.canonUrl(url).ifBlank { url }
 
     private fun db(): android.database.sqlite.SQLiteDatabase {
         val d = ResourceStore.open()
@@ -196,17 +181,18 @@ object LinkPreviewStore {
 
     /** 命中且没过期才返回；解析失败的站点一天内不再重试。 */
     fun get(url: String): LinkPreview? {
+        val k = key(url)
         val now = System.currentTimeMillis()
         return db().rawQuery(
             "SELECT title,description,image,icon,site,fetched_at,failed FROM previews WHERE url=?",
-            arrayOf(url),
+            arrayOf(k),
         ).use { c ->
             if (!c.moveToFirst()) return null
             val at = (c.getDouble(5) * 1000).toLong()
             val failed = c.getInt(6) != 0
             if (now - at > if (failed) FAIL_TTL else TTL) return null
             LinkPreview(
-                url = url,
+                url = k,
                 title = c.getString(0) ?: "", description = c.getString(1) ?: "",
                 image = c.getString(2) ?: "", icon = c.getString(3) ?: "",
                 site = c.getString(4) ?: "",
@@ -226,7 +212,7 @@ object LinkPreviewStore {
 
     fun put(p: LinkPreview, failed: Boolean = false) {
         val cv = ContentValues().apply {
-            put("url", p.url)
+            put("url", key(p.url))
             put("title", p.title)
             put("description", p.description)
             put("image", p.image)
@@ -242,7 +228,7 @@ object LinkPreviewStore {
     fun isFresh(url: String): Boolean {
         val now = System.currentTimeMillis()
         return db().rawQuery("SELECT fetched_at,failed FROM previews WHERE url=?",
-            arrayOf(url)).use { c ->
+            arrayOf(key(url))).use { c ->
             if (!c.moveToFirst()) false
             else now - (c.getDouble(0) * 1000).toLong() <
                 if (c.getInt(1) != 0) FAIL_TTL else TTL
@@ -261,6 +247,7 @@ object LinkPreviewLoader {
     private val inflight = ConcurrentHashMap.newKeySet<String>()
     // 低并发：卡片预览是锦上添花，不能把文章/抓取的带宽挤没。
     private val gate = Semaphore(2)
+    private const val HEAD_BYTES = 128 * 1024
 
     private fun http(url: String): LinkPreview? {
         val req = Request.Builder().url(url)
@@ -274,20 +261,8 @@ object LinkPreviewLoader {
             val type = body.contentType()?.toString() ?: ""
             if (type.isNotBlank() && !type.contains("html") && !type.contains("xml") &&
                 !type.contains("text")) return null
-            // 只读前 256 KB：元信息都在 head，别为了一个卡片把整页扛回来。
-            val stream = body.byteStream()
-            val out = java.io.ByteArrayOutputStream()
-            val buf = ByteArray(8192)
-            var left = 128 * 1024
-            while (left > 0) {
-                val n = stream.read(buf, 0, minOf(buf.size, left))
-                if (n < 0) break
-                out.write(buf, 0, n)
-                left -= n
-            }
-            val cs = runCatching { body.contentType()?.charset(Charsets.UTF_8) }
-                .getOrNull() ?: Charsets.UTF_8
-            val html = String(out.toByteArray(), cs)
+            // 只读前 128 KB：元信息都在 head，超出直接截断，不因整页过大判失败。
+            val html = HttpText.read(body, HEAD_BYTES, truncate = true)
             val p = LinkPreviewLogic.parse(html, url)
             return p.copy(image = p.image.ifBlank { LinkPreviewLogic.coverOf(url) })
         }

@@ -16,9 +16,9 @@
    定量对照（同 prompt/seed/模型，2 秒）：旧做法帧间差 12.33、新做法 3.36~2.15，
    旧做法画面在无目的地漂移，新做法是稳定推近。详见 localdream_backend 的 docstring。
 
-后端优先级（_default_backend）：local-dream（手机 NPU，真画面）> CLI/ffmpeg（占位）。
-
-后端优先级（_default_backend）：local-dream（手机 NPU，真画面）> CLI/ffmpeg（占位）。
+后端优先级（_default_backend）：local-dream 直驱/App（手机 NPU，真画面）
+> diffusion_backend 自动选路（天玑 LiteRT NPU / MNN CPU）
+> CLI/ffmpeg（占位）。
 """
 import os
 import shutil
@@ -31,10 +31,14 @@ import subprocess
 
 # unet.bin 按分辨率切过 patch（1024.patch / 768.patch / 1024x768.patch …），
 # 落到表外尺寸手机侧会静默回退 512，出来的全是彩色噪声。这里先挡住。
-FRAME_SIZES = {
-    (512, 512), (768, 768), (1024, 1024),
-    (768, 512), (512, 768), (1024, 768), (768, 1024),
-}
+# 静态形状闸与 diffusion_backend 共用一份，避免两套白名单漂移。
+try:
+    from diffusion_backend import FRAME_SIZES
+except Exception:
+    FRAME_SIZES = {
+        (512, 512), (768, 768), (1024, 1024),
+        (768, 512), (512, 768), (1024, 768), (768, 1024),
+    }
 
 
 def _parse_wh(size):
@@ -125,7 +129,8 @@ def _encode_mp4(frame_dir, total, fps, out_path):
 def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, model=None,
                        out_dir=None, denoise=0.28, steps=12, stabilize=True,
                        anchor=0.0, motion="push_in", gen_fps=6,
-                       prompts=None, encode=True, on_frame=None, timeout=1800):
+                       prompts=None, encode=True, on_frame=None, timeout=1800,
+                       backend=None, on_progress=None):
     """手机 NPU 出视频：**稀疏关键帧 + 运镜合成**，不是逐帧重画。
 
     ## 和上午那版（逐帧 img2img 链）的区别，以及为什么必须改
@@ -169,6 +174,10 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
     encode=False 时**不编 mp4**（返回 ("", 帧目录)）—— 分镜层要拿到播放帧再
     做画布适配、字幕、转场，编一遍再解一遍纯属浪费。
 
+    backend: 可注入任意 DiffusionBackend（一天玑 LiteRT / MNN CPU 等），把
+    「调一次生成一张关键帧」抽象成 backend.generate(...)；默认仍走已验证的
+    local-dream SSE 帧链，零回归。稳定器/运镜/播放帧/质量闸全部保留。
+
     返回 (mp4 路径, 帧目录)。帧目录里 `kf_*.png` 是关键帧、`f_*.png` 是播放帧。
     未配置/手机不可达一律抛 RuntimeError 说清原因。
     """
@@ -185,24 +194,25 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
         import motion as mo
 
     _need_pil()
-    host, ctl, gen = ig._ld_endpoints()
-    opener = ig._ld_opener()
-    try:
-        from fleet import engine as _eng
-        direct = _eng.enabled()
-    except Exception:
-        direct = False
-    if not direct:
-        # 直驱模式下手机侧没有 8808 控制口，跳过 App 握手这一步
+    if backend is None:
+        host, ctl, gen = ig._ld_endpoints()
+        opener = ig._ld_opener()
         try:
-            info = ig._ld_json(opener, f"http://{host}:{ctl}/info", 10)
-        except Exception as e:
-            raise RuntimeError(
-                f"连不上手机控制口 {host}:{ctl}（{type(e).__name__}: {e}）——"
-                "多半是 host mode 没开，或手机不在同一网段")
-        if info.get("app") != "localdream":
-            raise RuntimeError(
-                f"{host}:{ctl} 不是 local-dream 的控制口（app={info.get('app')!r}）")
+            from fleet import engine as _eng
+            direct = _eng.enabled()
+        except Exception:
+            direct = False
+        if not direct:
+            # 直驱模式下手机侧没有 8808 控制口，跳过 App 握手这一步
+            try:
+                info = ig._ld_json(opener, f"http://{host}:{ctl}/info", 10)
+            except Exception as e:
+                raise RuntimeError(
+                    f"连不上手机控制口 {host}:{ctl}（{type(e).__name__}: {e}）——"
+                    "多半是 host mode 没开，或手机不在同一网段")
+            if info.get("app") != "localdream":
+                raise RuntimeError(
+                    f"{host}:{ctl} 不是 local-dream 的控制口（app={info.get('app')!r}）")
 
     w, h = _parse_wh(size)
     try:
@@ -236,8 +246,9 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
         seed = -1
     base_seed = seed if seed >= 0 else int(_t.time()) % 1000000
 
-    ig._ld_ensure_model(opener, host, ctl, model, w, h)
-    ig._ld_wait_health(opener, host, gen)
+    if backend is None:
+        ig._ld_ensure_model(opener, host, ctl, model, w, h)
+        ig._ld_wait_health(opener, host, gen)
 
     out_dir = out_dir or os.environ.get("FLEET_VIDEO_OUT") or os.path.join(
         os.path.expanduser("~"), ".fleet", "video_out")
@@ -275,6 +286,41 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
 
     neg = ("lowres, bad anatomy, worst face, extra fingers, missing fingers, "
            "blurry, watermark, text, signature")
+
+    if backend is None:
+        def _gen_keyframe(payload, src_b64):
+            img_b64, _meta = ig._ld_stream_generate(
+                opener, f"http://{host}:{gen}/generate", payload, timeout)
+            return _b.b64decode(img_b64)
+    else:
+        def _gen_keyframe(payload, src_b64):
+            """一次生成一张关键帧：统一走 DiffusionBackend.generate。"""
+            res = backend.generate(
+                payload["prompt"], neg=payload["negative_prompt"],
+                size=f"{w}x{h}", steps=payload["steps"], cfg=payload["cfg"],
+                seed=payload["seed"], model=model, image=src_b64,
+                denoise=payload.get("denoise_strength"), on_progress=on_progress)
+            blob = b""
+            if isinstance(res, dict):
+                if not res.get("ok", True):
+                    raise RuntimeError(
+                        f"扩散后端 {getattr(backend, 'name', type(backend).__name__)} "
+                        f"出帧失败：{res.get('err') or '未知'}")
+                blob = res.get("bytes") or b""
+                if not blob and res.get("path"):
+                    with open(res["path"], "rb") as f:
+                        blob = f.read()
+            elif isinstance(res, (bytes, bytearray)):
+                blob = bytes(res)
+            elif isinstance(res, str) and os.path.isfile(res):
+                with open(res, "rb") as f:
+                    blob = f.read()
+            else:
+                raise RuntimeError(f"扩散后端返回了无法识别的结果：{type(res).__name__}")
+            if not blob:
+                raise RuntimeError("扩散后端返回空图像，不交空")
+            return blob
+
     kframes = []
     ref = None
     ref_edge = 0.0
@@ -302,17 +348,17 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
             "show_diffusion_process": False,
             "seed": base_seed + i,
         }
+        src_b64 = None
         if i > 0 and prev_img is not None:
             # ★ 这一步是全部差别所在：先把上一关键帧按运镜推到当前视角，再喂模型。
             src = mo.warp(prev_img, prev_cam, cam, (w, h), pad_ratio)
             buf = _io.BytesIO()
             src.save(buf, format="PNG")
-            payload["image"] = _b.b64encode(buf.getvalue()).decode()
+            src_b64 = _b.b64encode(buf.getvalue()).decode()
+            payload["image"] = src_b64
             payload["denoise_strength"] = _denoise_at(t)
 
-        img_b64, meta = ig._ld_stream_generate(
-            opener, f"http://{host}:{gen}/generate", payload, timeout)
-        im = Image.open(_io.BytesIO(_b.b64decode(img_b64))).convert("RGB")
+        im = Image.open(_io.BytesIO(_gen_keyframe(payload, src_b64))).convert("RGB")
         if stabilize:
             if ref is None:
                 ref, ref_edge = im, _edge(im)
@@ -357,7 +403,34 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
 
 
 def _localdream_ready():
-    return bool((os.environ.get("FLEET_LOCAL_DREAM") or "").strip())
+    """App 控制口（FLEET_LOCAL_DREAM）或 adb 直驱引擎（FLEET_LOCAL_DREAM_ENGINE）任一就绪。"""
+    if (os.environ.get("FLEET_LOCAL_DREAM") or "").strip():
+        return True
+    try:
+        from fleet import engine as _eng
+        return bool(_eng.enabled())
+    except Exception:
+        return False
+
+
+def _is_diffusion_backend(obj):
+    return (callable(getattr(obj, "generate", None))
+            and callable(getattr(obj, "capabilities", None))
+            and callable(getattr(obj, "probe", None)))
+
+
+def _as_video_fn(backend):
+    """把注入的 DiffusionBackend 适配成 run() 的视频后端签名。"""
+    if backend is None or not _is_diffusion_backend(backend):
+        return backend
+
+    def _fn(prompt, duration, fps, size, seed, model, **kw):
+        path, _frames = localdream_backend(
+            prompt, duration=duration, fps=fps, size=size, seed=seed,
+            model=model, backend=backend, **kw)
+        return path
+    _fn.__name__ = "video_diffusion_backend"
+    return _fn
 
 
 # 默认后端：没配环境变量就视为「这个节点没接视频后端」。
@@ -404,23 +477,52 @@ def pc_video_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, model=
 
 
 def _default_backend(prompt, duration, fps, size, seed, model, **kw):
+    want = (os.environ.get("FLEET_VIDEO_BACKEND") or "").strip()
+    if want:
+        try:
+            from diffusion_backend import backend_for, normalize_name
+        except Exception as e:
+            raise RuntimeError(f"视频后端层加载失败：{type(e).__name__}: {e}")
+        want_name = normalize_name(want)
+        if not want_name and want.lower() != "auto":
+            raise RuntimeError(
+                f"FLEET_VIDEO_BACKEND={want!r} 不是本地后端；"
+                "可选：localdream / localdream_direct / litert_npu / mnn_cpu / auto")
+        if want.lower() == "auto" and _localdream_ready():
+            # 直驱/App 已经就绪，走已验证帧链，不必再付 smoke 成本
+            path, _frames = localdream_backend(
+                prompt, duration, fps, size, seed, model, **kw)
+            return path
+        if want_name == "localdream_direct" and _localdream_ready():
+            path, _frames = localdream_backend(
+                prompt, duration, fps, size, seed, model, **kw)
+            return path
+        # 点名 litert_npu / mnn_cpu（或 auto 无直驱）→ 三层探测自动选路
+        if want_name != "localdream_direct":
+            old = os.environ.get("FLEET_SD_BACKEND")
+            if want_name:
+                os.environ["FLEET_SD_BACKEND"] = want_name
+            try:
+                db = backend_for()
+            finally:
+                if old is None:
+                    os.environ.pop("FLEET_SD_BACKEND", None)
+                else:
+                    os.environ["FLEET_SD_BACKEND"] = old
+            path, _frames = localdream_backend(
+                prompt, duration, fps, size, seed, model, backend=db, **kw)
+            return path
     # 手机 NPU 帧链是真画面，占位片是黑底打字，先给真画面。
     if _localdream_ready():
-        if os.environ.get("FLEET_VIDEO_BACKEND") and \
-                os.environ.get("FLEET_VIDEO_BACKEND") != "localdream":
-            raise RuntimeError(
-                "FLEET_VIDEO_BACKEND 指向的远端桥未落地；要真画面就去掉这个变量，"
-                "让 local-dream（手机 NPU）接")
         path, _frames = localdream_backend(
             prompt, duration, fps, size, seed, model, **kw)
         return path
-    if os.environ.get("FLEET_VIDEO_BACKEND"):
-        raise RuntimeError("video.gen 远端桥接待实现：FLEET_VIDEO_BACKEND 已设但桥代码未落地")
     if os.environ.get("FLEET_VIDEO_CLI") or _ffmpeg():
         return pc_video_backend(prompt, duration, fps, size, seed, model)
     raise RuntimeError(
-        "video.gen 后端未配置：设 FLEET_LOCAL_DREAM=<手机IP> 走手机 NPU 帧链"
-        "（真画面），或设 FLEET_VIDEO_CLI / 装 ffmpeg（只能出占位片）")
+        "video.gen 后端未配置：设 FLEET_LOCAL_DREAM=<手机IP> 或 "
+        "FLEET_LOCAL_DREAM_ENGINE=<手机IP>:8082 走手机 NPU 帧链（真画面），"
+        "或设 FLEET_VIDEO_CLI / 装 ffmpeg（只能出占位片）")
 
 
 # ---------------------------------------------------------------------------
@@ -454,8 +556,10 @@ def run(prompt, duration=3, fps=24, size="512x512", seed=-1, model=None,
 
     返回 {"ok": bool, "path": str, "err": str}。
 
-    backend: 可注入（测试用）；默认 _default_backend：
-      手机 NPU 稀疏关键帧 + 运镜合成（FLEET_LOCAL_DREAM）> PC CLI/ffmpeg 占位片。
+    backend: 可注入函数或 DiffusionBackend 实例；默认 _default_backend：
+      手机 NPU 稀疏关键帧 + 运镜合成（FLEET_LOCAL_DREAM / FLEET_LOCAL_DREAM_ENGINE）
+      > diffusion_backend 自动选路（FLEET_VIDEO_BACKEND=litert_npu/mnn_cpu/auto）
+      > PC CLI/ffmpeg 占位片。
 
     fps 是**播放**帧率，gen_fps 是**关键帧**密度，两者分开 —— 详见
     `localdream_backend` 的说明。motion 是运镜预设名或 motion.Track。
@@ -478,7 +582,7 @@ def run(prompt, duration=3, fps=24, size="512x512", seed=-1, model=None,
             seed = int(seed)
         except (TypeError, ValueError):
             seed = -1
-        fn = backend or _default_backend
+        fn = _as_video_fn(backend) if backend is not None else _default_backend
         # 按参数名逐个投喂：后端不接受某个参数就不传，而不是一刀切「全传或全不传」。
         # 这样给老后端塞新旋钮（motion / gen_fps）不会把它打死。
         kw = {}
@@ -503,6 +607,161 @@ def run(prompt, duration=3, fps=24, size="512x512", seed=-1, model=None,
 # 假服务端故意让每帧都更暗，用来锁死稳定器的行为：开稳定器亮度要回来，
 # 关掉就必须看得出在变黑。这样「稳定器到底有没有接上」不靠肉眼判断。
 # ---------------------------------------------------------------------------
+
+def _selftest_diffusion(tmp, frame_png, check, section):
+    """扩散后端 + 三层探测的离线断言（mock adb / mock HTTP，不碰真机）。"""
+    import base64 as _b
+    import io
+    import json as _j
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import diffusion_backend as db
+    import image_gen_runner as ig
+    from PIL import Image
+
+    qnn_props = {"ro.board.platform": "taro", "ro.chipname": "SM8650",
+                 "ro.product.model": "SM8650-Phone", "ro.gpu": "Adreno 750"}
+    mtk_props = {"ro.board.platform": "mt6991", "ro.chipname": "MT6991",
+                 "ro.product.model": "Dimensity-Phone", "ro.gpu": "Mali-G925", "_sdk": True}
+    qnn_libs = "libQnnHtp.so\nlibQnnHtpSkel.so\nlibQnnSystem.so\nlibMNN.so\n"
+    mtk_libs = "liblitert_runtime.so\nlibMNN.so\n"
+
+    def make_sh(props, libs=""):
+        def sh(*args, **kw):
+            if len(args) >= 3 and args[1] == "getprop":
+                return 0, props.get(args[2], "") + "\n", ""
+            if "pm" in args and "packages" in args:
+                return 0, ("package:ai-edge-litert-sdk-mediatek\n"
+                           if props.get("_sdk") else ""), ""
+            if "ls" in args:
+                return (0, libs, "") if libs else (1, "", "No such file")
+            if "which" in args:
+                return 1, "", ""
+            return 0, "", ""
+        return sh
+
+    db_smoke_png = io.BytesIO()
+    Image.effect_noise((256, 256), 45.0).convert("RGB").save(db_smoke_png, format="PNG")
+    db_smoke_png = db_smoke_png.getvalue()
+
+    class FakeDB(db.DiffusionBackend):
+        name = "fake"
+        calls = []
+        def __init__(self, png=None, err="", name="fake"):
+            self.png, self.err, self.name = png or db_smoke_png, err, name
+        def generate(self, prompt, neg="", size="512x512", steps=20, cfg=7.0, seed=-1,
+                     model=None, image=None, denoise=None, on_progress=None):
+            self.calls.append((size, image, denoise))
+            if self.err:
+                return {"ok": False, "err": self.err, "backend": self.name}
+            return {"ok": True, "bytes": self.png, "backend": self.name, "ms": 1}
+
+    section("三层探测分级 / capability.json 缓存")
+    cache = os.path.join(tmp, "capability.json")
+    p = db.CapabilityProbe("q", adb_sh=make_sh(qnn_props, qnn_libs), cache_path=cache,
+                           backends={"localdream_direct": FakeDB(name="localdream_direct")})
+    d = p.detect()
+    check(d["vendor"] == "qualcomm", "① taro/sm8650 判 qualcomm（不写死机型）")
+    check(d["runtimes"]["qnn"] and d["runtimes"]["vulkan"],
+          "② libQnnHtp* + libQnnSystem.so + ro.gpu 齐备")
+    check(d["selected"] == "localdream_direct" and d["smoke"]["steps"] == 2,
+          "③ 256x256/2 步 smoke 通过才晋级后端")
+    check(os.path.isfile(cache), "结果缓存 capability.json")
+    check(db.CapabilityProbe("q", adb_sh=make_sh(qnn_props, qnn_libs),
+                             cache_path=cache).detect()["source"] == "cache",
+          "二次探测命中缓存，不重复 smoke")
+    check(db.CapabilityProbe("q", adb_sh=make_sh(qnn_props, qnn_libs),
+                             cache_path=cache).detect(force=True)["source"] == "probe",
+          "force=True 跳过缓存重探")
+    p_m = db.CapabilityProbe("m", adb_sh=make_sh(mtk_props, mtk_libs), cache_path=cache,
+                             runners={"litert_npu": FakeDB(name="litert_npu").generate})
+    d_m = p_m.detect()
+    check(d_m["vendor"] == "mediatek" and d_m["runtimes"]["litert_npu"]
+          and d_m["selected"] == "litert_npu", "天玑 mt6991 + liblitert + SDK -> litert_npu")
+
+    section("backend_for 自动选路 / smoke 失败降级 / 环境变量覆盖")
+    check(isinstance(db.backend_for(probe={"selected": "litert_npu"}), db.LiteRTNpuBackend),
+          "backend_for 按探测结果选 LiteRTNpuBackend")
+    check("ai-edge-litert-sdk-mediatek" in db.LiteRTNpuBackend().generate("x")["err"],
+          "LiteRT 未装 runner -> 可读错误，不静默占位")
+    check("MNN" in db.MnnCpuBackend().generate("x")["err"],
+          "MNN CPU 未装 runner -> 可读错误")
+    solid = io.BytesIO()
+    Image.new("RGB", (256, 256), (9, 9, 9)).save(solid, format="PNG")
+    bad = FakeDB(png=solid.getvalue(), name="litert_npu")
+    fb = FakeDB(name="mnn_cpu")
+    p_fb = db.CapabilityProbe("fb", adb_sh=make_sh(mtk_props, mtk_libs),
+                              cache_path=os.path.join(tmp, "fb.json"),
+                              backends={"litert_npu": bad, "mnn_cpu": fb})
+    d_fb = p_fb.detect()
+    check(d_fb["selected"] == "mnn_cpu" and "纯色" in " ".join(d_fb["failures"]),
+          "LiteRT smoke 出纯色 -> 拦下并回退 mnn_cpu")
+    check(isinstance(db.backend_for(probe=p_fb), db.MnnCpuBackend),
+          "backend_for 跟随降级结果")
+    p_err = db.CapabilityProbe("e", adb_sh=make_sh(qnn_props, qnn_libs),
+                               cache_path=os.path.join(tmp, "e.json"),
+                               backends={"localdream_direct": FakeDB(err="QNN failed")})
+    check(p_err.detect()["selected"] == "", "smoke 报错 -> 不晋级任何后端")
+    os.environ["FLEET_SD_BACKEND"] = "mnn_cpu"
+    try:
+        check(isinstance(db.backend_for(), db.MnnCpuBackend)
+              and db.CapabilityProbe("x").detect()["source"] == "env",
+              "FLEET_SD_BACKEND 覆盖探测结果")
+    finally:
+        os.environ.pop("FLEET_SD_BACKEND", None)
+
+    section("img2img payload + 逐帧回调（mock HTTP）")
+    seen, prog_img, prog_eng = {}, [], []
+    class GenH(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_GET(self):
+            body = b"{}"
+            self.send_response(200 if self.path == "/health" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            seen.update(_j.loads(self.rfile.read(n) or b"{}"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(("event: progress\ndata: %s\n\n"
+                              % _j.dumps({"type": "progress", "step": 1})).encode())
+            self.wfile.write(("event: complete\ndata: %s\n\n"
+                              % _j.dumps({"type": "complete", "image": frame_png(0),
+                                          "format": "png", "seed": 42})).encode())
+    srv = HTTPServer(("127.0.0.1", 0), GenH)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    gport = srv.server_address[1]
+    try:
+        os.environ["FLEET_LOCAL_DREAM_ENGINE"] = "127.0.0.1:%d" % gport
+        os.environ["FLEET_SD_OUT"] = tmp
+        from fleet import engine as _eng
+        old_enabled, old_start = _eng.enabled, _eng.start
+        _eng.enabled = lambda: True
+        _eng.start = lambda *a, **kw: {"ok": True, "model": "fake"}
+        try:
+            img_path = ig.localdream_backend(
+                "a cat", image=db_smoke_png, denoise=0.28, steps=4,
+                on_progress=prog_img.append)
+        finally:
+            _eng.enabled, _eng.start = old_enabled, old_start
+        check(os.path.isfile(img_path) and seen.get("image") == _b.b64encode(db_smoke_png).decode(),
+              "image 以 base64 PNG 进入 /generate payload")
+        check(seen.get("denoise_strength") == 0.28 and len(prog_img) == 1,
+              "denoise_strength 透传 + on_progress 收到 progress 事件")
+        seen.clear()
+        raw, meta = _eng.generate("a cat", image="aGVsbG8=", denoise_strength=0.3,
+                                  on_progress=prog_eng.append)
+        check(raw and seen.get("image") == "aGVsbG8="
+              and seen.get("denoise_strength") == 0.3 and len(prog_eng) == 1,
+              "engine.generate 支持 img2img 字段与逐帧回调")
+    finally:
+        srv.shutdown()
+
 
 def _selftest():
     import base64 as _b
@@ -641,9 +900,10 @@ def _selftest():
         threading.Thread(target=s.serve_forever, daemon=True).start()
     ctl_port, gen_port = ctl.server_address[1], gen.server_address[1]
 
-    keys = ("FLEET_LOCAL_DREAM", "FLEET_LOCAL_DREAM_CONTROL", "FLEET_VIDEO_OUT",
-            "FLEET_VIDEO_CLI", "FLEET_VIDEO_BACKEND", "FLEET_FFMPEG",
-            "HTTP_PROXY", "HTTPS_PROXY")
+    keys = ("FLEET_LOCAL_DREAM", "FLEET_LOCAL_DREAM_CONTROL", "FLEET_LOCAL_DREAM_ENGINE",
+            "FLEET_VIDEO_OUT", "FLEET_VIDEO_CLI", "FLEET_VIDEO_BACKEND",
+            "FLEET_SD_BACKEND", "FLEET_SD_OUT", "FLEET_CAPABILITY_CACHE",
+            "FLEET_FFMPEG", "HTTP_PROXY", "HTTPS_PROXY")
     saved = {k: os.environ.get(k) for k in keys}
     tmp = tempfile.mkdtemp(prefix="vg_selftest_")
     try:
@@ -785,6 +1045,50 @@ def _selftest():
         check(r["ok"] is True, "run() 成功：%s" % (r["err"] or "ok"))
         check(bool(r["path"]) and os.path.isfile(r["path"]),
               "run() 返回的 mp4 真实存在")
+
+        section("直驱就绪 / 注入 DiffusionBackend / FLEET_VIDEO_BACKEND")
+        os.environ.pop("FLEET_LOCAL_DREAM", None)
+        os.environ["FLEET_LOCAL_DREAM_ENGINE"] = "127.0.0.1:8082"
+        check(_localdream_ready() is True,
+              "_localdream_ready() 认 FLEET_LOCAL_DREAM_ENGINE 直驱")
+        try:
+            import diffusion_backend as db
+        except Exception as e:
+            check(False, "diffusion_backend 可导入：%s" % e)
+            db = None
+        if db:
+            class _FakeDB(db.DiffusionBackend):
+                name = "fake_diffusion"
+                calls = []
+                def generate(self, prompt, neg="", size="512x512", steps=20, cfg=7.0,
+                             seed=-1, model=None, image=None, denoise=None, on_progress=None):
+                    self.calls.append((image, denoise))
+                    return {"ok": True, "bytes": _b.b64decode(frame_png(len(self.calls))),
+                            "backend": self.name, "ms": 1}
+            fake = _FakeDB()
+            mp4c, fdc = localdream_backend(
+                "a rainy street", duration=1, fps=4, size="512x512", seed=7,
+                out_dir=os.path.join(tmp, "inj"), steps=4, gen_fps=4,
+                motion="push_in", backend=fake)
+            check(os.path.isfile(mp4c) and len(fake.calls) == 5,
+                  "注入 DiffusionBackend：mp4 落盘且关键帧仍是 5 次生成")
+            check(fake.calls[0][0] is None and fake.calls[1][0] is not None
+                  and fake.calls[1][1] > 0,
+                  "注入后端收到 None→warp 图 + denoise 的 img2img 序列")
+            r = run("a rainy street", duration=1, fps=4, steps=4,
+                    backend=_FakeDB())
+            check(r["ok"] is True and os.path.isfile(r["path"]),
+                  "run(backend=DiffusionBackend) 自动适配")
+            os.environ["FLEET_VIDEO_BACKEND"] = "litert_npu"
+            old_named = db._named_backend
+            db._named_backend = lambda name, **kw: _FakeDB()
+            try:
+                r2 = run("a rainy street", duration=1, fps=4, steps=4)
+                check(r2["ok"] is True and os.path.isfile(r2["path"]),
+                      "FLEET_VIDEO_BACKEND=litert_npu 走本地后端（不再报远端桥未落地）")
+            finally:
+                db._named_backend = old_named
+        _selftest_diffusion(tmp, frame_png, check, section)
     finally:
         for k, v in saved.items():
             if v is None:

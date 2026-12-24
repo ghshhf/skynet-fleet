@@ -144,6 +144,15 @@ class WebLogicTest {
     }
 
     @Test
+    fun sharedTextAndAttributeHelpers() {
+        assertEquals("短 文本 😀", WebLogic.stripTags("<![CDATA[<p>短&nbsp; 文本 &#128512;</p>]]>"))
+        val attrs = WebLogic.tagAttrs("<media:Content URL='https://a.example/x.jpg' MEDIUM=image>")
+        assertEquals("https://a.example/x.jpg", attrs["url"])
+        assertEquals("image", attrs["medium"])
+        assertEquals("a.example", WebLogic.domainOf("https://WWW.A.Example/x"))
+    }
+
+    @Test
     fun dropsLeadingNavNoise() {
         val noise = (1..12).joinToString("\n") { "导航$it" }
         val body = "这是真正的正文段落，讲了一件事，而且足够长，长到能被当成正文。".repeat(20)

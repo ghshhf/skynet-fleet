@@ -65,6 +65,8 @@
         <div class="sb-item" data-view="compute"><span class="ic">⚡</span>算力</div>
         <!-- 遥控手机：PC 看手机画面、点哪算哪。走已配对的中继，不走 adb。 -->
         <div class="sb-item" data-view="phone"><span class="ic">▣</span>遥控手机</div>
+        <!-- 孩子手机：只读采集原始记录（短信/通话/相册元数据/应用/通知等）。 -->
+        <div class="sb-item" data-view="bridge"><span class="ic">▧</span>孩子手机</div>
         <div class="sb-item" data-view="todo"><span class="ic">⏱</span>定时任务</div>
         <div class="sb-item" data-view="lib"><span class="ic">▤</span>资料库</div>
         <div class="sb-item" data-view="more"><span class="ic">⋯</span>更多<span class="tag">灵感</span></div>
@@ -226,6 +228,17 @@
           </div>
           <div class="tabbody" id="phoneBody" role="tabpanel"
                aria-label="连接已配对手机并遥控"></div>
+        </div>
+
+        <!-- 孩子手机：经 /pair 中继只读采集原始记录，不做媒体回传 -->
+        <div class="view view-phone" id="viewBridge">
+          <div class="tabbar">
+            <span class="tabhead">孩子手机 · 只读记录</span>
+            <span class="grow"></span>
+            <button class="hbtn" id="bridgeRefresh" title="重新拉取">↻</button>
+          </div>
+          <div class="tabbody" id="bridgeBody" role="tabpanel"
+               aria-label="只读查看孩子手机状态与记录"></div>
         </div>
 
         <!-- 助理：无限智能体名册（真读 cards/ 下的角色卡）-->

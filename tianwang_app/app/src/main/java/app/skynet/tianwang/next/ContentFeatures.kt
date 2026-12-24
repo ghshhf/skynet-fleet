@@ -108,7 +108,7 @@ fun RenderShowcaseScreen() {
 /** 过程轨迹：读本机动作审计，按时间列成步骤。对照 trajectory_sheet / turn_process。 */
 @Composable
 fun TrajectoryScreen() {
-    val records = remember { runCatching { ActionLog.list(80) }.getOrDefault(emptyList()) }
+    val records = remember { runCatching { ActionLog.list(50) }.getOrDefault(emptyList()) }
     LazyColumn(Modifier.fillMaxSize().padding(14.dp)) {
         item { FeatureHeader("过程轨迹", "本机远控/工具调用的动作序列，按时间列出。对照 DSH Go 把过程折叠成一行、点开看每步。"); Spacer(Modifier.height(8.dp)) }
         item {

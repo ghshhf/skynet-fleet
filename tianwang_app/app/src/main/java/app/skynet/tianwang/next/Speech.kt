@@ -206,15 +206,6 @@ object Speech {
         stopPlayer()
     }
 
-    fun shutdown() {
-        stop()
-        try { tts?.shutdown() } catch (_: Exception) {}
-        tts = null
-        ready = false
-        langChecked = false
-        zhOk = false
-    }
-
     /**
      * 去掉 markdown 记号。不处理的话会把 `**` `#` `[文字](链接)` 原样念出来 ——
      * 那是给眼睛看的语法，不是给嘴念的。

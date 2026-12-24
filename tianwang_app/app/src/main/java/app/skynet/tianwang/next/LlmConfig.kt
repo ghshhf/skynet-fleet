@@ -7,7 +7,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -53,7 +52,6 @@ data class LlmSettings(
 
 object LlmConfig {
     private const val SP = "tianwang_llm_api"
-    private const val DROP = "llm_api.json"
     private const val K_LIST = "profiles"
     private const val K_ACTIVE = "active"
 
@@ -65,26 +63,15 @@ object LlmConfig {
     private fun sp(): android.content.SharedPreferences =
         App.ctx.getSharedPreferences(SP, Context.MODE_PRIVATE)
 
-    /** 全部端点；兼容老版本只存了一条 base/key/model 的情况。 */
+    /** 全部端点。 */
     fun all(): List<LlmSettings> {
-        val p = sp()
-        val raw = p.getString(K_LIST, "").orEmpty()
-        if (raw.isNotBlank()) {
-            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-            return (0 until arr.length()).mapNotNull { i ->
-                runCatching { LlmSettings.of(arr.optJSONObject(i) ?: return@mapNotNull null) }
-                    .getOrNull()
-            }
+        val raw = sp().getString(K_LIST, "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            runCatching { LlmSettings.of(arr.optJSONObject(i) ?: return@mapNotNull null) }
+                .getOrNull()
         }
-        val legacy = LlmSettings(
-            id = "legacy",
-            label = "手机直连",
-            base = p.getString("base", "") ?: "",
-            key = p.getString("key", "") ?: "",
-            model = p.getString("model", "") ?: "",
-        )
-        if (legacy.key.isBlank()) return emptyList()
-        return listOf(legacy)
     }
 
     private fun writeAll(list: List<LlmSettings>, activeId: String? = null) {
@@ -158,70 +145,6 @@ object LlmConfig {
         if (!s.ready) return null
         return cloudModels().firstOrNull { it.id == "llm-direct:${s.id}" }
             ?: cloudModels().firstOrNull()
-    }
-
-    /**
-     * 从 App 专属外部目录接一份电脑递过来的配置，存进私有区后删源件。
-     * 支持 {"profiles":[{...}]} 批量 / 单条 {...} / 纯文本一行 key。
-     * 按「名称+地址」去重，不覆盖界面上手工改过的同名条目；只报成功与否，绝不写内容进日志。
-     */
-    fun importDropped(ctx: Context): Int {
-        val dir = ctx.getExternalFilesDir(null) ?: return 0
-        val f = File(dir, DROP)
-        if (!f.exists()) return 0
-        return try {
-            val raw = f.readText().trim()
-            val incoming = if (raw.startsWith("{")) {
-                val o = JSONObject(raw)
-                val arr = o.optJSONArray("profiles")
-                if (arr != null) (0 until arr.length()).mapNotNull { i ->
-                    arr.optJSONObject(i)?.let { LlmSettings.of(it) }
-                } else listOf(LlmSettings.of(o))
-            } else if (raw.startsWith("[")) {
-                val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { i ->
-                    arr.optJSONObject(i)?.let { LlmSettings.of(it) }
-                }
-            } else {
-                listOf(LlmSettings(key = raw.lineSequence().first().trim()))
-            }
-            val list = all().toMutableList()
-            var n = 0
-            for (s in incoming) {
-                if (s.key.isBlank()) continue
-                // 同一个地址算同一条端点（含老版本遗留的那条），只更新不重复堆
-                val oldIdx = list.indexOfFirst {
-                    it.baseNorm.equals(s.baseNorm, ignoreCase = true) && s.baseNorm.isNotBlank()
-                }
-                if (oldIdx >= 0) {
-                    // 已有同名端点：只补上缺的字段，不冲掉手工改过的密钥/模型
-                    val old = list[oldIdx]
-                    // 导入是一次显式的「重新移交」：带来的新值生效，界面上手工改随时可覆盖回来
-                    list[oldIdx] = old.copy(
-                        key = s.key,
-                        base = s.base.ifBlank { old.base },
-                        label = s.label.ifBlank { old.label },
-                        model = s.model.ifBlank { old.model },
-                    )
-                } else {
-                    list.add(
-                        s.copy(
-                            id = s.id.ifBlank { "ep-" + UUID.randomUUID().toString().take(8) },
-                            label = s.label.ifBlank { s.title() },
-                        )
-                    )
-                }
-                n++
-            }
-            if (n > 0) {
-                val cur = active()
-                writeAll(list, if (cur.isBlank()) list.firstOrNull()?.id ?: "" else cur)
-            }
-            f.delete()
-            n
-        } catch (e: Exception) {
-            0
-        }
     }
 
     /**
@@ -306,6 +229,4 @@ object LlmConfig {
             }
         }
     }
-
-    fun authHeader(base: String): String = "Bearer ${keyFor(base)}"
 }

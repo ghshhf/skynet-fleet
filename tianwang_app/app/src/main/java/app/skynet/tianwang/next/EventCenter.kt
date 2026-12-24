@@ -20,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,8 +46,11 @@ import java.util.Locale
 @Composable
 fun EventCenterScreen() {
     val ctx = LocalContext.current
-    var records by remember { mutableStateOf(ActionLog.list(50)) }
+    var records by remember { mutableStateOf<List<ActionRecord>>(emptyList()) }
     var note by remember { mutableStateOf("") }
+
+    fun reload() { records = ActionLog.list(50) }
+    LaunchedEffect(Unit) { reload() }
 
     Column(Modifier.fillMaxSize().padding(14.dp)) {
         Text("本地事件中心", fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
@@ -58,9 +62,13 @@ fun EventCenterScreen() {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = {
                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("天网事件", ActionLog.text(50)))
-                note = "已复制到剪贴板"
+                cm?.setPrimaryClip(ClipData.newPlainText("天网事件", Diagnostics.redact(ActionLog.text(50))))
+                reload()
+                note = "已复制到剪贴板（敏感字段已脱敏）"
             }, modifier = Modifier.weight(1f)) { Text("复制全部") }
+            TextButton(onClick = {
+                reload(); note = "已刷新"
+            }, modifier = Modifier.weight(1f)) { Text("刷新") }
             TextButton(onClick = {
                 ActionLog.clear(); records = emptyList(); note = "已清空"
             }, modifier = Modifier.weight(1f)) { Text("清空") }
@@ -71,7 +79,7 @@ fun EventCenterScreen() {
         }
         Spacer(Modifier.height(10.dp))
         if (records.isEmpty()) {
-            Text("还没有记录的动做。用过会改状态的工具（如远程点击、打开应用）后会出现在这里。",
+            Text("还没有记录的动作。用过会改状态的工具（如远程点击、打开应用）后会出现在这里。",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             return@Column
         }

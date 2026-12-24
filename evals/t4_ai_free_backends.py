@@ -135,8 +135,8 @@ AB.chat = fake_chat                       # 还原，后面的断言还要用它
 # ai.complete 现在走 chat_fallback（降级链），门禁里要把它一起假掉，
 # 否则会真去敲网络。只在这一处临时替换，别影响后面的 §⑤(真 _chat_stream) / ⑦(真 chat_fallback)。
 _orig_cf = AB.chat_fallback
-AB.chat_fallback = lambda bs, prompt, system="", on_token=None, max_tokens=2048, timeout=120: (
-    fake_chat(bs[0], prompt, system, on_token, max_tokens, timeout), bs[0]["id"])
+AB.chat_fallback = lambda prompt, system="", on_token=None, max_tokens=2048, timeout=120, candidates=None: (
+    fake_chat(candidates[0], prompt, system, on_token, max_tokens, timeout), candidates[0]["id"])
 r = reg.call("ai.complete", args={"prompt": "你好"})
 check(r.ok and r.data.get("text"), "ai.complete 正常路径拿到正文")
 AB.chat_fallback = _orig_cf

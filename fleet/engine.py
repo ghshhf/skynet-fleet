@@ -494,11 +494,27 @@ def tail_log(port, n=8):
     return " / ".join(x.strip() for x in out.splitlines() if x.strip())[-500:]
 
 
-def generate(payload, host=None, port=None, timeout=300):
-    """发一次 /generate，返回 (bytes, meta)。SSE 流里读 type=complete 那条。"""
+def generate(payload=None, host=None, port=None, timeout=300, on_progress=None,
+             image=None, denoise_strength=None):
+    """发一次 /generate，返回 (bytes, meta)。SSE 流里读 type=complete 那条。
+
+    payload 沿用旧用法（dict）；也给 prompt 字符串简写（自动包成 {"prompt": ...}）；
+    image/denoise_strength 可单独传入走 img2img，与帧链同一进程、同一 SSE 格式，
+    不破坏文生图路径。
+    on_progress(d) 可选：每条 SSE progress 事件回调一次（异常忽略，不打断出图）。
+    """
     import base64 as _b
     import json as _j
     import urllib.request as u
+    if payload is None:
+        payload = {}
+    if isinstance(payload, str):
+        payload = {"prompt": payload}
+    payload = dict(payload)
+    if image is not None:
+        payload["image"] = image
+    if denoise_strength is not None:
+        payload["denoise_strength"] = float(denoise_strength)
     h, p = endpoint(host, port)
     op = u.build_opener(u.ProxyHandler({}))
     req = u.Request("http://%s:%d/generate" % (h, p),
@@ -514,6 +530,15 @@ def generate(payload, host=None, port=None, timeout=300):
             try:
                 d = _j.loads(line[5:].strip())
             except ValueError:
+                continue
+            if d.get("type") == "error":
+                raise RuntimeError("引擎出图报错：%s" % (d.get("message") or "未知"))
+            if d.get("type") == "progress":
+                if on_progress:
+                    try:
+                        on_progress(d)
+                    except Exception:
+                        pass
                 continue
             if d.get("type") == "complete":
                 img = d.get("image")
@@ -762,6 +787,46 @@ def _selftest():
             os.environ["FLEET_LOCAL_DREAM_UPSCALE"] = old_up
         else:
             os.environ.pop("FLEET_LOCAL_DREAM_UPSCALE", None)
+
+    print("\n== generate() img2img + on_progress（假 HTTP） ==")
+    import base64 as _b
+    import json as _j
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen, progress = {}, []
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            seen.update(_j.loads(self.rfile.read(n) or b"{}"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(("event: progress\ndata: %s\n\n"
+                              % _j.dumps({"type": "progress", "step": 1})).encode())
+            self.wfile.write(("event: complete\ndata: %s\n\n"
+                              % _j.dumps({"type": "complete", "image": _b.b64encode(b"PNG").decode(),
+                                          "seed": 7})).encode())
+    srv = HTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    old_env = os.environ.get("FLEET_LOCAL_DREAM_ENGINE")
+    os.environ["FLEET_LOCAL_DREAM_ENGINE"] = "127.0.0.1:%d" % srv.server_address[1]
+    try:
+        raw, meta = generate({"prompt": "a cat"}, image="aGVsbG8=",
+                             denoise_strength=0.25, on_progress=progress.append)
+        chk("payload 带 image/denoise_strength",
+            seen.get("image") == "aGVsbG8=" and seen.get("denoise_strength") == 0.25,
+            str(seen))
+        chk("on_progress 逐条收到 progress 事件",
+            len(progress) == 1 and progress[0].get("step") == 1, str(progress))
+        chk("complete 解出 bytes 与 meta", raw == b"PNG" and meta.get("seed") == 7)
+    finally:
+        srv.shutdown()
+        if old_env is not None:
+            os.environ["FLEET_LOCAL_DREAM_ENGINE"] = old_env
+        else:
+            os.environ.pop("FLEET_LOCAL_DREAM_ENGINE", None)
 
     print("\n%d/%d 通过" % (n[0] - len(fails), n[0]))
     return 0 if not fails else 1

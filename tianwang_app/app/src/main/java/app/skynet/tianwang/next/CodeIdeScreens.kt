@@ -243,7 +243,7 @@ fun CodeEditorScreen(onOpen: (String) -> Unit) {
                 cm?.setPrimaryClip(ClipData.newPlainText("天网代码", code))
                 notice = "已复制代码"
             },
-            "会话终端" to { onOpen("SETERMINAL") },
+            "IDE 会话终端" to { onOpen("SETERMINAL") },
         )
         Spacer(Modifier.height(8.dp))
         if (output.isNotBlank()) {

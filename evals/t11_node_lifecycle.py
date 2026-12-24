@@ -8,7 +8,7 @@
      而 `node_agent.run_node` 的重连循环是无限的（断线 3s 后**同名**重连），
      `_handle_node` 注册时按名覆盖 ⇒ 旧连接断开时注册表里那名字的 sock 已是新连接的
      ⇒ `nm=None` ⇒ **整个 `_drop_node` → `session_end` 策略 → `_session_cleanup` 被跳过**。
-     `_session_cleanup` 干的是「临时节点下机即清」（撤 PSK / 作废卸载令牌 / 丢离线队列）。
+     `_session_cleanup` 干的是「临时节点下机即清」（撤 PSK / 丢离线队列）。
      ⇒ 临时节点断线重连时「钥匙留在门上」。
 
   ② `_drop_node` 误杀新连接
@@ -109,7 +109,7 @@ def t_reconnect_no_cleanup():
     assert after == 1, "节点还在线却把凭据清了（重连 ≠ 下机）——钥匙被误撤"
 
 
-@check("真下机：当前世代的收尾触发清理（PSK/令牌/队列全清）")
+@check("真下机：当前世代的收尾触发清理（PSK/队列全清）")
 def t_real_offline_cleans():
     reg = _fresh_registry()
     import enroll
@@ -123,7 +123,6 @@ def t_real_offline_cleans():
         "capabilities": ["exec"], "last_hb": time.time()}))
     psk = "psk-" + os.urandom(6).hex()
     enroll.register_psk(led, psk, "N3")
-    tok = commander._issue_token("N3", "uninstall")
     with commander._QUEUE_LK:
         commander.OFFLINE_QUEUE["N3"] = [{"id": "x", "cmd": "echo hi"}]
     assert len([r for r in enroll.list_psks(led) if r["node"] == "N3"]) == 1
@@ -132,9 +131,6 @@ def t_real_offline_cleans():
     assert not reg.with_lock(lambda d: d.get("N3")), "下机后节点还挂在注册表里"
     left_psk = [r for r in enroll.list_psks(led) if r["node"] == "N3"]
     assert not left_psk, "下机了凭据却没清（钥匙留在门上）: %r" % left_psk
-    with commander._TOKEN_LK:
-        left_tok = sum(1 for v in commander.TOKENS.values() if v.get("node") == "N3")
-    assert not left_tok, "下机了令牌却没清"
     with commander._QUEUE_LK:
         left_q = len(commander.OFFLINE_QUEUE.get("N3", []))
     assert not left_q, "下机了离线队列却没清"
@@ -438,7 +434,6 @@ def t_hard_disconnect_cleans_session():
         "sock": None, "token": "t1", "gen": commander._next_gen(),
         "platform": "windows", "info": {"session": True},
         "capabilities": ["exec"], "last_hb": time.time()}))
-    commander._issue_token("HARD-1", "uninstall")
     with commander._QUEUE_LK:
         commander.OFFLINE_QUEUE["HARD-1"] = [{"id": "q", "cmd": "echo hi"}]
     assert len([r for r in enroll.list_psks(led) if r["node"] == "HARD-1"]) == 1
@@ -448,9 +443,6 @@ def t_hard_disconnect_cleans_session():
     left_psk = [r for r in enroll.list_psks(led) if r["node"] == "HARD-1"]
     assert not left_psk, (
         "硬断线判死后临时节点凭据没清（钥匙留在门上）: %r" % left_psk)
-    with commander._TOKEN_LK:
-        left_tok = sum(1 for v in commander.TOKENS.values() if v.get("node") == "HARD-1")
-    assert not left_tok, "硬断线判死后令牌没清"
     with commander._QUEUE_LK:
         left_q = len(commander.OFFLINE_QUEUE.get("HARD-1", []))
     assert not left_q, "硬断线判死后离线队列没清"

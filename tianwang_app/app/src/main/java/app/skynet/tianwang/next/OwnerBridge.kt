@@ -22,8 +22,6 @@ object OwnerBridge {
         val adminActive: Boolean,
         val dhizukuInstalled: Boolean,
     ) {
-        val usable: Boolean get() = deviceOwner
-
         /** 一行说清卡在哪；纯函数，方便单测。 */
         fun line(): String = when {
             deviceOwner -> "已就绪：本 App 是设备所有者（静默授权 / 系统限制 / 重启）"

@@ -15,6 +15,9 @@
   · 纯 stdlib + SQLite，不依赖 LLM、不联网；
   · 采集交给现有 finder，这里只 `ingest()` / `import_existing()`；
   · 去重两层：规范链接（同一条目换 utm 仍算同一条）+ 内容指纹（跨站转载合并）；
+  · 有界缓存：口径与手机端 `ResourceCachePolicy` / `ResourceStore.sweep` 一致，
+    TTL 按 `updated_at`、LRU 按 `accessed_at`（访问不续命），用户赞/藏/评条目在
+    容量淘汰中靠后；清理节流 10 分钟；
   · 数据库默认 `~/.fleet/resources.db`，测试用 `FLEET_RESOURCE_DB` 指向临时文件。
 """
 from __future__ import annotations
@@ -26,8 +29,22 @@ import re
 import sqlite3
 import time
 from datetime import datetime
-from hashlib import sha256
+from hashlib import sha1, sha256
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+# 与手机端 ResourceCachePolicy（毫秒）对齐，Python 侧统一用秒。
+TTL_SECONDS = 7 * 24 * 3600            # 7 天，按 updated_at 计，不因访问续命
+MAX_ENTRIES = 600                      # 缓存条数上限
+MAX_BYTES = 24 * 1024 * 1024           # 缓存字节预算
+MAX_ORIGINS = 3                        # 单条最多保留的来源数
+RAW_MAX_CHARS = 512                    # origin raw 截断长度
+MAX_INGEST_PER_BATCH = 300             # 单批入库上限
+MAX_ACTIONS = 50                       # 单条行为上限
+MAX_EXPOSURES = 600                    # 曝光记录上限
+MAX_IMAGE_FILES = 240                  # 磁盘图片缓存上限
+SWEEP_INTERVAL_SECONDS = 10 * 60       # 清理节流 10 分钟
+CLOCK_SKEW_SECONDS = 60                # 允许的未来时钟偏差
+_CHUNK = 400                           # SQLite 变量上限保护
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -37,10 +54,14 @@ CREATE TABLE IF NOT EXISTS resources (
   id TEXT PRIMARY KEY, canonical_url TEXT NOT NULL UNIQUE,
   fingerprint TEXT NOT NULL, title TEXT, summary TEXT,
   kind TEXT DEFAULT '', domain TEXT DEFAULT '', quality REAL DEFAULT 0.5,
-  published_at REAL, created_at REAL, updated_at REAL);
+  published_at REAL, created_at REAL, updated_at REAL,
+  image TEXT DEFAULT '', video TEXT DEFAULT '',
+  accessed_at REAL DEFAULT 0, bytes INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_res_fp ON resources(fingerprint);
 CREATE INDEX IF NOT EXISTS idx_res_domain ON resources(domain);
 CREATE INDEX IF NOT EXISTS idx_res_created ON resources(created_at);
+CREATE INDEX IF NOT EXISTS idx_res_accessed ON resources(accessed_at);
+CREATE INDEX IF NOT EXISTS idx_res_updated ON resources(updated_at);
 CREATE TABLE IF NOT EXISTS origins (
   resource_id TEXT, source_id TEXT, external_id TEXT DEFAULT '',
   url TEXT, fetched_at REAL, raw TEXT,
@@ -61,8 +82,16 @@ CREATE TABLE IF NOT EXISTS prefs (
   tag TEXT PRIMARY KEY, weight REAL DEFAULT 0, updated_at REAL);
 CREATE TABLE IF NOT EXISTS focus (
   tag TEXT PRIMARY KEY, created_at REAL);
+CREATE TABLE IF NOT EXISTS meta (
+  k TEXT PRIMARY KEY, v TEXT);
 """
 
+_RES_COLUMNS = {
+    "image": "TEXT DEFAULT ''",
+    "video": "TEXT DEFAULT ''",
+    "accessed_at": "REAL DEFAULT 0",
+    "bytes": "INTEGER DEFAULT 0",
+}
 _TRACK = {
     "fbclid", "gclid", "yclid", "igshid", "mc_cid", "mc_eid", "ref", "ref_src",
     "spm", "scm", "from", "share_token", "share_source", "utm_medium",
@@ -72,6 +101,51 @@ _DEFAULT_DB = os.path.join(os.path.expanduser("~"), ".fleet", "resources.db")
 
 def _now():
     return time.time()
+
+
+def entry_bytes(*parts):
+    """估算单条缓存占用字节数（与手机端 ResourceLogic.entryBytes 同口径：每字符 2 字节）。"""
+    return sum(len(p or "") * 2 for p in parts)
+
+
+def missing_fields(existing, incoming):
+    """只补齐空字段，与手机端 ResourceLogic.missingFields 同口径。"""
+    out = {}
+    for key in ("title", "summary", "image", "video"):
+        if not (existing.get(key) or "").strip() and (incoming.get(key) or "").strip():
+            out[key] = (incoming[key] or "").strip()
+    return out
+
+
+def evict_cache_entries(entries, now, ttl=TTL_SECONDS,
+                        max_entries=MAX_ENTRIES, max_bytes=MAX_BYTES):
+    """有界缓存淘汰的纯逻辑，与手机端 ResourceLogic.evictCacheEntries 一致。
+
+    entries: [{"id", "updated_at", "accessed_at", "bytes", "pinned"}, ...]
+    先按 TTL（updated_at + 时钟偏差）淘汰；再按 pinned 优先、LRU
+    （max(updated_at, accessed_at)）升序淘汰，直到条数与字节都达标。
+    返回应连同关联表与磁盘缓存一并删除的 id 列表。
+    """
+    doomed, live = [], []
+    for e in entries:
+        updated = float(e.get("updated_at") or 0)
+        if now - updated > ttl or updated > now + CLOCK_SKEW_SECONDS:
+            doomed.append(e["id"])
+        else:
+            live.append(e)
+    live.sort(key=lambda e: (bool(e.get("pinned")),
+                             max(float(e.get("updated_at") or 0),
+                                 float(e.get("accessed_at") or 0)),
+                             str(e["id"])))
+    count = len(live)
+    total_bytes = sum(max(0, int(e.get("bytes") or 0)) for e in live)
+    for e in live:
+        if count <= max_entries and total_bytes <= max_bytes:
+            break
+        doomed.append(e["id"])
+        count -= 1
+        total_bytes -= max(0, int(e.get("bytes") or 0))
+    return doomed
 
 
 def _iso(ts):
@@ -137,6 +211,18 @@ class ResourceCenter:
             os.makedirs(parent, exist_ok=True)
         with self._conn() as c:
             c.executescript(_SCHEMA)
+            self._migrate(c)
+
+    def _migrate(self, c):
+        """老库补齐新列与 bytes 初值，避免 SELECT 报 no such column。"""
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(resources)").fetchall()}
+        for name, ddl in _RES_COLUMNS.items():
+            if name not in cols:
+                c.execute("ALTER TABLE resources ADD COLUMN %s %s" % (name, ddl))
+        c.execute(
+            "UPDATE resources SET bytes=(length(COALESCE(title,''))"
+            "+length(COALESCE(summary,''))+length(COALESCE(image,''))"
+            "+length(COALESCE(video,'')))*2 WHERE bytes=0")
 
     def _conn(self):
         c = sqlite3.connect(self.path, timeout=10)
@@ -144,13 +230,29 @@ class ResourceCenter:
         c.execute("PRAGMA journal_mode=WAL")
         return c
 
+    @staticmethod
+    def _table_exists(c, name):
+        return bool(c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+
+    @staticmethod
+    def _chunks(seq, size=_CHUNK):
+        seq = list(seq)
+        for i in range(0, len(seq), size):
+            yield seq[i:i + size]
+
     # ------------------------------------------------------------ 来源 / 入库
 
     def upsert_source(self, source_id, name="", kind="", config=None):
         sid = (source_id or "").strip()
         if not sid:
             raise ValueError("source_id 不能为空")
+        now = _now()
         with self._conn() as c:
+            old = c.execute("SELECT name,last_seen FROM sources WHERE id=?", (sid,)).fetchone()
+            if old and (old["name"] or "") == (name or sid) \
+                    and now - (old["last_seen"] or 0) < TTL_SECONDS:
+                return sid
             c.execute(
                 "INSERT INTO sources(id,name,kind,config,created_at,last_seen) "
                 "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
@@ -158,20 +260,24 @@ class ResourceCenter:
                 "kind=COALESCE(NULLIF(excluded.kind,''),sources.kind), "
                 "config=excluded.config, last_seen=excluded.last_seen",
                 (sid, name or sid, kind or "", json.dumps(config or {}, ensure_ascii=False),
-                 _now(), _now()))
+                 now, now))
         return sid
 
     def ingest(self, source_id, items, source_name="", source_kind=""):
-        """把一批标准化资源写进库。item: url/title/summary/kind/tags/id/quality。"""
+        """把一批标准化资源写进有界缓存。item: url/title/summary/kind/tags/id/quality。
+
+        canonical_url + fingerprint 命中且字段完整、来源与标签均无变化时零写入；
+        updated_at 只在补齐缺字段时刷新，重复拉取不延长 TTL。
+        """
         if not source_id:
             return {"ok": False, "err": "缺 source_id"}
         if isinstance(items, dict):
             items = [items]
         self.upsert_source(source_id, source_name, source_kind)
-        stat = {"new": 0, "merged": 0, "skipped": 0}
+        stat = {"new": 0, "merged": 0, "hit": 0, "skipped": 0}
         now = _now()
         with self._conn() as c:
-            for it in (items or []):
+            for it in (items or [])[:MAX_INGEST_PER_BATCH]:
                 if not isinstance(it, dict) or not (it.get("url") or "").strip():
                     stat["skipped"] += 1
                     continue
@@ -184,41 +290,207 @@ class ResourceCenter:
                 summary = (it.get("summary") or it.get("desc") or "").strip()
                 kind = (it.get("kind") or it.get("type") or "article").strip()
                 quality = float(it.get("quality", 0.5) or 0.5)
+                image = (it.get("image") or it.get("img") or "").strip()
+                video = (it.get("video") or it.get("vid") or "").strip()
                 fp = _fingerprint(title, summary, canonical)
+                # 用规范链接生成 raw，换 utm 再拉取不会因原文差异重复写 origins。
+                raw_src = dict(it)
+                raw_src["url"] = canonical
+                raw = json.dumps(raw_src, ensure_ascii=False)[:RAW_MAX_CHARS]
                 row = c.execute(
-                    "SELECT id FROM resources WHERE canonical_url=? OR fingerprint=? LIMIT 1",
+                    "SELECT id,title,summary,image,video FROM resources "
+                    "WHERE canonical_url=? OR fingerprint=? LIMIT 1",
                     (canonical, fp)).fetchone()
+                ext = str(it.get("id") or it.get("external_id") or canonical)[:200]
+                tags = _tags_of(it)
                 if row:
                     rid = row["id"]
-                    c.execute(
-                        "UPDATE resources SET updated_at=?, "
-                        "title=CASE WHEN COALESCE(title,'')='' THEN ? ELSE title END, "
-                        "summary=CASE WHEN COALESCE(summary,'')='' THEN ? ELSE summary END "
-                        "WHERE id=?", (now, title, summary, rid))
-                    stat["merged"] += 1
+                    existing = dict(row)
+                    fills = missing_fields(existing,
+                                           {"title": title, "summary": summary,
+                                            "image": image, "video": video})
+                    if fills:
+                        set_sql = ", ".join("%s=?" % k for k in fills)
+                        merged = dict(existing)
+                        merged.update(fills)
+                        c.execute(
+                            "UPDATE resources SET updated_at=?, %s, bytes=? WHERE id=?" % set_sql,
+                            [now] + list(fills.values())
+                            + [entry_bytes(merged["title"], merged["summary"],
+                                           merged["image"], merged["video"]), rid])
+                        stat["merged"] += 1
+                    else:
+                        stat["hit"] += 1
                 else:
                     rid = _rid(fp)
-                    c.execute(
+                    cur = c.execute(
                         "INSERT OR IGNORE INTO resources(id,canonical_url,fingerprint,title,"
-                        "summary,kind,domain,quality,published_at,created_at,updated_at) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        "summary,kind,domain,quality,published_at,created_at,updated_at,"
+                        "image,video,accessed_at,bytes) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (rid, canonical, fp, title, summary, kind, domain, quality,
-                         it.get("published_at") or None, now, now))
+                         it.get("published_at") or None, now, now, image, video, now,
+                         entry_bytes(title, summary, image, video)))
+                    if cur.rowcount == 0:
+                        stat["skipped"] += 1
+                        continue
                     stat["new"] += 1
-                ext = str(it.get("id") or it.get("external_id") or canonical)[:200]
-                c.execute(
-                    "INSERT INTO origins(resource_id,source_id,external_id,url,fetched_at,raw) "
-                    "VALUES(?,?,?,?,?,?) ON CONFLICT(resource_id,source_id,external_id) "
-                    "DO UPDATE SET url=excluded.url, fetched_at=excluded.fetched_at",
-                    (rid, source_id, ext, canonical, now,
-                     json.dumps(it, ensure_ascii=False)[:4000]))
-                for tag in _tags_of(it):
+                last = c.execute(
+                    "SELECT fetched_at,raw FROM origins "
+                    "WHERE resource_id=? AND source_id=? AND external_id=?",
+                    (rid, source_id, ext)).fetchone()
+                origin_fresh = (last is not None
+                                and now - (last["fetched_at"] or 0) < TTL_SECONDS
+                                and (last["raw"] or "") == raw)
+                if not origin_fresh:
                     c.execute(
-                        "INSERT INTO tags(resource_id,tag,weight) VALUES(?,?,1.0) "
-                        "ON CONFLICT(resource_id,tag) DO NOTHING", (rid, tag))
-        out = {"ok": True, **stat}
+                        "INSERT INTO origins(resource_id,source_id,external_id,url,fetched_at,raw) "
+                        "VALUES(?,?,?,?,?,?) ON CONFLICT(resource_id,source_id,external_id) "
+                        "DO UPDATE SET url=excluded.url, fetched_at=excluded.fetched_at, "
+                        "raw=excluded.raw",
+                        (rid, source_id, ext, canonical, now, raw))
+                self._trim_origins(c, rid)
+                have = {t["tag"] for t in c.execute(
+                    "SELECT tag FROM tags WHERE resource_id=?", (rid,)).fetchall()}
+                for tag in tags:
+                    if tag not in have:
+                        c.execute(
+                            "INSERT INTO tags(resource_id,tag,weight) VALUES(?,?,1.0) "
+                            "ON CONFLICT(resource_id,tag) DO NOTHING", (rid, tag))
+                        have.add(tag)
+        evicted = self.sweep(force=False)
+        out = {"ok": True, **stat, "evicted": evicted}
         out["total"] = stat["new"] + stat["merged"]
         return out
+
+    @staticmethod
+    def _trim_origins(c, rid):
+        rows = [r["rowid"] for r in c.execute(
+            "SELECT rowid FROM origins WHERE resource_id=? "
+            "ORDER BY fetched_at DESC, rowid DESC", (rid,)).fetchall()]
+        for chunk in ResourceCenter._chunks(rows[MAX_ORIGINS:]):
+            c.execute("DELETE FROM origins WHERE rowid IN (%s)" %
+                      ",".join("?" * len(chunk)), chunk)
+
+    def _cascade_delete(self, c, doomed, urls, now):
+        """级联清理 resources 及其关联表；previews 表存在时按 url 一并清理。"""
+        for chunk in self._chunks(doomed):
+            ph = ",".join("?" * len(chunk))
+            for table, col in (("origins", "resource_id"), ("tags", "resource_id"),
+                               ("actions", "resource_id"), ("exposures", "resource_id"),
+                               ("resources", "id")):
+                c.execute("DELETE FROM %s WHERE %s IN (%s)" % (table, col, ph), chunk)
+        if self._table_exists(c, "previews"):
+            for chunk in self._chunks(urls):
+                ph = ",".join("?" * len(chunk))
+                c.execute("DELETE FROM previews WHERE url IN (%s)" % ph, chunk)
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(previews)").fetchall()}
+            tcol = next((k for k in ("fetched_at", "updated_at", "created_at", "last_at")
+                         if k in cols), None)
+            if tcol:
+                c.execute("DELETE FROM previews WHERE %s < ?" % tcol, (now - TTL_SECONDS,))
+                rows = [r["url"] for r in c.execute(
+                    "SELECT url FROM previews ORDER BY %s ASC" % tcol).fetchall()
+                    if "url" in cols]
+                for chunk in self._chunks(rows[max(0, len(rows) - MAX_ENTRIES):]):
+                    ph = ",".join("?" * len(chunk))
+                    c.execute("DELETE FROM previews WHERE url IN (%s)" % ph, chunk)
+        heavy = [r["resource_id"] for r in c.execute(
+            "SELECT resource_id FROM actions GROUP BY resource_id HAVING COUNT(*)>?",
+            (MAX_ACTIONS,)).fetchall()]
+        for rid in heavy:
+            c.execute(
+                "DELETE FROM actions WHERE resource_id=? AND id NOT IN "
+                "(SELECT id FROM actions WHERE resource_id=? ORDER BY id DESC LIMIT ?)",
+                (rid, rid, MAX_ACTIONS))
+        c.execute("DELETE FROM exposures WHERE last_at < ?", (now - TTL_SECONDS,))
+        excess = c.execute("SELECT COUNT(*) FROM exposures").fetchone()[0] - MAX_EXPOSURES
+        if excess > 0:
+            c.execute(
+                "DELETE FROM exposures WHERE rowid IN "
+                "(SELECT rowid FROM exposures ORDER BY last_at ASC LIMIT ?)", (excess,))
+
+    def _evict_disk_cache(self, urls, now):
+        """清理缓存目录里与被淘汰资源关联的缩略图/译文及过期文件（目录不存在则跳过）。"""
+        root = (os.environ.get("FLEET_RESOURCE_CACHE_DIR")
+                or os.path.join(os.path.dirname(os.path.abspath(self.path)), "resource_cache"))
+        if not os.path.isdir(root):
+            return 0
+        keys = {sha1(u.encode("utf-8")).hexdigest() for u in urls if u}
+        removed = 0
+        for sub in ("preview_img", "trans", ""):
+            d = os.path.join(root, sub) if sub else root
+            if not os.path.isdir(d):
+                continue
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for name in names:
+                stem, _ = os.path.splitext(name)
+                if len(stem) != 40 or not all(ch in "0123456789abcdef" for ch in stem):
+                    continue
+                p = os.path.join(d, name)
+                if not os.path.isfile(p):
+                    continue
+                try:
+                    stale = (sub == "preview_img"
+                             and now - os.path.getmtime(p) > TTL_SECONDS)
+                    if stem in keys or stale:
+                        os.remove(p)
+                        removed += 1
+                except OSError:
+                    pass
+        if os.path.isdir(os.path.join(root, "preview_img")):
+            d = os.path.join(root, "preview_img")
+            files = sorted((f for f in os.listdir(d)
+                            if os.path.isfile(os.path.join(d, f))),
+                           key=lambda f: os.path.getmtime(os.path.join(d, f)))
+            for name in files[max(0, len(files) - MAX_IMAGE_FILES):]:
+                stem, _ = os.path.splitext(name)
+                if len(stem) != 40 or not all(ch in "0123456789abcdef" for ch in stem):
+                    continue
+                try:
+                    os.remove(os.path.join(d, name))
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
+
+    def sweep(self, force=False):
+        """按 TTL 与容量清理缓存，级联删关联表与磁盘缓存；默认节流 10 分钟。"""
+        now = _now()
+        with self._conn() as c:
+            if not force:
+                row = c.execute("SELECT v FROM meta WHERE k='last_sweep'").fetchone()
+                last = float(row["v"]) if row and row["v"] else 0.0
+                if now - last < SWEEP_INTERVAL_SECONDS:
+                    return 0
+            pinned = {r[0] for r in c.execute(
+                "SELECT DISTINCT resource_id FROM actions").fetchall()}
+            entries, urls = [], {}
+            for r in c.execute(
+                    "SELECT id,canonical_url,title,summary,image,video,"
+                    "created_at,updated_at,accessed_at,bytes FROM resources").fetchall():
+                rid = r["id"]
+                entries.append({
+                    "id": rid,
+                    "updated_at": r["updated_at"] or r["created_at"] or 0,
+                    "accessed_at": r["accessed_at"] or r["updated_at"] or r["created_at"] or 0,
+                    "bytes": int(r["bytes"] or 0) or entry_bytes(
+                        r["title"], r["summary"], r["image"], r["video"]),
+                    "pinned": rid in pinned,
+                })
+                urls[rid] = r["canonical_url"] or ""
+            doomed = evict_cache_entries(entries, now)
+            if doomed:
+                self._cascade_delete(c, doomed, [urls[i] for i in doomed if i in urls], now)
+            c.execute(
+                "INSERT INTO meta(k,v) VALUES('last_sweep',?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(now),))
+        if doomed:
+            self._evict_disk_cache([urls[i] for i in doomed if i in urls], now)
+        return len(doomed)
 
     def import_existing(self, resources_path=None, classified_path=None):
         """把 NetForce 已有的 resources.json / classified.json 搬进资源库。
@@ -284,6 +556,7 @@ class ResourceCenter:
         except Exception:
             limit, cursor = 20, 0
         now = _now()
+        self.sweep(force=False)
         with self._conn() as c:
             conds, args = [], []
             if topic:
@@ -391,6 +664,9 @@ class ResourceCenter:
                     "VALUES(?,?,1,0,?) ON CONFLICT(resource_id,session_id) "
                     "DO UPDATE SET times=exposures.times+1, last_at=excluded.last_at",
                     (it["id"], session_id, now))
+                # 展示命中刷新 LRU 时间戳；与 updated_at 分开，访问不续命。
+                c.execute("UPDATE resources SET accessed_at=? WHERE id=?",
+                          (now, it["id"]))
         nxt = cursor + len(page) if len(scored) > cursor + len(page) else None
         return {"ok": True, "items": page, "next_cursor": nxt,
                 "total": len(scored), "session": session_id}
@@ -417,6 +693,7 @@ class ResourceCenter:
             r = c.execute("SELECT * FROM resources WHERE id=?", (resource_id,)).fetchone()
             if not r:
                 return {"ok": False, "err": "没有这条资源：%s" % resource_id}
+            c.execute("UPDATE resources SET accessed_at=? WHERE id=?", (_now(), resource_id))
             origins = [dict(x) for x in c.execute(
                 "SELECT source_id,external_id,url,fetched_at FROM origins WHERE resource_id=?",
                 (resource_id,)).fetchall()]

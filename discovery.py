@@ -1185,14 +1185,6 @@ def main():
     if "--json" in args:
         print(json.dumps(discover(), ensure_ascii=False, indent=2))
         return
-    if "--save" in args:
-        path = os.environ.get("FLEET_DISCOVERY", "discovered.json")
-        r = discover()
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(r, f, ensure_ascii=False, indent=2)
-        print(format_table(r))
-        print(f"\n已写入 {path}（发现 != 入网，需主号批准）")
-        return
     print(format_table(discover()))
 
 

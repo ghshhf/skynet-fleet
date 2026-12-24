@@ -106,7 +106,6 @@ private fun ChannelOverview(env: PermEnv) {
             env.ddnsConfigured -> "已配置未发布"
             else -> "未配置"
         },
-        "Root" to if (env.rootAvailable) "检测到 su" else "未检测到",
     )
     Column(
         Modifier.fillMaxWidth()
@@ -133,7 +132,7 @@ private fun ChannelOverview(env: PermEnv) {
 private fun PermRowCard(r: PermRow) {
     val tone = when (r.state) {
         PermState.READY -> MaterialTheme.colorScheme.primary
-        PermState.UNSUPPORTED, PermState.NEEDS_ROOT -> MaterialTheme.colorScheme.onSurfaceVariant
+        PermState.UNSUPPORTED -> MaterialTheme.colorScheme.onSurfaceVariant
         else -> MaterialTheme.colorScheme.error
     }
     Column(

@@ -331,14 +331,11 @@ def _chat_stream(b, prompt, system, on_token, max_tokens, timeout):
 
 # 冷却缓存：backend id -> {"until": 绝对秒, "level": 退避级数}
 _COOLDOWN = {}
-# round-robin 游标（等效模型分摊负载，学 dsh combos round-robin）
-_RR = {"cursor": 0}
 
 FAIL_TRANSIENT = "transient"   # 临时抖动：超时/断网/5xx → 可重试 + 短冷却
 FAIL_RATE = "rate_limit"       # 限流 429/quota → 可重试 + 指数退避
 FAIL_AUTH = "auth"             # 401/403/404 → 记死，踢出轮转
 FAIL_REQUEST = "request"       # 未匹配 4xx → 请求本身的问题，不冷却（但跨端点仍可试）
-FAIL_ABORTED = "aborted"       # 用户取消 → 不重试
 
 _COOLDOWN_SHORT = 30    # 秒：transient 默认
 _COOLDOWN_LONG = 2 * 60  # 秒：auth 类记死时长
@@ -458,24 +455,16 @@ def healthy_backends():
 
 
 def chat_fallback(prompt, system="", on_token=None, max_tokens=2048, timeout=120,
-                  candidates=None, strategy="fallback"):
+                  candidates=None):
     """降级链（学 dsh combos fallback）：依次试候选端点，第一个产出非空白正文的胜出，
     切换对调用方不可见（只在 via 字段暴露实际用了谁）。全部失败则抛出带每条原因的 RuntimeError。
 
     candidates: 候选端点列表（backend dict）。None = 用 healthy_backends()（云端免费优先）。
-    strategy:
-      "fallback"     — 固定从优先级最高的健康端点开始（质量阶梯：免费 key 优先）
-      "round-robin" — 从轮转游标处开始，等效模型分摊负载（解决「全挤一个端点抢额度」）
     """
     if candidates is None:
         candidates = healthy_backends()
     if not candidates:
         raise RuntimeError("没有可用后端（全部冷却中或不存在）")
-
-    if strategy == "round-robin" and len(candidates) > 1:
-        idx = _RR["cursor"] % len(candidates)
-        candidates = candidates[idx:] + candidates[:idx]
-        _RR["cursor"] = (idx + 1) % len(candidates)
 
     last_err = None
     for i, b in enumerate(candidates):

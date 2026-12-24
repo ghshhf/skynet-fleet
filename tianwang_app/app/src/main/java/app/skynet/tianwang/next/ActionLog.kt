@@ -10,7 +10,7 @@ import java.util.Locale
 import kotlin.text.Charsets
 import kotlinx.coroutines.launch
 
-/** 一条已执行/被拒绝的动作。只留最近若干条，进程重启即清空 —— 不写盘、不偷存敏感参数。 */
+/** 一条已执行/被拒绝的动作。只留最近 50 条并落盘保留；参数只存摘要，不偷存敏感参数。 */
 data class ActionRecord(
     val at: Long,
     val name: String,
@@ -26,10 +26,11 @@ data class ActionRecord(
  */
 object ActionLog {
     private const val MAX = 50
-    private const val DISK_MAX = 200
     private const val FILE = "action_log.json"
     @Volatile private var loaded = false
     private val items = ArrayDeque<ActionRecord>()
+    private val writeLock = Any()
+    @Volatile private var generation = 0
 
     @Synchronized
     fun add(name: String, args: JSONObject, ok: Boolean, err: String, ms: Long) {
@@ -59,7 +60,7 @@ object ActionLog {
     @Synchronized
     fun text(limit: Int = 50): String {
         ensureLoaded()
-        return items.take(limit).joinToString("\n") { format(it) }
+        return items.take(limit.coerceIn(1, MAX)).joinToString("\n") { format(it) }
     }
 
     @Synchronized
@@ -91,24 +92,29 @@ object ActionLog {
         }
     }
 
-    /** 异步落盘：不阻塞工具执行路径。先写临时文件再改名，防写一半被杀。 */
+    /** 异步落盘：串行写且只接受最新快照，防旧快照回写或清空后又被旧任务复活。 */
     private fun saveDiskAsync() {
-        val snapshot = synchronized(this) { items.take(DISK_MAX) }
+        val gen = ++generation
+        val snapshot = items.take(MAX)
         App.scope.launch {
-            runCatching {
-                val arr = JSONArray()
-                for (r in snapshot) {
-                    arr.put(
-                        JSONObject()
-                            .put("at", r.at).put("name", r.name).put("args", r.args)
-                            .put("ok", r.ok).put("err", r.err).put("ms", r.ms)
-                    )
+            synchronized(writeLock) {
+                if (gen == generation) {
+                    runCatching {
+                        val arr = JSONArray()
+                        for (r in snapshot) {
+                            arr.put(
+                                JSONObject()
+                                    .put("at", r.at).put("name", r.name).put("args", r.args)
+                                    .put("ok", r.ok).put("err", r.err).put("ms", r.ms)
+                            )
+                        }
+                        val f = File(App.ctx.filesDir, FILE)
+                        f.parentFile?.mkdirs()
+                        val tmp = File(f.parentFile, "$FILE.tmp")
+                        tmp.writeText(arr.toString(), Charsets.UTF_8)
+                        if (!tmp.renameTo(f)) { f.writeText(arr.toString(), Charsets.UTF_8); tmp.delete() }
+                    }
                 }
-                val f = File(App.ctx.filesDir, FILE)
-                f.parentFile?.mkdirs()
-                val tmp = File(f.parentFile, "$FILE.tmp")
-                tmp.writeText(arr.toString(), Charsets.UTF_8)
-                if (!tmp.renameTo(f)) { f.writeText(arr.toString(), Charsets.UTF_8); tmp.delete() }
             }
         }
     }

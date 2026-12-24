@@ -52,22 +52,12 @@ class ApiTest {
     @Test
     fun `端点拼接不会出现双斜杠`() {
         assertEquals(
-            "http://127.0.0.1:9124/api/caps",
-            Api.endpoint("http://127.0.0.1:9124/", "/api/caps"),
+            "http://127.0.0.1:9124/api/providers",
+            Api.endpoint("http://127.0.0.1:9124/", "/api/providers"),
         )
         assertEquals(
             "http://127.0.0.1:9124/api/agent",
             Api.endpoint("127.0.0.1:9124///", "api/agent"),
         )
-    }
-
-    @Test
-    fun `AgentConfig 有效性的判据`() {
-        assertTrue(AgentConfig(url = "http://127.0.0.1:9124", token = "t").valid())
-        // 只有 IP:端口 也算有效 —— normalizeBase 会补协议
-        assertTrue(AgentConfig(url = "127.0.0.1:9124", token = "t").valid())
-        // 空地址不算
-        assertFalse(AgentConfig(url = "", token = "t").valid())
-        assertFalse(AgentConfig(url = "http://127.0.0.1:9124", token = "").valid())
     }
 }

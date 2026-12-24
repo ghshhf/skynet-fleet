@@ -280,7 +280,7 @@ def _dispatch(s, m, name, sandbox):
         print(f"[{name}] ✓ 收到授权 {m.get('cap')}（限 {m.get('session_min')}min，token={m.get('token','')[:8]}）", flush=True)
     elif t == common.CAP_DENY:
         print(f"[{name}] ✗ 能力请求被拒: {m.get('cap')}（{m.get('reason')}）", flush=True)
-    elif t in (common.CTX_PUT_RESULT, common.CTX_GET_RESULT, common.CTX_SEARCH_RESULT, common.CTX_DEL_RESULT):
+    elif t in (common.CTX_PUT_RESULT, common.CTX_GET_RESULT):
         _resolve_pending(m.get("id"), m)
     else:
         print(f"[{name}] 未知指令 {t}", flush=True)

@@ -168,6 +168,60 @@ class McpClientTest {
     }
 
     @Test
+    fun http400JsonRpcErrorIsNotRetried() {
+        val state = State()
+        val client = McpClient(start { req, _ ->
+            when (req.optString("method")) {
+                "initialize" -> {
+                    state.inits.incrementAndGet()
+                    Reply(200, json(req.opt("id"), "result", JSONObject()
+                        .put("protocolVersion", "2025-06-18")
+                        .put("capabilities", JSONObject())
+                        .put("serverInfo", JSONObject().put("name", "fake"))))
+                }
+                "tools/list" -> Reply(400, JSONObject().put("jsonrpc", "2.0")
+                    .put("id", req.opt("id"))
+                    .put("error", JSONObject().put("code", -32602).put("message", "参数非法"))
+                    .toString())
+                else -> Reply(202, "")
+            }
+        })
+        try {
+            client.listTools()
+            fail("应该抛 McpCallException")
+        } catch (e: McpCallException) {
+            assertTrue("错误消息要带对端原文，实际：${e.message}", e.message!!.contains("参数非法"))
+        }
+        assertEquals("非会话失效的 400 不该重连", 1, state.inits.get())
+    }
+
+    @Test
+    fun http400WithoutSessionHintIsNotRetried() {
+        val state = State()
+        val client = McpClient(start { req, _ ->
+            when (req.optString("method")) {
+                "initialize" -> {
+                    state.inits.incrementAndGet()
+                    Reply(200, json(req.opt("id"), "result", JSONObject()
+                        .put("protocolVersion", "2025-06-18")
+                        .put("capabilities", JSONObject())
+                        .put("serverInfo", JSONObject().put("name", "fake"))))
+                }
+                "tools/list" -> Reply(400, "bad request")
+                else -> Reply(202, "")
+            }
+        })
+        try {
+            client.listTools()
+            fail("应该抛 McpCallException")
+        } catch (e: McpCallException) {
+            assertTrue("错误消息要带 HTTP 状态与正文，实际：${e.message}",
+                e.message!!.contains("HTTP 400") && e.message!!.contains("bad request"))
+        }
+        assertEquals(1, state.inits.get())
+    }
+
+    @Test
     fun timeoutIsReported() {
         val state = State()
         val fast = OkHttpClient.Builder()

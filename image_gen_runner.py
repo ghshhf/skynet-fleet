@@ -416,12 +416,33 @@ def _ld_wait_health(opener, host, gen, timeout=150):
         "但后端进程可能还在加载权重，或者已经退出了（看手机 logcat 的 BackendService）")
 
 
-def _ld_stream_generate(opener, url, payload, timeout):
+def _ld_image_b64(image):
+    """把 image（PNG 路径 / bytes / base64 串）规整成 payload 要的 base64 PNG。"""
+    import base64 as _b
+    import re
+    if isinstance(image, (bytes, bytearray)):
+        return _b.b64encode(bytes(image)).decode()
+    if not isinstance(image, str) or not image:
+        raise RuntimeError(
+            f"image 需为 PNG 路径、bytes 或 base64 字符串，收到 {type(image).__name__}")
+    if os.path.isfile(image):
+        with open(image, "rb") as f:
+            return _b.b64encode(f.read()).decode()
+    s = image.strip()
+    if s.startswith("data:") and "," in s:
+        s = s.split(",", 1)[1]
+    if len(s) >= 64 and re.fullmatch(r"[A-Za-z0-9+/=\s]+", s):
+        return "".join(s.split())
+    raise RuntimeError(f"image 既不是存在的文件也不是 base64 图像：{image[:80]!r}")
+
+
+def _ld_stream_generate(opener, url, payload, timeout, on_progress=None):
     """POST /generate 并逐行读 SSE，返回 (image_b64, meta)。
 
     local-dream 的 complete 事件长这样：
         event: complete
         data: {"type":"complete","image":"<base64>","format":"png","seed":…}
+    on_progress 可选：每收到一条 progress 事件回调一次（供帧链/进度条复用同一 SSE）。
     """
     import json as _j
     import urllib.request as _u
@@ -448,6 +469,13 @@ def _ld_stream_generate(opener, url, payload, timeout):
                 continue
             if event == "error" or obj.get("type") == "error":
                 raise RuntimeError(f"手机出图报错：{obj.get('message') or '未知'}")
+            if event == "progress" or obj.get("type") == "progress":
+                if on_progress:
+                    try:
+                        on_progress(obj)
+                    except Exception:
+                        pass
+                continue
             if event == "complete" or obj.get("type") == "complete":
                 image = obj.get("image") or ""
                 if not image:
@@ -457,11 +485,14 @@ def _ld_stream_generate(opener, url, payload, timeout):
 
 
 def localdream_backend(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.0,
-                       model=None, out_dir=None, timeout=900):
+                       model=None, out_dir=None, timeout=900, image=None, denoise=None,
+                       on_progress=None):
     """经手机 local-dream（QNN NPU）出图，把 PNG 落到本机，返回路径。
 
     配置：FLEET_LOCAL_DREAM=<手机IP>；可选 FLEET_LOCAL_DREAM_CONTROL（默认 8808）、
     FLEET_SD_OUT（输出目录）。model 给定时会先 /select 并等加载完成。
+    image/denoise 给定时走 img2img（payload 带 image + denoise_strength）；
+    on_progress 可选，逐条 SSE progress 事件回调。
     未配置或手机不可达时抛 RuntimeError，消息说清原因——不静默交空。
     """
     import base64 as _b
@@ -511,10 +542,15 @@ def localdream_backend(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.
     }
     if seed is not None and int(seed) >= 0:
         payload["seed"] = int(seed)
+    # img2img：image + denoise_strength 与视频帧链同一份 SSE 协议
+    if image is not None:
+        payload["image"] = _ld_image_b64(image)
+        payload["denoise_strength"] = float(denoise) if denoise is not None else 0.28
 
     try:
         image_b64, meta = _ld_stream_generate(
-            opener, f"http://{host}:{gen}/generate", payload, timeout)
+            opener, f"http://{host}:{gen}/generate", payload, timeout,
+            on_progress=on_progress)
     except Exception as e:
         # 8081 是 native 后端进程自己监听的：没加载模型就没这个端口。
         # 直接 POST 拿到的 RemoteDisconnected 看着像断网，实际是后端没起——
@@ -905,8 +941,9 @@ def _selftest():
     ctl_port, gen_port = ctl.server_address[1], gen.server_address[1]
 
     saved = {k: os.environ.get(k) for k in
-             ("FLEET_LOCAL_DREAM", "FLEET_LOCAL_DREAM_CONTROL", "FLEET_SD_OUT",
-              "FLEET_ANDROID_BRIDGE", "FLEET_SD_CLI", "HTTP_PROXY", "HTTPS_PROXY")}
+             ("FLEET_LOCAL_DREAM", "FLEET_LOCAL_DREAM_CONTROL", "FLEET_LOCAL_DREAM_ENGINE",
+              "FLEET_SD_OUT", "FLEET_ANDROID_BRIDGE", "FLEET_SD_CLI",
+              "HTTP_PROXY", "HTTPS_PROXY")}
     tmp = tempfile.mkdtemp(prefix="ld_selftest_")
     try:
         # ---- 1. 未配置：必须报「未配置」，不能静默交空
@@ -1056,6 +1093,29 @@ def _selftest():
         os.environ.pop("FLEET_LOCAL_DREAM_CONTROL", None)
         h, c, g = _ld_endpoints()
         check((h, c, g) == ("192.168.1.9", 8808, 8081), "只给 IP 时用 8808/8081 默认口")
+
+        # ---- 8b. img2img payload + 逐帧进度回调
+        section("img2img payload + on_progress")
+        from fleet import engine as _eng
+        old_enabled, old_start = _eng.enabled, _eng.start
+        _eng.enabled = lambda: True
+        _eng.start = lambda *a, **kw: {"ok": True, "model": "fake"}
+        os.environ["FLEET_LOCAL_DREAM_ENGINE"] = "127.0.0.1:%d" % gen_port
+        os.environ["FLEET_SD_OUT"] = tmp
+        st["payload"] = None
+        cb = []
+        try:
+            p = localdream_backend("a cat", image=_FAKE_PNG_B64, denoise=0.31,
+                                   steps=4, on_progress=cb.append)
+        finally:
+            _eng.enabled, _eng.start = old_enabled, old_start
+        check(os.path.isfile(p), "img2img PNG 落盘")
+        check((st["payload"] or {}).get("image") == _FAKE_PNG_B64,
+              "image 以 base64 进入 /generate payload")
+        check((st["payload"] or {}).get("denoise_strength") == 0.31,
+              "denoise_strength 透传")
+        check(len(cb) == 1 and cb[0].get("step") == 1,
+              "on_progress 收到 SSE progress 事件")
     finally:
         for s in (ctl, gen):
             s.shutdown()

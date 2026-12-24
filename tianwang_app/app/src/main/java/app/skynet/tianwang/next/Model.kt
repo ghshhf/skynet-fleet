@@ -35,7 +35,6 @@ data class ModelProfile(
     /** 用户「想要」的上下文长度上限；Device 层会按可用内存和模型训练长度夹一次 */
     val ctx: Int = 0,
     val temperature: Float = 0.7f,
-    val topP: Float = 0.9f,
     val maxTokens: Int = 0,
     /** 是否带工具调用（云端原生 function calling；本地靠提示词约束） */
     val tools: Boolean = true,
@@ -59,7 +58,6 @@ interface ModelBackend {
         onDelta: (String) -> Unit,
         onTool: (ToolCall) -> Unit = {},
     ): Result<String>
-    suspend fun probe(profile: ModelProfile): Result<String>
 }
 
 /**
@@ -191,16 +189,6 @@ object LocalBackend : ModelBackend {
         }
     }
 
-    override suspend fun probe(profile: ModelProfile): Result<String> = withContext(Dispatchers.IO) {
-        val loaded = sessionFor(profile).getOrElse { return@withContext Result.failure(it) }
-        val gpu = LlamaNative.gpuInfo()
-        Result.success(
-            "GGUF 就绪：${profile.label}\n" +
-                "句柄 ${loaded.handle} · ctx ${loaded.ctx} · 线程 ${loaded.threads} · " +
-                "GPU ${loaded.gpuPercent}%（本机 ${gpu.first} 个设备 ${gpu.second}）"
-        )
-    }
-
     /** 中止当前生成。手机没有 ESC，长生成要么能停、要么就只能杀 app。 */
     fun abort() {
         if (activeHandle != 0L) LlamaNative.nativeAbort()
@@ -313,33 +301,4 @@ object CloudBackend : ModelBackend {
         }
     }
 
-    override suspend fun probe(profile: ModelProfile): Result<String> = withContext(Dispatchers.IO) {
-        if (profile.target.isBlank()) return@withContext Result.failure(
-            IllegalStateException("端点没填"))
-        val url = profile.target.trimEnd('/') + "/models"
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                val k = LlmConfig.keyFor(profile.target)
-                if (k.isNotBlank()) setRequestProperty("Authorization", "Bearer $k")
-                connectTimeout = 8000
-                readTimeout = 12_000
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) return@withContext Result.failure(
-                IllegalStateException("HTTP $code"))
-            val txt = conn.inputStream.bufferedReader().readText()
-            val n = runCatching { JSONObject(txt).optJSONArray("data")?.length() ?: 0 }.getOrDefault(0)
-            Result.success("端点可达 · $n 个模型")
-        } catch (e: Throwable) {
-            Result.failure(e)
-        } finally {
-            conn?.disconnect()
-        }
-    }
 }
-
-/** 按 profile 取后端。唯一一处 if，别让这个判断漏到 UI 里去。 */
-fun backendFor(profile: ModelProfile): ModelBackend =
-    if (profile.kind == BackendKind.LOCAL) LocalBackend else CloudBackend

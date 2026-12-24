@@ -12,6 +12,9 @@ import java.util.concurrent.TimeUnit
 /** 外部 MCP 调用失败的统一异常。消息直接可展示给模型/用户。 */
 class McpCallException(message: String) : Exception(message)
 
+/** 仅在服务端提示 session 失效时抛出，用于触发一次重新握手。 */
+private class SessionExpired : Exception()
+
 /** 外部 MCP 服务器上的一个工具（协议层的原始形态，未加本地前缀）。 */
 data class RemoteTool(
     val name: String,
@@ -108,8 +111,11 @@ class McpClient(
                     .put("name", CLIENT_NAME)
                     .put("version", "1")))
         // 这里不能再走带重连的 rpc()：initialize 本身被拒就没有「重连」可言。
-        val response = exchange(body, id)
-            ?: throw McpCallException("initialize 被服务端拒绝（HTTP 400/404）")
+        val response = try {
+            exchange(body, id)
+        } catch (e: SessionExpired) {
+            throw McpCallException("initialize 因会话失效被服务端拒绝")
+        }
         response.optJSONObject("error")?.let {
             throw McpCallException(it.optString("message").ifBlank { "initialize 失败" })
         }
@@ -130,20 +136,25 @@ class McpClient(
             .put("id", id)
             .put("method", method)
             .put("params", params)
-        var response = exchange(body, id)
-        // session 过期：服务端常回 400/404，重来一次握手再试。
-        if (response == null) {
+        // session 过期：服务端常回 400/404，且 body 提示 session；重来一次握手再试。
+        val response = try {
+            exchange(body, id)
+        } catch (e: SessionExpired) {
             resetSession()
             ensureInitialized()
             val retryId = ++nextId
-            response = exchange(
-                JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", retryId)
-                    .put("method", method)
-                    .put("params", params),
-                retryId,
-            ) ?: throw McpCallException("$method 在重连后仍无响应")
+            try {
+                exchange(
+                    JSONObject()
+                        .put("jsonrpc", "2.0")
+                        .put("id", retryId)
+                        .put("method", method)
+                        .put("params", params),
+                    retryId,
+                )
+            } catch (retry: SessionExpired) {
+                throw McpCallException("$method 在重连后仍提示会话失效")
+            }
         }
         response.optJSONObject("error")?.let {
             throw McpCallException(it.optString("message").ifBlank { "MCP 返回错误" })
@@ -157,10 +168,10 @@ class McpClient(
     }
 
     /**
-     * 一次 POST。返回 null 表示「这个 session 已失效，值得重连一次」。
-     * 其余失败（超时/解析/HTTP 错误）直接抛。
+     * 一次 POST。仅当 400/404 且响应体提示 session 失效时抛 [SessionExpired]；
+     * 其余 HTTP/JSON-RPC/超时错误直接抛 [McpCallException]，不重复发请求。
      */
-    private fun exchange(body: JSONObject, expectId: Int): JSONObject? {
+    private fun exchange(body: JSONObject, expectId: Int): JSONObject {
         val req = Request.Builder()
             .url(url)
             .header("Content-Type", "application/json")
@@ -173,8 +184,13 @@ class McpClient(
             client.newCall(req).execute().use { resp ->
                 resp.header("Mcp-Session-Id")?.takeIf { it.isNotBlank() }?.let { sessionId = it }
                 if (resp.code == 400 || resp.code == 404) {
-                    resp.body?.string()
-                    return null
+                    val snippet = resp.body?.string().orEmpty()
+                    if (snippet.contains("session", ignoreCase = true)) throw SessionExpired()
+                    val json = runCatching { JSONObject(snippet) }.getOrNull()
+                    json?.optJSONObject("error")?.let {
+                        throw McpCallException(it.optString("message").ifBlank { "MCP 返回错误" })
+                    }
+                    throw McpCallException("HTTP ${resp.code}：${snippet.take(300)}")
                 }
                 if (!resp.isSuccessful) {
                     val snippet = resp.body?.string().orEmpty().take(300)
@@ -183,6 +199,7 @@ class McpClient(
                 val type = resp.header("Content-Type").orEmpty()
                 if (type.contains("text/event-stream", ignoreCase = true)) {
                     return readSse(resp.body!!.source(), expectId)
+                        ?: throw McpCallException("MCP 回包 id 不匹配（期望 $expectId）")
                 }
                 val text = resp.body?.string().orEmpty()
                 return parseResponse(text, expectId)

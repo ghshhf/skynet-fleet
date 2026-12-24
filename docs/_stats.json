@@ -1,10 +1,10 @@
 {
-  "generated_at": "2026-12-15 22:01:02",
+  "generated_at": "2026-12-24 22:44:17",
   "gates_registered": 184,
   "eval_files": 100,
   "orphan_evals": [],
   "retired_refs": [],
-  "doc_md": 4,
+  "doc_md": 1,
   "app_build": "0.1.74-proto",
   "runtime_declared": [
     {
