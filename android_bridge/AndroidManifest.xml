@@ -2,13 +2,31 @@
 <!-- 孩子模式：手机侧唯一组件。无桌面图标、无界面，只主动出站连中继，不开入站端口。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.fleet.bridge"
-    android:versionCode="5"
-    android:versionName="2.3">
+    android:versionCode="10"
+    android:versionName="2.8">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
 
     <!-- 127.0.0.1 控制端口 + 主动出站连 /pair 中继；不接受任何入站外网连接 -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- 只读数据采集：全部经控制端逐项核验，未授权如实回 ERR -->
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.GET_ACCOUNTS" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <!-- 红外发射：普通权限，安装即得，不需要 root 也不需要无障碍 -->
     <uses-permission android:name="android.permission.TRANSMIT_IR" />
     <!-- 锁屏态定位：需用户在应用详情里选「始终允许」 -->

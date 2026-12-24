@@ -82,7 +82,7 @@ FLATS=$(find build/res -name '*.flat' | tr '\n' ' ')
 "$BT/aapt2.exe" link -o build/base.apk -I "$PLATFORM" \
   --manifest AndroidManifest.xml \
   --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code 5 --version-name 2.3 \
+  --version-code 10 --version-name 2.8 \
   --auto-add-overlay $FLATS
 echo "[3/5] aapt2 完成"
 

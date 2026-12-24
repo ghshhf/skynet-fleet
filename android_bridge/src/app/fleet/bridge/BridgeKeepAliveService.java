@@ -211,6 +211,9 @@ public class BridgeKeepAliveService extends Service {
         if (up.equals("BATT")) return battery();
         if (up.equals("LOCK")) return lockState();
         if (up.equals("LOC")) return location();
+        // 只读数据采集层：不依赖无障碍，锁屏态也能读。
+        String data = BridgeData.dispatch(this, line);
+        if (data != null) return data;
         // 其余指令要注入能力，住在无障碍服务里。
         return BridgeService.dispatch(line);
     }

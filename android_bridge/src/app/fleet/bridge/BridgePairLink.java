@@ -42,6 +42,23 @@ final class BridgePairLink {
     private final BridgeKeepAliveService host;
     private volatile boolean alive = true;
     private static volatile Thread loopThread;
+    private static final Object TX_LOCK = new Object();
+    private static volatile OutputStream ACTIVE_OUT;
+    private static volatile boolean ACTIVE_PAIRED;
+
+    /** 手机侧主动事件推送（通知、状态变化等），经已配对的 /pair 长连接发 EV 行。 */
+    static void pushEvent(String line) {
+        OutputStream out = ACTIVE_OUT;
+        if (!ACTIVE_PAIRED || out == null) return;
+        try {
+            synchronized (TX_LOCK) {
+                if (ACTIVE_OUT != out) return;
+                frame(out, 1, ("EV " + line).getBytes(StandardCharsets.UTF_8), true);
+                out.flush();
+            }
+        } catch (Exception ignored) {
+        }
+    }
 
     BridgePairLink(Context ctx, BridgeKeepAliveService host) {
         this.ctx = ctx;
@@ -151,8 +168,10 @@ final class BridgePairLink {
                     + "Connection: Upgrade\r\n"
                     + "Sec-WebSocket-Key: " + key + "\r\n"
                     + "Sec-WebSocket-Version: 13\r\n\r\n";
-            out.write(req.getBytes(StandardCharsets.US_ASCII));
-            out.flush();
+            synchronized (TX_LOCK) {
+                out.write(req.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+            }
 
             ByteArrayOutputStream head = new ByteArrayOutputStream();
             int b;
@@ -169,16 +188,21 @@ final class BridgePairLink {
 
             String hello = "{\"room\":\"" + esc(room) + "\",\"token\":\""
                     + pairToken(room, secret) + "\"}";
-            frame(out, 1, hello.getBytes(StandardCharsets.UTF_8), true);
-            out.flush();   // 必须立刻冲出去：BufferedOutputStream 不 flush，中继永远等不到第一帧
+            synchronized (TX_LOCK) {
+                frame(out, 1, hello.getBytes(StandardCharsets.UTF_8), true);
+                out.flush();   // 必须立刻冲出去：BufferedOutputStream 不 flush，中继永远等不到第一帧
+            }
 
             boolean paired = false;
             boolean authed = false;
             long lastPing = System.currentTimeMillis();
+            try {
             while (alive) {
                 if (System.currentTimeMillis() - lastPing >= 20000L) {
-                    frame(out, 9, "hb".getBytes(StandardCharsets.US_ASCII), true);
-                    out.flush();
+                    synchronized (TX_LOCK) {
+                        frame(out, 9, "hb".getBytes(StandardCharsets.US_ASCII), true);
+                        out.flush();
+                    }
                     lastPing = System.currentTimeMillis();
                 }
                 int b0 = in.read();
@@ -203,7 +227,13 @@ final class BridgePairLink {
                 if (masked) for (int i = 0; i < len; i++) payload[i] ^= mask[i & 3];
 
                 if (opcode == 8) break;                              // close
-                if (opcode == 9) { frame(out, 10, payload, true); continue; }
+                if (opcode == 9) {
+                    synchronized (TX_LOCK) {
+                        frame(out, 10, payload, true);
+                        out.flush();
+                    }
+                    continue;
+                }
                 if (opcode == 10) { lastPing = System.currentTimeMillis(); continue; }
                 if (opcode != 1 && opcode != 2) continue;
 
@@ -213,8 +243,9 @@ final class BridgePairLink {
                 if (!paired) {
                     if (text.contains("\"paired\":true")) {
                         paired = true;
+                        ACTIVE_OUT = out;
+                        ACTIVE_PAIRED = true;
                         Log.i("fleet-bridge", "pair linked room=" + room);
-                        out.flush();
                     } else if (text.contains("\"ok\":false")) {
                         throw new IllegalStateException("pair refused: " + text);
                     }
@@ -233,12 +264,23 @@ final class BridgePairLink {
                             reply = "ERR auth";
                         }
                     } else {
+                        Log.i("fleet-bridge", "pair dispatch " + cmd);
                         reply = host.dispatchRemote(cmd);
+                        Log.i("fleet-bridge", "pair reply " + cmd + " len="
+                                + (reply == null ? -1 : reply.length()));
                     }
                     if (reply != null) {
-                        frame(out, 1, reply.getBytes(StandardCharsets.UTF_8), true);
-                        out.flush();
+                        synchronized (TX_LOCK) {
+                            frame(out, 1, reply.getBytes(StandardCharsets.UTF_8), true);
+                            out.flush();
+                        }
+                        Log.i("fleet-bridge", "pair sent " + cmd);
                     }
+                }
+            }
+            } finally {
+                synchronized (TX_LOCK) {
+                    if (ACTIVE_OUT == out) { ACTIVE_PAIRED = false; ACTIVE_OUT = null; }
                 }
             }
         }

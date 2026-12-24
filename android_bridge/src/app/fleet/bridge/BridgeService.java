@@ -11,6 +11,7 @@ package app.fleet.bridge;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.app.Notification;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.le.BluetoothLeScanner;
@@ -78,6 +79,11 @@ public class BridgeService extends AccessibilityService {
         return INSTANCE != null;
     }
 
+    /** 供只读数据采集层（BridgeData）访问无障碍窗口与控件树。 */
+    public static BridgeService get() {
+        return INSTANCE;
+    }
+
     /**
      * 给控制端口用：把一行指令交给当前实例执行。
      * 没连上就直接说清楚，不去假装执行、也不偷偷降级成 input 命令。
@@ -93,7 +99,30 @@ public class BridgeService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // 不看事件，只借这个服务身份做手势注入
+        // 除手势注入身份外，仅收集通知栏文本供 NOTIFS 读取，不上传任何数据
+        if (event.getEventType() == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            StringBuilder sb = new StringBuilder();
+            for (CharSequence t : event.getText()) if (t != null) sb.append(t);
+            android.os.Parcelable p = event.getParcelableData();
+            if (sb.length() == 0 && p instanceof Notification) {
+                Notification n = (Notification) p;
+                if (n.tickerText != null) sb.append(n.tickerText);
+                if (sb.length() == 0 && n.extras != null) {
+                    Object title = n.extras.get("android.title");
+                    Object text = n.extras.get("android.text");
+                    if (title != null) sb.append(title);
+                    if (text != null) sb.append(' ').append(text);
+                }
+            }
+            if (sb.length() > 0) {
+                String pkg = event.getPackageName() == null ? "" : event.getPackageName().toString();
+                String clean = sb.toString().replace("\r", " ").replace("\n", " ").trim();
+                BridgeData.addNotification(pkg, clean);
+                String safe = clean.replace("\\", "\\\\").replace("\"", "\\\"");
+                BridgePairLink.pushEvent("NOTIF {\"pkg\":\"" + pkg.replace("\"", "")
+                        + "\",\"text\":\"" + safe + "\"}");
+            }
+        }
     }
 
     @Override
@@ -151,7 +180,8 @@ public class BridgeService extends AccessibilityService {
                 case "PROBE_UDP":
                     return probeUdp(rest);
                 default:
-                    return "ERR unknown " + op;
+                    String data = BridgeData.dispatch(this, line);
+                    return data != null ? data : "ERR unknown " + op;
             }
         } catch (Exception e) {
             return "ERR " + e.getClass().getSimpleName() + ": " + e.getMessage();
