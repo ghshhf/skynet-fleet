@@ -21,7 +21,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from fleet.resource_center import ResourceCenter  # noqa: E402
+from fleet.resource_center import MAX_INGEST_PER_BATCH, ResourceCenter  # noqa: E402
 
 _PHONE_KB = os.path.join(os.path.dirname(_ROOT), "netforce", "_kb", "phone_kb.db")
 _MERGED_KB = os.path.join(os.path.dirname(_ROOT), "netforce", "_kb", "merged.db")
@@ -99,7 +99,16 @@ def main():
             break
 
     rc = ResourceCenter()
-    out = rc.ingest(source_id, items, source_name, "crawler")
+    # ingest 单次有 MAX_INGEST_PER_BATCH 上限，分批循环并汇总，避免超过 300 条静默截断
+    step = max(1, int(MAX_INGEST_PER_BATCH))
+    out = {"ok": True, "new": 0, "merged": 0, "hit": 0, "skipped": 0, "evicted": 0}
+    batches = [items[i:i + step] for i in range(0, len(items), step)] or [[]]
+    for chunk in batches:
+        part = rc.ingest(source_id, chunk, source_name, "crawler")
+        if not part.get("ok"):
+            out["ok"] = False
+        for k in ("new", "merged", "hit", "skipped", "evicted"):
+            out[k] += int(part.get(k) or 0)
     print("库:", path)
     print("扫描实体:", seen, "有效资源卡:", len(items))
     print("写入:", out)

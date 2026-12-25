@@ -148,10 +148,40 @@ def evict_cache_entries(entries, now, ttl=TTL_SECONDS,
     return doomed
 
 
+def _epoch(v):
+    """把秒/毫秒时间戳、数字字符串或 ISO 字符串归一成 float 秒；解析失败返回 None。"""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        ts = float(v)
+        if ts != ts or ts in (float("inf"), float("-inf")):
+            return None
+        if ts > 1e11:
+            ts /= 1000.0
+        return ts if ts > 0 else None
+    s = str(v).strip()
+    if not s:
+        return None
+    try:
+        ts = float(s)
+        if ts > 1e11:
+            ts /= 1000.0
+        return ts if ts > 0 else None
+    except ValueError:
+        pass
+    try:
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
 def _iso(ts):
+    ts = _epoch(ts)
     if not ts:
         return ""
-    return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M")
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
 
 
 def canon_url(url):
@@ -206,6 +236,7 @@ class ResourceCenter:
 
     def __init__(self, path=None):
         self.path = path or os.environ.get("FLEET_RESOURCE_DB") or _DEFAULT_DB
+        self._feed_snap = {}
         parent = os.path.dirname(os.path.abspath(self.path))
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -329,7 +360,7 @@ class ResourceCenter:
                         "image,video,accessed_at,bytes) "
                         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (rid, canonical, fp, title, summary, kind, domain, quality,
-                         it.get("published_at") or None, now, now, image, video, now,
+                         _epoch(it.get("published_at")), now, now, image, video, now,
                          entry_bytes(title, summary, image, video)))
                     if cur.rowcount == 0:
                         stat["skipped"] += 1
@@ -384,15 +415,18 @@ class ResourceCenter:
             for chunk in self._chunks(urls):
                 ph = ",".join("?" * len(chunk))
                 c.execute("DELETE FROM previews WHERE url IN (%s)" % ph, chunk)
+
+    def _housekeep_tables(self, c, now):
+        """不依赖 doomed 的子表日常维护：previews / actions / exposures 有界与 TTL 清理。"""
+        if self._table_exists(c, "previews"):
             cols = {r["name"] for r in c.execute("PRAGMA table_info(previews)").fetchall()}
             tcol = next((k for k in ("fetched_at", "updated_at", "created_at", "last_at")
                          if k in cols), None)
-            if tcol:
+            if tcol and "url" in cols:
                 c.execute("DELETE FROM previews WHERE %s < ?" % tcol, (now - TTL_SECONDS,))
                 rows = [r["url"] for r in c.execute(
-                    "SELECT url FROM previews ORDER BY %s ASC" % tcol).fetchall()
-                    if "url" in cols]
-                for chunk in self._chunks(rows[max(0, len(rows) - MAX_ENTRIES):]):
+                    "SELECT url FROM previews ORDER BY %s ASC" % tcol).fetchall()]
+                for chunk in self._chunks(rows[:max(0, len(rows) - MAX_ENTRIES)]):
                     ph = ",".join("?" * len(chunk))
                     c.execute("DELETE FROM previews WHERE url IN (%s)" % ph, chunk)
         heavy = [r["resource_id"] for r in c.execute(
@@ -485,6 +519,7 @@ class ResourceCenter:
             doomed = evict_cache_entries(entries, now)
             if doomed:
                 self._cascade_delete(c, doomed, [urls[i] for i in doomed if i in urls], now)
+            self._housekeep_tables(c, now)
             c.execute(
                 "INSERT INTO meta(k,v) VALUES('last_sweep',?) "
                 "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(now),))
@@ -532,9 +567,18 @@ class ResourceCenter:
                 "tags": tags, "id": dom,
                 "quality": 0.62 if m.get("http_ok") and m.get("title") else 0.42,
             })
-        r = self.ingest("netforce", items, "NetForce 资源发现", "crawler")
+        chunks = list(self._chunks(items, MAX_INGEST_PER_BATCH)) or [[]]
+        r = {"ok": True, "new": 0, "merged": 0, "hit": 0, "skipped": 0, "evicted": 0}
+        for chunk in chunks:
+            part = self.ingest("netforce", chunk, "NetForce 资源发现", "crawler")
+            if not part.get("ok"):
+                return part
+            for k in ("new", "merged", "hit", "skipped", "evicted"):
+                r[k] += part.get(k, 0)
         r["source"] = "netforce"
         r["scanned"] = len(items)
+        r["ingested_items"] = r["new"] + r["merged"] + r["hit"]
+        r["total"] = r["new"] + r["merged"]
         return r
 
     # ------------------------------------------------------------ 信息流
@@ -608,7 +652,8 @@ class ResourceCenter:
             rt = tags.get(r["id"], [])
             pref = sum(prefs.get(t, 0.0) for t in rt)
             interest = max(0.0, min(1.0, pref / 3.0))
-            age_days = max(0.0, now - (r["published_at"] or r["created_at"] or now)) / 86400.0
+            pub = _epoch(r["published_at"]) or _epoch(r["created_at"]) or now
+            age_days = max(0.0, now - pub) / 86400.0
             fresh = math.exp(-age_days / 14.0)
             times = exp.get(r["id"], {}).get("times", 0)
             novel = 1.0 / (1.0 + times)
@@ -639,11 +684,27 @@ class ResourceCenter:
                 "id": r["id"], "title": r["title"] or r["domain"],
                 "summary": (r["summary"] or "")[:220], "url": r["canonical_url"],
                 "domain": r["domain"], "kind": r["kind"], "tags": rt,
-                "published_at": _iso(r["published_at"] or r["created_at"]),
+                "image": r["image"] or "", "video": r["video"] or "",
+                "published_at": _iso(pub),
                 "score": round(score, 4), "why": " · ".join(why[:2]) or "随机看看",
             })
         scored.sort(key=lambda x: (-x["score"], x["id"]))
-        page = _diverse(scored[cursor:cursor + limit * 2], limit)
+        sig = (topic, kind, domain, mine, session_id)
+        snap = self._feed_snap.get(session_id)
+        if cursor == 0 or not snap or snap.get("signature") != sig \
+                or now - snap.get("ts", 0) > 300:
+            order_ids = [it["id"] for it in scored]
+            self._feed_snap[session_id] = {
+                "signature": sig, "order_ids": order_ids, "ts": now}
+            while len(self._feed_snap) > 32:
+                oldest = min(self._feed_snap,
+                             key=lambda k: self._feed_snap[k]["ts"])
+                self._feed_snap.pop(oldest, None)
+            ordered = scored
+        else:
+            by_id = {it["id"]: it for it in scored}
+            ordered = [by_id[i] for i in snap["order_ids"] if i in by_id]
+        page = _diverse(ordered[cursor:cursor + limit * 2], limit)
         with self._conn() as c:
             # 一次性取这一页的行为标记，避免每张卡再查三次（手机端一屏 20 张）。
             ids = [it["id"] for it in page]
@@ -667,9 +728,10 @@ class ResourceCenter:
                 # 展示命中刷新 LRU 时间戳；与 updated_at 分开，访问不续命。
                 c.execute("UPDATE resources SET accessed_at=? WHERE id=?",
                           (now, it["id"]))
-        nxt = cursor + len(page) if len(scored) > cursor + len(page) else None
+        total = len(ordered)
+        nxt = cursor + len(page) if total > cursor + len(page) else None
         return {"ok": True, "items": page, "next_cursor": nxt,
-                "total": len(scored), "session": session_id}
+                "total": total, "session": session_id}
 
     def search(self, q="", limit=20):
         q = (q or "").strip()
@@ -684,6 +746,7 @@ class ResourceCenter:
         return {"ok": True, "items": [{
             "id": r["id"], "title": r["title"], "summary": (r["summary"] or "")[:200],
             "url": r["canonical_url"], "domain": r["domain"], "kind": r["kind"],
+            "image": r["image"] or "", "video": r["video"] or "",
         } for r in rows]}
 
     # ------------------------------------------------------------ 详情 / 行为
@@ -702,14 +765,18 @@ class ResourceCenter:
             actions = [dict(x) for x in c.execute(
                 "SELECT action,text,created_at FROM actions WHERE resource_id=? "
                 "ORDER BY id DESC LIMIT 50", (resource_id,)).fetchall()]
+            counts = {x["action"]: x["n"] for x in c.execute(
+                "SELECT action, COUNT(*) AS n FROM actions WHERE resource_id=? "
+                "GROUP BY action", (resource_id,)).fetchall()}
         return {"ok": True, "item": {
             "id": r["id"], "title": r["title"], "summary": r["summary"],
             "url": r["canonical_url"], "domain": r["domain"], "kind": r["kind"],
+            "image": r["image"] or "", "video": r["video"] or "",
             "quality": r["quality"], "tags": tags, "origins": origins,
             "actions": actions,
-            "liked": any(a["action"] == "like" for a in actions),
-            "faved": any(a["action"] == "favorite" for a in actions),
-            "comments": sum(1 for a in actions if a["action"] == "comment"),
+            "liked": "like" in counts,
+            "faved": "favorite" in counts,
+            "comments": counts.get("comment", 0),
             "published_at": _iso(r["published_at"] or r["created_at"]),
         }}
 
