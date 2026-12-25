@@ -28,6 +28,9 @@
   POST /api/resources/act          点赞/收藏/评论/关注主题（写行为与标签权重）
   POST /api/resources/import       导入 NetForce 已有 resources.json
   GET  /resources                  资源流单页（静态，无数据；token 从 #t= 读）
+  GET  /shorts                    四平台刷流页（抖音/快手/B站/TikTok，token 从 #t= 或 ?t= 读）
+  GET  /api/shorts                刷流聚合接口（p/n/refresh/wait）
+  GET  /api/shorts/stream         带平台 Referer 的媒体流代理（u=，透传 Range）
 
 判据（对应计划书 P1 / P4）：
   - 手机能看见 ≥2 个网关真实状态（/api/providers）
@@ -565,6 +568,11 @@ class FleetAgentServer:
 
     def start(self):
         server = self
+        try:
+            from fleet import shorts as _SHORTS
+            _SHORTS.prime()
+        except Exception:
+            pass
 
         class _H(BaseHTTPRequestHandler):
             def log_message(self, *a):           # 静默：服务日志不刷屏
@@ -597,6 +605,49 @@ class FleetAgentServer:
                 if not ok:
                     self._send(code, {"ok": False, "err": msg})
                 return ok
+
+            def _auth_query(self, q):
+                """header 或 query t= 任一正确即放行（供 <video>/<img> 标签用）。"""
+                ok, _code, _msg = server._authorized(self.headers)
+                if ok:
+                    return True
+                tok = (q.get("t") or [""])[0].strip()
+                if tok and secrets.compare_digest(tok, server.token):
+                    return True
+                self._send(401, {"ok": False, "err": "缺少或错误的 token"})
+                return False
+
+            def _shorts_stream(self, q):
+                """GET /api/shorts/stream?u=<白名单CDN地址>：带平台 Referer 的流转发。"""
+                from fleet import shorts as SH
+                u = (q.get("u") or [""])[0]
+                try:
+                    st, hdrs, resp = SH.open_stream(u, self.headers.get("Range"))
+                except SH.MediaError as e:
+                    self._send(e.code, {"ok": False, "err": e.msg})
+                    return
+                except Exception as e:
+                    self._send(502, {"ok": False, "err": "%s: %s" % (type(e).__name__, e)})
+                    return
+                self.send_response(st)
+                for k, v in hdrs.items():
+                    self.send_header(k, str(v))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                try:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    self.close_connection = True
 
             def _tts(self):
                 """GET /api/tts?text=...&voice=xiaoxiao&engine=cloud → audio/wav
@@ -715,6 +766,29 @@ class FleetAgentServer:
                     from fleet.resource_page import PAGE
                     self._send_bytes(200, PAGE.encode("utf-8"),
                                      "text/html; charset=utf-8")
+                elif path == "/shorts":
+                    from fleet.shorts_page import PAGE as SHORTS_PAGE
+                    self._send_bytes(200, SHORTS_PAGE.encode("utf-8"),
+                                     "text/html; charset=utf-8")
+                elif path == "/api/shorts":
+                    if not self._auth_query(q):
+                        return
+                    from fleet import shorts as SH
+                    p = (q.get("p") or ["all"])[0]
+                    try:
+                        n = int((q.get("n") or ["20"])[0])
+                    except ValueError:
+                        n = 20
+                    refresh = (q.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                    try:
+                        wait = float((q.get("wait") or ["0"])[0] or 0)
+                    except ValueError:
+                        wait = 0.0
+                    self._send(200, SH.get_feed(p=p, count=n, refresh=refresh, wait=wait))
+                elif path == "/api/shorts/stream":
+                    if not self._auth_query(q):
+                        return
+                    self._shorts_stream(q)
                 elif path == "/api/tts":
                     if not self._auth():
                         return
