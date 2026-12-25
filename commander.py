@@ -41,10 +41,7 @@ NODES_PATH = os.environ.get(
     os.path.join(os.path.expanduser("~"), ".fleet", "nodes.json"))
 
 REGISTRY = registry.NodeTable(NODES_PATH)   # name -> {sock, token, platform, info, capabilities, last_hb}
-PENDING = {}                             # msg id -> {ev, slot}
-_PENDING_LK = threading.Lock()
-_ID = threading.Lock()
-_counter = 0
+PENDING = common.Pending()                # msg id -> {ev, slot}
 
 # 连接世代号：每次注册发一个递增号，用来分辨「同名重连后谁接管了」。
 # 为什么需要（2026-10-21 真事故）：node_agent 断线后 3s 重连且**同名** REGISTER，
@@ -99,26 +96,9 @@ def _ctx():
     return CTX
 
 
-def _next_id(prefix):
-    global _counter
-    with _ID:
-        _counter += 1
-        return f"{prefix}-{_counter}"
-
-
-def _store_pending(mid):
-    ev = threading.Event()
-    with _PENDING_LK:
-        PENDING[mid] = {"ev": ev, "slot": {}}
-    return ev
-
-
-def _resolve_pending(mid, payload):
-    with _PENDING_LK:
-        p = PENDING.get(mid)
-        if p:
-            p["slot"].update(payload)
-            p["ev"].set()
+_next_id = PENDING.next_id
+_store_pending = PENDING.store
+_resolve_pending = PENDING.resolve
 
 
 def send_to_node(name, msg, timeout=30):
@@ -140,17 +120,14 @@ def send_to_node(name, msg, timeout=30):
         if DEBUG:
             print(f"[dbg] .. 已写出 {name} mid={mid} ({time.time()-t0:.2f}s)", flush=True)
     except OSError as e:
-        with _PENDING_LK:
-            PENDING.pop(mid, None)
+        PENDING.discard(mid)
         return {"ok": False, "err": f"发送失败: {e}"}
     if not ev.wait(timeout):
-        with _PENDING_LK:
-            PENDING.pop(mid, None)
+        PENDING.discard(mid)
         if DEBUG:
             print(f"[dbg] {name} {msg.get('t')} mid={mid} 超时 {time.time() - t0:.1f}s", flush=True)
         return {"ok": False, "err": "等待节点回执超时"}
-    with _PENDING_LK:
-        slot = PENDING.pop(mid, {"slot": {}})["slot"]
+    slot = PENDING.pop(mid)["slot"]
     return {"ok": True, **slot}
 
 
@@ -1505,10 +1482,7 @@ def _her_compose(hint):
         sys_prompt = ""
         try:
             import persona_card as pc
-            card = pc.active_card()
-            if card:
-                extra = "\n".join(pc.match_world_book(card, hint))
-                sys_prompt = pc.build_system(card, state=st, extra=extra)
+            sys_prompt = pc.system_prompt(state=st, hint=hint)
         except Exception:
             sys_prompt = ""
         if not sys_prompt:

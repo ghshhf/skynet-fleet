@@ -181,3 +181,39 @@ class LockedDict(dict):
     def with_lock(self, fn):
         with self._lk:
             return fn(self)
+
+
+class Pending:
+    """消息 ID + 等待回执表（commander / node_agent 共用一套）。"""
+
+    def __init__(self):
+        self._items = {}
+        self._lk = threading.Lock()
+        self._id_lk = threading.Lock()
+        self._counter = 0
+
+    def next_id(self, prefix):
+        with self._id_lk:
+            self._counter += 1
+            return f"{prefix}-{self._counter}"
+
+    def store(self, mid):
+        ev = threading.Event()
+        with self._lk:
+            self._items[mid] = {"ev": ev, "slot": {}}
+        return ev
+
+    def resolve(self, mid, payload):
+        with self._lk:
+            p = self._items.get(mid)
+            if p:
+                p["slot"].update(payload)
+                p["ev"].set()
+
+    def pop(self, mid, default=None):
+        with self._lk:
+            return self._items.pop(mid, default or {"slot": {}})
+
+    def discard(self, mid):
+        with self._lk:
+            self._items.pop(mid, None)

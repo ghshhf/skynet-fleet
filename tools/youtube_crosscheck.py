@@ -26,25 +26,9 @@ SNIS = ["www.google.com", "www.youtube.com", "pypi.org", "cloudflare.com"]
 
 
 def tls(ip: str, sni: str, timeout: float = 5.0) -> str:
-    try:
-        s = socket.create_connection((ip, 443), timeout=4)
-    except Exception as e:
-        return "TCP:" + type(e).__name__
-    try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ss = ctx.wrap_socket(s, server_hostname=sni)
-        v = ss.version() or "?"
-        ss.close()
-        return "OK " + v
-    except Exception as e:
-        return type(e).__name__
-    finally:
-        try:
-            s.close()
-        except Exception:
-            pass
+    from youtube_layer_probe import tls_probe
+    ok, why, _ms = tls_probe(ip, sni, timeout=timeout)
+    return ("OK " + why) if ok else why
 
 
 def quic_curl(url: str) -> str:

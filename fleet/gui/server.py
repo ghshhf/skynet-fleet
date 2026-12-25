@@ -169,11 +169,8 @@ class Persona:
         没有选中卡时返回空串——上层据此知道「现在是没有人格的裸助手」，
         而不是拿一个默认人设糊弄过去。
         """
-        card = self.card()
-        if not card:
-            return ""
-        extra = "\n".join(self._pc.match_world_book(card, user_text))
-        return self._pc.build_system(card, state=self._state, extra=extra)
+        return self._pc.system_prompt(state=self._state,
+                                      directory=self.card_dir, hint=user_text)
 
 
 # ------------------------------------------------------------------ HTTP 小工具

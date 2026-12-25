@@ -817,11 +817,15 @@ def active_card(directory=None):
         return None
 
 
-def system_prompt(state=None, extra="", directory=None, user_name="主人"):
-    """一行拿到当前卡的 system prompt。没有选中卡时返回空串（调用方走无卡模式）。"""
+def system_prompt(state=None, extra="", directory=None, user_name="主人", hint=""):
+    """一行拿到当前卡的 system prompt。没有选中卡时返回空串（调用方走无卡模式）。
+    hint 非空时按关键词注入世界书（与 commander / GUI 共用这一处拼装）。"""
     data = active_card(directory)
     if not data:
         return ""
+    if hint:
+        hits = match_world_book(data, hint)
+        extra = "\n".join(hits + ([extra] if extra else []))
     return build_system(data, state=state, extra=extra, user_name=user_name)
 
 

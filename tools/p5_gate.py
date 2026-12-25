@@ -28,36 +28,17 @@
 import json
 import os
 import sys
-import threading
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-RESULTS = []
+import p0_gate
+
+RESULTS = p0_gate.RESULTS
 
 
 def check(no, what, fn, timeout=90):
-    box = {}
-
-    def run():
-        try:
-            box["ok"], box["ev"] = fn()
-        except Exception as e:
-            box["ok"], box["ev"] = False, "%s: %s" % (type(e).__name__, e)
-
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-    t.join(timeout)
-    if t.is_alive():
-        ok, evidence = False, "超过 %d 秒没返回" % timeout
-    else:
-        ok, evidence = box.get("ok", False), box.get("ev", "(无输出)")
-    RESULTS.append({"no": no, "what": what, "ok": bool(ok), "evidence": str(evidence)})
-    print(("PASS " if ok else "FAIL ") + "#%-2s %s" % (no, what))
-    for line in str(evidence).splitlines():
-        print("        " + line)
-    return ok
+    return p0_gate.check(no, what, fn, timeout=timeout)
 
 
 def _evidence_journal():

@@ -59,25 +59,7 @@ def _skip_net(ip):
     家庭/办公 LAN 几乎不会用 172.16/12，而 WSL/Docker/Hyper-V 全在这段里——
     扫它纯属浪费且会混进假设备。
     """
-    try:
-        p = [int(x) for x in ip.split(".")]
-    except ValueError:
-        return True
-    if len(p) != 4:
-        return True
-    if p[3] in (0, 255):                     # 网络地址 / 广播地址，不是设备
-        return True
-    if p[0] == 127 or p[0] == 0:
-        return True
-    if p[0] == 169 and p[1] == 254:          # 链路本地
-        return True
-    if p[0] == 172 and 16 <= p[1] <= 31:     # Hyper-V / Docker / WSL
-        return True
-    if p[0] == 100 and 64 <= p[1] <= 127:    # Tailscale CGNAT
-        return True
-    if p[0] == 255 or 224 <= p[0] <= 239:    # 广播 / 组播
-        return True
-    return False
+    return D._is_noise_ip(ip)
 
 
 def local_ips():
@@ -111,29 +93,8 @@ def local_subnets():
       - getaddrinfo：通常只回主 IP（多网卡时丢）
       - `arp -a` 的接口行：Windows 会把每张网卡的地址都列出来（含移动热点）
     """
-    ips = set()
-    try:
-        for row in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ips.add(row[4][0])
-    except OSError:
-        pass
-
-    try:
-        r = subprocess.run(["arp", "-a"] if IS_WIN else ["ip", "-4", "addr"],
-                           capture_output=True, timeout=10)
-        text = _decode(r.stdout)
-        import re
-        for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3})\s*---\s*0x", text):
-            ips.add(m.group(1))
-        for m in re.finditer(r"inet (\d{1,3}(?:\.\d{1,3}){3})/\d+", text):
-            ips.add(m.group(1))
-    except (OSError, subprocess.SubprocessError):
-        pass
-
     nets = []
-    for ip in sorted(ips):
-        if _skip_net(ip) or ip.endswith(".0") or ip.endswith(".255"):
-            continue
+    for ip in sorted(local_ips()):
         base = ".".join(ip.split(".")[:3])
         if base not in nets:
             nets.append(base)

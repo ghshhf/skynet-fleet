@@ -520,11 +520,15 @@ def _is_noise_ip(ip, my_ip=None):
         return True
     if n[3] in (0, 255):                      # 网络地址 / 广播地址
         return True
-    if n[0] == 0 or n[0] == 255:
+    if n[0] == 0 or n[0] == 127 or n[0] == 255:
         return True
     if n[0] == 169 and n[1] == 254:           # 链路本地（没拿到 DHCP 的假地址）
         return True
     if 224 <= n[0] <= 239:                    # 组播
+        return True
+    if n[0] == 172 and 16 <= n[1] <= 31:      # Hyper-V / Docker / WSL
+        return True
+    if n[0] == 100 and 64 <= n[1] <= 127:     # Tailscale CGNAT
         return True
     return False
 

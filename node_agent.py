@@ -32,32 +32,10 @@ _STOP = threading.Event()
 _STOPPED_NAMES = set()
 _STOP_NAMES_LK = threading.Lock()
 
-PENDING = {}
-_PENDING_LK = threading.Lock()
-_ID = threading.Lock()
-_counter = 0
-
-
-def _next_id(prefix):
-    global _counter
-    with _ID:
-        _counter += 1
-        return f"{prefix}-{_counter}"
-
-
-def _store_pending(mid):
-    ev = threading.Event()
-    with _PENDING_LK:
-        PENDING[mid] = {"ev": ev, "slot": {}}
-    return ev
-
-
-def _resolve_pending(mid, payload):
-    with _PENDING_LK:
-        p = PENDING.get(mid)
-        if p:
-            p["slot"].update(payload)
-            p["ev"].set()
+PENDING = common.Pending()
+_next_id = PENDING.next_id
+_store_pending = PENDING.store
+_resolve_pending = PENDING.resolve
 
 
 def _send_wait(s, msg, timeout=20):
@@ -70,8 +48,7 @@ def _send_wait(s, msg, timeout=20):
         return None
     if not ev.wait(timeout):
         return None
-    with _PENDING_LK:
-        return PENDING.pop(mid, {"slot": {}})["slot"]
+    return PENDING.pop(mid)["slot"]
 
 
 def run_node(host, port, name, password, platform="windows",
