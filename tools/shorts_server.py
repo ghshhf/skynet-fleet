@@ -298,6 +298,11 @@ def main(argv=None):
         return 0 if ok else 1
 
     if a.install:
+        # 先停掉旧监听进程（避免同 token 的健康检查让 ensure 误判“已在运行”而沿用旧代码）
+        old_pids = find_pids(a.port)
+        if old_pids:
+            kill_pids(old_pids)
+            time.sleep(1.5)
         ok, txt = task_install(a.port)
         print(("✅ 计划任务已注册并触发：" if ok else "❌ 注册失败：") + txt)
         if not ok:
