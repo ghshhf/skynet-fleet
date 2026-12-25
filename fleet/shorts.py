@@ -17,8 +17,8 @@
 """
 
 import collections
+import concurrent.futures
 import importlib
-import random
 import threading
 import time
 import urllib.error
@@ -56,6 +56,7 @@ DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # CDN / 图片域名后缀白名单 -> 归属平台（用于决定 Referer 和代理）
 _ALLOWED_SUFFIXES = {
     ".bilivideo.com": "bilibili", ".bilibili.com": "bilibili", ".hdslb.com": "bilibili",
+    ".bilivideo.cn": "bilibili", ".bilivideo.net": "bilibili", ".yirujs.com": "bilibili",
     ".biliapi.net": "bilibili", ".biliapi.com": "bilibili",
     ".douyinpic.com": "douyin", ".douyinvod.com": "douyin", ".douyincdn.com": "douyin",
     ".snssdk.com": "douyin", ".amemv.com": "douyin", ".bytecdn.cn": "douyin",
@@ -134,6 +135,7 @@ def _norm_item(p, raw):
         "likes": likes,
         "share_url": str(raw.get("share_url") or ""),
         "fetched_at": float(raw.get("fetched_at") or time.time()),
+        "cid": raw.get("cid"),
     }
 
 
@@ -260,8 +262,34 @@ def _wanted_platforms(p):
     return list(PLATFORMS)
 
 
+def _rec_rank(cands, count):
+    """交给 shorts_rec 做多目标打分 + MMR 重排；模块异常时回退轮询交错。"""
+    try:
+        from fleet import shorts_rec
+        ranked = shorts_rec.rank(cands, count=count)
+        if isinstance(ranked, list) and ranked:
+            return ranked
+    except Exception:
+        pass
+    by = {}
+    for it in cands:
+        by.setdefault(it["platform"], []).append(it)
+    out, idx = [], {k: 0 for k in by}
+    while len(out) < count:
+        progressed = False
+        for k, lst in by.items():
+            if idx[k] < len(lst) and len(out) < count:
+                out.append(dict(lst[idx[k]]))
+                idx[k] += 1
+                progressed = True
+        if not progressed:
+            break
+    return out
+
+
 def get_feed(p="all", count=20, refresh=False, wait=0.0):
-    """从内存池取一批推荐流，跨平台轮询混排 + 近期去重。返回 dict（不阻塞长抓）。"""
+    """从内存池取一批个性化推荐流：保留各平台原生推荐序（_native_rank），
+    由 shorts_rec 结合点赞/观看时长/划走/点踩画像做重排，并做近期下发去重。"""
     ensure_bg()
     count = max(1, min(MAX_BATCH, int(count or 20)))
     wanted = _wanted_platforms(p)
@@ -283,7 +311,6 @@ def get_feed(p="all", count=20, refresh=False, wait=0.0):
     deadline = time.time() + max(0.0, min(float(wait or 0.0), 30.0))
     while True:
         with _LOCK:
-            avail = sum(len(_POOL[wp]["items"]) for wp in wanted)
             any_fetching = any(_POOL[wp]["fetching"] for wp in wanted)
         if not any_fetching or time.time() >= deadline:
             break
@@ -292,14 +319,13 @@ def get_feed(p="all", count=20, refresh=False, wait=0.0):
         time.sleep(0.4)
 
     now = time.time()
-    per = {}
     stats = {}
+    cands = []
     for wp in wanted:
         with _LOCK:
             st = _POOL[wp]
             fresh_items = [it for it in st["items"].values()
                            if now - it["fetched_at"] < URL_TTL]
-            # 直链若用 module 内旧时间戳导致过老但池里只有它，也兜底给（好过空）
             cand = list(fresh_items) if fresh_items else list(st["items"].values())
             stats[wp] = {
                 "label": PLAT_LABELS[wp],
@@ -309,27 +335,22 @@ def get_feed(p="all", count=20, refresh=False, wait=0.0):
                 "last_ok": st["last_ok"],
                 "total": st["total"],
             }
-        random.shuffle(cand)
+        # 不 shuffle：OrderedDict 保留平台原生批次顺序作为 _native_rank。
+        # 已下发过的放后面并给较大 _native_rank 兜底，由 rank 的兴趣分决定是否召回。
         unseen = [it for it in cand if (it["platform"], it["id"]) not in _RECENT]
-        seen_ids = set((it["platform"], it["id"]) for it in unseen)
-        fallback = [it for it in cand if (it["platform"], it["id"]) not in seen_ids]
-        per[wp] = unseen + fallback
+        seen = [it for it in cand if (it["platform"], it["id"]) in _RECENT]
+        for pos, it in enumerate(unseen):
+            d = dict(it)
+            d["_native_rank"] = pos
+            cands.append(d)
+        for pos, it in enumerate(seen):
+            d = dict(it)
+            d["_native_rank"] = pos + 200
+            cands.append(d)
 
-    out = []
-    idx = {wp: 0 for wp in wanted}
-    # 多平台轮询交错，单平台顺序发
-    while len(out) < count:
-        progressed = False
-        for wp in wanted:
-            lst = per[wp]
-            i = idx[wp]
-            if i < len(lst) and len(out) < count:
-                it = dict(lst[i])
-                idx[wp] += 1
-                out.append(it)
-                progressed = True
-        if not progressed:
-            break
+    out = _rec_rank(cands, count)
+    for it in out:
+        it.pop("_native_rank", None)
 
     with _LOCK:
         for it in out:
@@ -341,6 +362,208 @@ def get_feed(p="all", count=20, refresh=False, wait=0.0):
         it["platform"] == wp for it in out)]
     return {"ok": True, "items": out, "pending": pending, "stats": stats,
             "ts": now}
+
+
+# ---------------- 行为画像 + 搜索 + 单条直链刷新 ----------------
+
+
+def record_event(ev):
+    """前端上报 watch/skip/like/unlike/fav/dislike/open。绝不抛异常影响主流程。"""
+    try:
+        from fleet import shorts_rec
+        return shorts_rec.record_event(ev or {})
+    except Exception as e:
+        return {"ok": False, "err": "%s: %s" % (type(e).__name__, e)}
+
+
+def rec_stats():
+    try:
+        from fleet import shorts_rec
+        return shorts_rec.stats()
+    except Exception as e:
+        return {"ok": False, "err": "%s: %s" % (type(e).__name__, e)}
+
+
+def rec_reset():
+    try:
+        from fleet import shorts_rec
+        return shorts_rec.reset()
+    except Exception as e:
+        return {"ok": False, "err": "%s: %s" % (type(e).__name__, e)}
+
+
+def _pool_put(p, raw_items):
+    now = time.time()
+    n = 0
+    with _LOCK:
+        box = _POOL[p]["items"]
+        for raw in raw_items or []:
+            it = _norm_item(p, raw)
+            if not it:
+                continue
+            it["fetched_at"] = now
+            box[it["id"]] = it
+            n += 1
+        while len(box) > 120:
+            box.popitem(last=False)
+    return n
+
+
+def _search_one_plat(p, q, count, cursor):
+    mod = _get_mod(p)
+    fn = getattr(mod, "search", None)
+    if fn is None:
+        raise RuntimeError("该平台暂不支持搜索")
+    res = fn(keyword=q, count=count, cursor=cursor)
+    if isinstance(res, list):
+        items, ncur, note = res, None, ""
+    elif isinstance(res, dict):
+        items = res.get("items") or []
+        ncur = res.get("cursor")
+        note = str(res.get("note") or "")
+    else:
+        items, ncur, note = [], None, ""
+    norm = []
+    seen = set()
+    for raw in items:
+        it = _norm_item(p, raw)
+        if not it or it["id"] in seen:
+            continue
+        seen.add(it["id"])
+        norm.append(it)
+    if norm:
+        _pool_put(p, norm)
+    return norm, ncur, note
+
+
+def search_all(q, p="all", count=20, cursor=None):
+    """四平台网页端搜索聚合。单平台失败只进 errors，不拖垮其它平台；不应用推荐去重（用户主动搜）。"""
+    q = str(q or "").strip()
+    if not q:
+        return {"ok": False, "err": "搜索关键词为空", "items": []}
+    count = max(1, min(40, int(count or 20)))
+    wanted = _wanted_platforms(p)
+    # 搜索行为本身记为正向兴趣信号
+    try:
+        from fleet import shorts_rec
+        shorts_rec.record_search(q)
+    except Exception:
+        pass
+
+    # cursor 支持传 JSON 字符串 {"douyin": "...", ...} 以支持各平台各自的分页游标
+    cur_map = {}
+    if isinstance(cursor, str) and cursor.startswith("{"):
+        try:
+            import json as _json
+            cm = _json.loads(cursor)
+            if isinstance(cm, dict):
+                cur_map = cm
+        except Exception:
+            pass
+
+    per, cursors, notes, errors = {}, {}, {}, {}
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(wanted))
+    try:
+        futs = {ex.submit(_search_one_plat, wp, q, count,
+                          cur_map.get(wp) if cur_map else cursor): wp for wp in wanted}
+        for fu, wp in futs.items():
+            try:
+                items, ncur, note = fu.result(timeout=55)
+                per[wp] = items
+                cursors[wp] = ncur
+                notes[wp] = note
+                if not items and note:
+                    notes[wp] = note
+            except Exception as e:
+                per[wp] = []
+                cursors[wp] = None
+                errors[wp] = "%s: %s" % (type(e).__name__, str(e)[:160])
+    finally:
+        ex.shutdown(wait=False)
+
+    # 各平台按各自搜索相关度顺序跨平台轮询交错，首屏就能刷到每个平台的搜索结果
+    out = []
+    idx = {wp: 0 for wp in wanted}
+    while len(out) < count * len(wanted):
+        progressed = False
+        for wp in wanted:
+            lst = per.get(wp) or []
+            i = idx[wp]
+            if i < len(lst):
+                out.append(dict(lst[i]))
+                idx[wp] += 1
+                progressed = True
+        if not progressed:
+            break
+    ok = bool(out) or not errors
+    return {"ok": ok, "query": q, "items": out, "errors": errors,
+            "cursors": cursors, "notes": notes, "ts": time.time()}
+
+
+def refresh_item_video(p, item_id, share_url="", cid=None):
+    """单条视频直链过期（403/播放失败）时重解析新链并回填内存池。
+
+    douyin 走 DouyinResolver 多链路兜底；bilibili 走 view+playurl；
+    kuaishou/tiktok 重抓一批找同 ID。返回 {"ok": bool, "video": str, "err": str}。
+    """
+    p = str(p or "").strip()
+    item_id = str(item_id or "").strip()
+    if p not in PLATFORMS or not item_id:
+        return {"ok": False, "err": "非法 platform/id"}
+    vurl, err = "", ""
+
+    if p == "douyin":
+        try:
+            from fleet.kinds.parse import DouyinResolver
+            url = share_url or ("https://www.douyin.com/video/" + item_id)
+            r = DouyinResolver().resolve(url)
+            if r.get("ok"):
+                vurl = str(r.get("nwm_url") or "")
+            else:
+                err = str(r.get("err") or "抖音解析失败")
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, str(e)[:120])
+    elif p == "bilibili":
+        try:
+            bmod = _get_mod("bilibili")
+            if not cid:
+                with _LOCK:
+                    cit = _POOL["bilibili"]["items"].get(item_id)
+                    cid = (cit or {}).get("cid")
+            if not cid:
+                j = bmod._http_json(
+                    "https://api.bilibili.com/x/web-interface/view?bvid=" + item_id)
+                cid = (j.get("data") or {}).get("cid")
+            if cid:
+                vurl = bmod.resolve_playurl(item_id, cid) or ""
+            if not vurl and not err:
+                err = "playurl 未返回可用 MP4"
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, str(e)[:120])
+    else:
+        try:
+            res = _get_mod(p).fetch(count=20, cursor=None)
+            rlist = res.get("items") if isinstance(res, dict) else (res or [])
+            for raw in rlist:
+                if str(raw.get("id")) == item_id and raw.get("video"):
+                    vurl = str(raw["video"])
+                    break
+            if not vurl:
+                err = "新一批中未找回该视频（原作品可能已下架或沉底）"
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, str(e)[:120])
+
+    if not vurl:
+        return {"ok": False, "video": "", "err": err or "未拿到新直链"}
+
+    with _LOCK:
+        it = _POOL[p]["items"].get(item_id)
+        if it is not None:
+            it["video"] = vurl
+            it["fetched_at"] = time.time()
+            if cid:
+                it["cid"] = cid
+    return {"ok": True, "video": vurl, "platform": p, "id": item_id, "verified": True}
 
 
 # ---------------- 流代理（/api/shorts/stream） ----------------

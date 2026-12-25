@@ -207,3 +207,7 @@ vendor/termux-app.zip
 
 # 编辑器自动生成的 MCP schema 缓存（Trae 等），不是源码
 .trae/
+
+# 短视频推荐画像库（本机用户行为状态，不入库）
+shorts_rec.db
+shorts_rec.db-*

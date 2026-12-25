@@ -29,8 +29,13 @@
   POST /api/resources/import       导入 NetForce 已有 resources.json
   GET  /resources                  资源流单页（静态，无数据；token 从 #t= 读）
   GET  /shorts                    四平台刷流页（抖音/快手/B站/TikTok，token 从 #t= 或 ?t= 读）
-  GET  /api/shorts                刷流聚合接口（p/n/refresh/wait）
+  GET  /api/shorts                刷流聚合接口（p/n/refresh/wait，个性化推荐重排）
   GET  /api/shorts/stream         带平台 Referer 的媒体流代理（u=，透传 Range）
+  GET  /api/shorts/search         四平台网页端搜索（q/p/n/cursor）
+  GET  /api/shorts/refresh_item   单条视频过期直链重解析（p/id/share_url）
+  GET  /api/shorts/rec_stats      推荐画像（标签/作者/类别权重与统计）
+  POST /api/shorts/event          上报行为事件（watch/skip/like/dislike 等）
+  POST /api/shorts/rec_reset      重置推荐画像
 
 判据（对应计划书 P1 / P4）：
   - 手机能看见 ≥2 个网关真实状态（/api/providers）
@@ -789,6 +794,30 @@ class FleetAgentServer:
                     if not self._auth_query(q):
                         return
                     self._shorts_stream(q)
+                elif path == "/api/shorts/search":
+                    if not self._auth_query(q):
+                        return
+                    from fleet import shorts as SH
+                    kw = (q.get("q") or [""])[0]
+                    sp = (q.get("p") or ["all"])[0]
+                    cur = (q.get("cursor") or [None])[0]
+                    try:
+                        n = int((q.get("n") or ["20"])[0])
+                    except ValueError:
+                        n = 20
+                    self._send(200, SH.search_all(kw, p=sp, count=n, cursor=cur))
+                elif path == "/api/shorts/refresh_item":
+                    if not self._auth_query(q):
+                        return
+                    from fleet import shorts as SH
+                    self._send(200, SH.refresh_item_video(
+                        (q.get("p") or [""])[0], (q.get("id") or [""])[0],
+                        share_url=(q.get("share_url") or [""])[0]))
+                elif path == "/api/shorts/rec_stats":
+                    if not self._auth_query(q):
+                        return
+                    from fleet import shorts as SH
+                    self._send(200, SH.rec_stats())
                 elif path == "/api/tts":
                     if not self._auth():
                         return
@@ -841,10 +870,14 @@ class FleetAgentServer:
                 if path not in ("/api/agent", "/api/tool/exec",
                                 "/api/compute/ask", "/api/resources/act",
                                 "/api/resources/import",
+                                "/api/shorts/event", "/api/shorts/rec_reset",
                                 "/api/voice/recognize"):
                     self._send(404, {"ok": False, "err": "no route: %s" % path})
                     return
-                if not self._auth():
+                if path in ("/api/shorts/event", "/api/shorts/rec_reset"):
+                    if not self._auth_query(parse_qs(urlparse(self.path).query)):
+                        return
+                elif not self._auth():
                     return
                 if path == "/api/voice/recognize":
                     self._voice_recognize()
@@ -855,6 +888,16 @@ class FleetAgentServer:
                     body = json.loads(raw or b"{}")
                 except Exception as e:
                     self._send(400, {"ok": False, "err": "body 不是合法 JSON: %s" % e})
+                    return
+
+                if path == "/api/shorts/event":
+                    from fleet import shorts as SH
+                    self._send(200, SH.record_event(body))
+                    return
+
+                if path == "/api/shorts/rec_reset":
+                    from fleet import shorts as SH
+                    self._send(200, SH.rec_reset())
                     return
 
                 if path == "/api/compute/ask":

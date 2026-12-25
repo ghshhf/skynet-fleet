@@ -14,8 +14,12 @@
 """
 
 import concurrent.futures
+import http.cookiejar
+import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from fleet import net
 
@@ -133,3 +137,157 @@ def fetch(count=20, cursor=None):
     has_more = bool((j.get("data") or {}).get("list"))
     return {"items": items, "cursor": str(pn + 1) if has_more else None,
             "note": "bilibili popular pn=%d (resolved %d/%d)" % (pn, len(items), len(cand))}
+
+
+# ---------------- 网页端搜索（2026-12-25 实测） ----------------
+# 裸请求 search/type 会被 WAF 间歇 412；带首页下发的 buvid3+b_nut Cookie、Referer 用
+# search.bilibili.com 后连续多次 code=0。Cookie 缓存 30 分钟，遇 412 强制刷新重试一次。
+
+_COOKIE_LOCK = threading.Lock()
+_COOKIE_OP = None
+_COOKIE_AT = 0.0
+_COOKIE_TTL = 30 * 60
+
+
+def _cookie_opener(force=False):
+    global _COOKIE_OP, _COOKIE_AT
+    with _COOKIE_LOCK:
+        now = time.time()
+        if not force and _COOKIE_OP is not None and now - _COOKIE_AT < _COOKIE_TTL:
+            return _COOKIE_OP
+        cj = http.cookiejar.CookieJar()
+        op = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(cj))
+        req = urllib.request.Request("https://www.bilibili.com/", headers={
+            "User-Agent": PROXY_UA, "Accept": "text/html,*/*"})
+        with op.open(req, timeout=12) as r:
+            r.read(4096)
+        _COOKIE_OP = op
+        _COOKIE_AT = now
+        return op
+
+
+def _search_json(qs):
+    last_exc = None
+    for attempt in range(2):
+        op = _cookie_opener(force=(attempt > 0))
+        req = urllib.request.Request(
+            "https://api.bilibili.com/x/web-interface/search/type?" + qs,
+            headers={
+                "User-Agent": PROXY_UA,
+                "Referer": "https://search.bilibili.com/",
+                "Accept": "application/json, text/plain, */*",
+            })
+        try:
+            with op.open(req, timeout=12) as r:
+                j = __import__("json").loads(r.read().decode("utf-8", "replace"))
+            if j.get("code") == 0:
+                return j
+            last_exc = RuntimeError("bilibili search code=%s msg=%s" % (
+                j.get("code"), j.get("message")))
+        except urllib.error.HTTPError as e:
+            try:
+                e.close()
+            except Exception:
+                pass
+            last_exc = RuntimeError("bilibili search HTTP %d" % e.code)
+        except Exception as e:
+            last_exc = e
+    raise last_exc or RuntimeError("bilibili search failed")
+
+
+def _parse_dur(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    parts = str(v or "").split(":")
+    try:
+        sec = 0.0
+        for p in parts:
+            sec = sec * 60 + float(p)
+        return sec
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _search_to_item(b):
+    bvid = str(b.get("bvid") or "")
+    if not bvid:
+        return None
+    # view 补 cid（偶尔 WAF 412 时换视频页 Referer 再试一次）
+    cid = b.get("cid")
+    for ref in ("https://www.bilibili.com/", "https://www.bilibili.com/video/" + bvid):
+        try:
+            j = _http_json_with_ref(
+                "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid, ref)
+            if j.get("code") == 0 and (j.get("data") or {}).get("cid"):
+                cid = j["data"]["cid"]
+                break
+        except Exception:
+            continue
+    vurl = resolve_playurl(bvid, cid) if cid else ""
+    if not vurl:
+        return None
+    return {
+        "platform": "bilibili",
+        "id": bvid,
+        "title": __import__("re").sub(r"</?[^>]+>", "", str(b.get("title") or "")),
+        "author": str(b.get("author") or ""),
+        "cover": _https(b.get("pic") or b.get("cover")),
+        "video": vurl,
+        "duration": _parse_dur(b.get("duration")),
+        "likes": int(b.get("like") or 0),
+        "share_url": "https://www.bilibili.com/video/" + bvid,
+        "fetched_at": time.time(),
+        "cid": cid,
+    }
+
+
+def _http_json_with_ref(url, ref):
+    import json
+    h = dict(_HEADERS)
+    h["Referer"] = ref
+    with net.urlopen(url, headers=h, timeout=10, proxy="direct") as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def search(keyword, count=20, cursor=None):
+    """B站网页端视频搜索：search/type + view 补 cid + playurl 解析 progressive MP4。
+
+    cursor：页码字符串（首页 None/'1'）。失败抛 RuntimeError。
+    """
+    kw = str(keyword or "").strip()
+    if not kw:
+        raise RuntimeError("bilibili search 关键词为空")
+    try:
+        pn = max(1, int(cursor)) if cursor else 1
+    except (TypeError, ValueError):
+        pn = 1
+    count = max(1, min(50, int(count or 20)))
+    qs = urllib.parse.urlencode({
+        "search_type": "video", "keyword": kw, "page": pn,
+    })
+    j = _search_json(qs)
+    res = (j.get("data") or {}).get("result") or []
+    cand = res[:min(50, max(36, count + 16))]
+    items = []
+    if cand:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(_search_to_item, b) for b in cand]
+            for f in futs:
+                try:
+                    it = f.result()
+                except Exception:
+                    it = None
+                if it:
+                    items.append(it)
+                if len(items) >= count:
+                    # 其余已提交的继续跑完由线程池收尾，结果丢弃即可
+                    break
+    has_more = bool(res) and pn < int((j.get("data") or {}).get("numPages") or 999)
+    if not items:
+        raise RuntimeError("bilibili search 0 条可播（kw=%r pn=%d raw=%d）" % (kw, pn, len(res)))
+    return {"items": items[:count],
+            "cursor": str(pn + 1) if has_more else None,
+            "note": "bilibili search kw=%r pn=%d (got %d/%d raw)" % (
+                kw, pn, len(items[:count]), len(res))}

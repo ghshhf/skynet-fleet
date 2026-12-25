@@ -36,6 +36,7 @@ PROXY_UA = (
 
 _PAGE_URL = "https://www.kuaishou.com/new-reco"
 _FEED_PATH = "/rest/v/feed/hot"
+_SEARCH_PATH = "/rest/v/search/feed"
 _EDGE_PATHS = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
@@ -50,6 +51,9 @@ _LOCK = threading.RLock()
 _WORKER = None
 _CURSORS = {}
 _CURSOR_ORDER = []
+_SEARCH_CURSORS = {}
+_SEARCH_CURSOR_ORDER = []
+_SEARCH_SEQ = itertools.count(1)
 _SEQ = itertools.count(1)
 
 
@@ -292,6 +296,120 @@ class _EdgeWorker:
             raise RuntimeError(
                 "kuaishou /rest/v/feed/hot result=%s error_msg=%s data_result=%s"
                 % (info.get("result"), info.get("error_msg"), info.get("data_result"))
+            )
+        return info
+
+    def search_feed_batch(self, keyword, pcursor="", web_page_area=""):
+        """复用页面内主 bundle 导出的 customFetch（内部 axios 实例带 KWS sig4 签名适配器
+        与 kww 头注入），调用 /rest/v/search/feed 并返回精简结果。
+        直接在 /new-reco 页面上下文执行，不导航、不替换主会话页面。
+        """
+        body = {
+            "keyword": str(keyword),
+            "page": "search",
+            "webPageArea": str(web_page_area or ""),
+            "pcursor": str(pcursor or ""),
+        }
+        js = r"""
+        (async () => {
+            try {
+                if (!window.__ksMainModPromise) {
+                    let urls = Array.from(document.scripts).map(s => s.src)
+                        .filter(s => /\/assets\/index-[^/]+\.js$/.test(s));
+                    if (!urls.length) {
+                        urls = performance.getEntriesByType('resource').map(r => r.name)
+                            .filter(s => /\/assets\/index-[^/]+\.js$/.test(s));
+                    }
+                    if (!urls.length) {
+                        return JSON.stringify({js_error: 'main bundle script not found'});
+                    }
+                    window.__ksMainModPromise = import(urls[0]).catch(e => {
+                        window.__ksMainModPromise = null;
+                        throw e;
+                    });
+                }
+                const mod = await window.__ksMainModPromise;
+                let fn = window.__ksCustomFetch;
+                if (typeof fn !== 'function') {
+                    if (typeof mod.a === 'function') {
+                        fn = mod.a;
+                    } else {
+                        for (const k of Object.keys(mod)) {
+                            const v = mod[k];
+                            if (typeof v === 'function') {
+                                const s = Function.prototype.toString.call(v);
+                                if (s.indexOf('method:') !== -1 && s.indexOf('body:') !== -1
+                                    && s.indexOf('credentials:') !== -1 && s.indexOf('.json=') !== -1) {
+                                    fn = v;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    window.__ksCustomFetch = fn;
+                }
+                if (typeof fn !== 'function') {
+                    return JSON.stringify({js_error: 'customFetch export not found in main bundle'});
+                }
+                const body = JSON.parse(%s);
+                const r = await fn(%s, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {'content-type': 'application/json', 'Accept': 'application/json'},
+                    body: body
+                });
+                const d = await r.json();
+                const obj = (d && d.data && typeof d.data === 'object' && d.result === undefined)
+                    ? d.data : (d || {});
+                const slim = ((obj && obj.feeds) || []).map(f => {
+                    const p = (f && f.photo) || {};
+                    const a = (f && f.author) || {};
+                    return {
+                        type: f && f.type,
+                        shareUrl: f && f.shareUrl,
+                        author: {name: a.name, userName: a.userName},
+                        photo: {
+                            id: p.id,
+                            photoId: p.photoId,
+                            caption: p.caption,
+                            duration: p.duration,
+                            likeCount: p.likeCount,
+                            coverUrl: p.coverUrl,
+                            overrideCoverUrl: p.overrideCoverUrl,
+                            thumbnailUrl: p.thumbnailUrl,
+                            photoUrl: p.photoUrl,
+                            shareUrl: p.shareUrl,
+                            photoUrls: p.photoUrls,
+                            mainMvUrls: p.mainMvUrls
+                        }
+                    };
+                });
+                return JSON.stringify({
+                    http_status: r.status,
+                    result: obj && obj.result !== undefined ? obj.result : null,
+                    error_msg: (obj && (obj.error_msg || obj.message)) || (d && d.error ? String(d.error) : null),
+                    pcursor: (obj && obj.pcursor) || '',
+                    webPageArea: (obj && obj.webPageArea) || '',
+                    feeds: slim
+                });
+            } catch (e) {
+                return JSON.stringify({js_error: String(e)});
+            }
+        })()
+        """ % (
+            json.dumps(json.dumps(body, ensure_ascii=False), ensure_ascii=False),
+            json.dumps(_SEARCH_PATH),
+        )
+        raw = self._eval_js(js, timeout=_CDP_TIMEOUT)
+        if not raw:
+            raise RuntimeError("kuaishou: 搜索页面 JS 返回空结果")
+        info = json.loads(raw)
+        if info.get("js_error"):
+            raise RuntimeError("kuaishou %s JS 异常: %s" % (_SEARCH_PATH, info["js_error"]))
+        if info.get("http_status") != 200:
+            raise RuntimeError(
+                "kuaishou %s HTTP %s result=%s error_msg=%s"
+                % (info.get("http_status"), info.get("result"), info.get("error_msg"))
             )
         return info
 
@@ -554,6 +672,158 @@ def fetch(count=20, cursor=None):
     next_cursor = None
     if leftover or not no_more:
         next_cursor = _save_cursor(pcursor, leftover, no_more)
+    result = {"items": items[:count], "cursor": next_cursor}
+    if note:
+        result["note"] = note
+    return result
+
+def _fetch_search_page(keyword, pcursor, web_page_area):
+    """拉一页搜索结果；CDP/网络层异常时最多重建一次浏览器会话，业务 result 错误交由上层重试。"""
+    global _WORKER
+    last_err = None
+    for attempt in range(2):
+        try:
+            worker = _ensure_worker(force_new=(attempt > 0))
+            return worker.search_feed_batch(keyword, pcursor, web_page_area)
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                with _LOCK:
+                    if _WORKER is not None:
+                        _WORKER.close()
+                        _WORKER = None
+    raise last_err or RuntimeError("kuaishou /rest/v/search/feed unknown error")
+
+
+def _save_search_cursor(pcursor, leftover, no_more, keyword, web_page_area):
+    token = "kss%d" % next(_SEARCH_SEQ)
+    _SEARCH_CURSORS[token] = (
+        pcursor, list(leftover), bool(no_more), str(keyword), str(web_page_area or "")
+    )
+    _SEARCH_CURSOR_ORDER.append(token)
+    while len(_SEARCH_CURSOR_ORDER) > 64:
+        old = _SEARCH_CURSOR_ORDER.pop(0)
+        _SEARCH_CURSORS.pop(old, None)
+    return token
+
+
+def search(keyword, count=20, cursor=None):
+    """搜索快手网页端视频。
+
+    返回 {"items": [...], "cursor": 下一页游标或 None}。
+    失败（HTTP 非 200 / result 非 1 风控或签名失败 / 连续 0 条可播视频）导致 items 为空时，
+    抛出带具体 result / error_msg 的 RuntimeError。
+    """
+    keyword = str(keyword or "").strip()
+    if not keyword:
+        raise RuntimeError("kuaishou search: keyword 不能为空")
+    try:
+        count = max(1, int(count or 20))
+    except (TypeError, ValueError):
+        count = 20
+
+    items = []
+    leftover = []
+    pcursor = ""
+    web_page_area = ""
+    no_more = False
+    note = ""
+
+    with _LOCK:
+        if cursor and cursor in _SEARCH_CURSORS:
+            pcursor, saved_left, no_more, _kw, web_page_area = _SEARCH_CURSORS[cursor]
+            leftover = list(saved_left)
+        elif cursor and cursor != "no_more":
+            pcursor = str(cursor)
+
+        if leftover:
+            take = leftover[:count]
+            leftover = leftover[len(take):]
+            items.extend(take)
+
+        max_pages = min(4, max(1, (count - len(items) + 19) // 20 + 1))
+        pages = 0
+        empty_streak = 0
+        while len(items) < count and not no_more and pages < max_pages:
+            pages += 1
+            info = None
+            last_err = ""
+            for attempt in range(3):
+                try:
+                    cand = _fetch_search_page(keyword, pcursor, web_page_area)
+                except Exception as e:
+                    last_err = str(e) or repr(e)
+                    time.sleep(1.0)
+                    continue
+                rc = cand.get("result")
+                if rc == 1:
+                    info = cand
+                    break
+                last_err = (
+                    "kuaishou %s HTTP %s result=%s error_msg=%s keyword=%r pcursor=%r"
+                    % (
+                        _SEARCH_PATH,
+                        cand.get("http_status"),
+                        rc,
+                        cand.get("error_msg"),
+                        keyword,
+                        pcursor,
+                    )
+                )
+                # 冷启动首次或触发风控 result=2 时短暂退避后重试
+                time.sleep(1.2 + 0.8 * attempt)
+
+            if info is None:
+                note = last_err or "kuaishou search unknown error"
+                break
+
+            raw_feeds = info.get("feeds") or []
+            new_pcursor = str(info.get("pcursor") or "")
+            web_page_area = str(info.get("webPageArea") or web_page_area or "")
+            if not new_pcursor or new_pcursor == "no_more" or (pcursor and new_pcursor == pcursor):
+                no_more = True
+            pcursor = new_pcursor
+
+            batch = []
+            seen = {it["id"] for it in items}
+            seen.update(it["id"] for it in leftover)
+            for f in raw_feeds:
+                norm = _normalize_feed(f)
+                if norm and norm["id"] not in seen:
+                    seen.add(norm["id"])
+                    batch.append(norm)
+
+            if batch:
+                empty_streak = 0
+                need = count - len(items)
+                items.extend(batch[:need])
+                leftover.extend(batch[need:])
+            else:
+                empty_streak += 1
+                note = (
+                    "kuaishou %s returned 0 playable items "
+                    "(result=%s error_msg=%s raw_feeds=%d keyword=%r pcursor=%r)"
+                    % (
+                        _SEARCH_PATH,
+                        info.get("result"),
+                        info.get("error_msg"),
+                        len(raw_feeds),
+                        keyword,
+                        pcursor,
+                    )
+                )
+                if empty_streak >= 2 or no_more or not raw_feeds:
+                    break
+
+            if len(items) < count and not no_more and pages < max_pages:
+                time.sleep(0.6)
+
+    if not items:
+        raise RuntimeError(note or "kuaishou: 搜索未能获取到任何可播视频")
+
+    next_cursor = None
+    if leftover or not no_more:
+        next_cursor = _save_search_cursor(pcursor, leftover, no_more, keyword, web_page_area)
     result = {"items": items[:count], "cursor": next_cursor}
     if note:
         result["note"] = note

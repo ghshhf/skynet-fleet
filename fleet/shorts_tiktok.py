@@ -556,3 +556,371 @@ def fetch(count=20, cursor=None):
         if notes:
             res["note"] = "；".join(notes)
         return res
+# --------------------------------------------------------------------------- 关键词搜索
+
+_SEARCH_POOLS = {}        # kw_key -> 已验证可播 item 列表（跨游标续批共享去重）
+_SEARCH_CURSORS = {}      # 不透明 token "tts<N>" -> (kw_key, next_pos)
+_SEARCH_TOKEN_ORDER = []  # 用于限制 _SEARCH_CURSORS 规模
+_SEARCH_SEQ = [0]
+
+
+def _extract_search_raws(j):
+    """从搜索接口 JSON 提取作品 raw 列表（兼容 itemList / data[].item / data[] 直含 id+video）。"""
+    out = []
+    if not isinstance(j, dict):
+        return out
+    lst = j.get("itemList")
+    if isinstance(lst, list):
+        for it in lst:
+            if isinstance(it, dict) and it.get("id") and not it.get("isAd"):
+                out.append(it)
+    data = j.get("data")
+    if isinstance(data, list):
+        for entry in data:
+            if not isinstance(entry, dict) or entry.get("isAd"):
+                continue
+            it = entry.get("item")
+            if not isinstance(it, dict):
+                sub = entry.get("itemInfo")
+                it = sub.get("itemStruct") if isinstance(sub, dict) else None
+            if not isinstance(it, dict) and entry.get("id") and entry.get("video"):
+                it = entry
+            if isinstance(it, dict) and it.get("id") and not it.get("isAd"):
+                out.append(it)
+    return out
+
+
+def _harvest_search_raw(keyword, want_raw=50, time_budget=15.0):
+    """拉起短生命周期无头 Edge 搜索关键词，返回 (raws, error_note, source_note)。
+
+    主链路：/search?q=... 截获 /api/search/general/full/ 的 data[].item。
+    兜底：未登录匿名搜索被 TikTok 限流（API 200 但 content-length=0）时，同一会话内
+          打开 /tag/<keyword> 截获 /api/challenge/item_list/ 的 itemList。
+    """
+    import websocket
+
+    edge = _find_edge()
+    if not edge:
+        return [], "未找到可用的 Edge 浏览器（msedge.exe）", ""
+    try:
+        os.makedirs(_PROFILE_PARENT, exist_ok=True)
+        profile = tempfile.mkdtemp(prefix="tt_feed_profile_", dir=_PROFILE_PARENT)
+    except Exception:
+        profile = tempfile.mkdtemp(prefix="tt_feed_profile_")
+
+    args = [
+        edge,
+        "--headless=new",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-extensions",
+        "--mute-audio",
+        "--remote-debugging-port=0",
+        "--window-size=1280,960",
+        "--user-agent=" + PROXY_UA,
+        "--proxy-server=" + _PROXY,
+        "--user-data-dir=" + profile,
+        "about:blank",
+    ]
+    create_no_window = 0x08000000 if os.name == "nt" else 0
+    proc = None
+    ws = None
+    items = {}
+    err_note = ""
+    source_note = ""
+    tag_used = ""
+    try:
+        t0 = time.time()
+        proc = subprocess.Popen(
+            args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=create_no_window,
+        )
+        port = None
+        port_file = os.path.join(profile, "DevToolsActivePort")
+        deadline = time.time() + 6.5
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                if os.path.isfile(port_file):
+                    lines = open(port_file, encoding="ascii").read().splitlines()
+                    if lines and lines[0].strip().isdigit():
+                        port = int(lines[0].strip())
+                        break
+            except Exception:
+                pass
+            time.sleep(0.1)
+        if not port:
+            return [], "无头 Edge 启动失败（未获取到 DevTools 调试端口）", ""
+
+        targets = None
+        for _ in range(15):
+            try:
+                raw_t = urllib.request.urlopen("http://127.0.0.1:%d/json/list" % port, timeout=4).read()
+                targets = json.loads(raw_t)
+                if any(t.get("type") == "page" for t in targets):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        page = next((t for t in (targets or []) if t.get("type") == "page"), None)
+        if not page or not page.get("webSocketDebuggerUrl"):
+            return [], "无头 Edge CDP 页面目标连接失败", ""
+
+        ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=15)
+        ws.settimeout(0.25)
+        state = {"mid": 0, "tags": {}, "reqs": {}, "stage": "search"}
+
+        def send(method, params=None, tag=None):
+            state["mid"] += 1
+            i = state["mid"]
+            if tag is not None:
+                state["tags"][i] = tag
+            ws.send(json.dumps({"id": i, "method": method, "params": params or {}}))
+            return i
+
+        def pump(duration, stop_check=None):
+            end = time.time() + duration
+            while time.time() < end:
+                if stop_check and stop_check():
+                    return
+                try:
+                    m = json.loads(ws.recv())
+                except Exception as e:
+                    if type(e).__name__ == "WebSocketTimeoutException":
+                        continue
+                    return
+                if "id" in m:
+                    tag = state["tags"].pop(m["id"], None)
+                    if tag == "body":
+                        r = m.get("result", {}) or {}
+                        if "body" in r:
+                            try:
+                                raw_b = r["body"]
+                                body = base64.b64decode(raw_b) if r.get("base64Encoded") else raw_b.encode("utf-8")
+                                j = json.loads(body.decode("utf-8", "replace"))
+                                if state["stage"] == "search":
+                                    raws_new = _extract_search_raws(j)
+                                else:
+                                    lst = j.get("itemList") or []
+                                    raws_new = [it for it in lst if isinstance(it, dict) and it.get("id") and not it.get("isAd")]
+                                for it in raws_new:
+                                    items[str(it["id"])] = it
+                            except Exception:
+                                pass
+                    continue
+                meth = m.get("method")
+                if meth == "Network.requestWillBeSent":
+                    state["reqs"][m["params"]["requestId"]] = m["params"]["request"]["url"]
+                elif meth == "Network.loadingFinished":
+                    rid = m["params"]["requestId"]
+                    u = state["reqs"].get(rid, "")
+                    stg = state["stage"]
+                    if stg == "search":
+                        # /search/video 的 /api/search/item/full/ 未登录实测返回空体；
+                        # /search?q=... 综合页触发 /api/search/general/full/ 可返回结果
+                        hit = "/api/search/" in u and "/full/" in u and "preview" not in u
+                    else:
+                        hit = "/api/challenge/item_list/" in u
+                    if hit:
+                        send("Network.getResponseBody", {"requestId": rid}, tag="body")
+
+        send("Network.enable")
+        send("Page.enable")
+
+        # 阶段 1：TikTok 网页搜索页
+        search_budget = min(time_budget * 0.55, 9.5)
+        search_url = "https://www.tiktok.com/search?q=" + urllib.parse.quote(keyword)
+        send("Page.navigate", {"url": search_url})
+        pump(min(7.5, search_budget), stop_check=lambda: len(items) >= 10 and time.time() - t0 >= 3.0)
+        scrolls = 0
+        while items and len(items) < want_raw and time.time() - t0 < search_budget and scrolls < 3:
+            send("Input.dispatchMouseEvent", {
+                "type": "mouseWheel", "x": 640, "y": 500, "deltaX": 0, "deltaY": 1600,
+            })
+            send("Runtime.evaluate", {
+                "expression": "window.scrollBy(0, 1600); 'ok'", "returnByValue": True,
+            })
+            pump(1.8, stop_check=lambda: len(items) >= want_raw)
+            scrolls += 1
+        if items:
+            pump(0.4)
+            return list(items.values()), "", ""
+
+        # 阶段 2：匿名搜索 API 返回空体/限流时，回退同关键词话题标签页（同一会话内完成）
+        state["stage"] = "tag"
+        tag_slug = "".join(keyword.split()) or keyword
+        tag_used = tag_slug
+        tag_url = "https://www.tiktok.com/tag/" + urllib.parse.quote(tag_slug)
+        tag_budget = min(7.0, max(6.5, time_budget + 1.0 - (time.time() - t0)))
+        send("Page.navigate", {"url": tag_url})
+        pump(min(5.5, tag_budget), stop_check=lambda: len(items) >= 20)
+        scrolls = 0
+        t_tag0 = time.time()
+        while (len(items) < want_raw and time.time() - t_tag0 < max(0.0, tag_budget - 5.5) and scrolls < 3):
+            send("Input.dispatchMouseEvent", {
+                "type": "mouseWheel", "x": 640, "y": 500, "deltaX": 0, "deltaY": 1600,
+            })
+            send("Runtime.evaluate", {
+                "expression": "window.scrollBy(0, 1600); 'ok'", "returnByValue": True,
+            })
+            pump(2.0, stop_check=lambda: len(items) >= want_raw)
+            scrolls += 1
+        if items:
+            pump(0.4)
+            source_note = "搜索接口匿名访问限流（返回空数据），已回退话题 #%s 相关作品" % tag_used
+            return list(items.values()), "", source_note
+
+        snippet = ""
+        try:
+            send("Runtime.evaluate", {
+                "expression": "location.href + ' || ' + (document.body ? document.body.innerText.slice(0, 200) : '')",
+                "returnByValue": True,
+            }, tag="snippet")
+            end_snip = time.time() + 1.8
+            while time.time() < end_snip:
+                try:
+                    m = json.loads(ws.recv())
+                except Exception:
+                    continue
+                if m.get("id") and state["tags"].get(m["id"]) == "snippet":
+                    state["tags"].pop(m["id"], None)
+                    snippet = str((m.get("result", {}).get("result", {}) or {}).get("value") or "")
+                    break
+        except Exception:
+            pass
+        low = snippet.lower()
+        if "captcha" in low or "验证" in low:
+            err_note = "搜索页及话题页触发验证码，未获取结果（%s）" % snippet[:70]
+        elif "登录后" in snippet:
+            err_note = "搜索页要求登录，未获取搜索结果（%s）" % snippet[:70]
+        else:
+            err_note = "搜索 API 与话题页均未返回有效作品数据（匿名搜索接口返回空体/限流）：%s" % snippet[:80]
+        return [], err_note, ""
+    except Exception as e:
+        return list(items.values()), "搜索采集异常: %r" % (e,), source_note
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
+        if proc is not None:
+            try:
+                if proc.poll() is None and os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=create_no_window, timeout=10,
+                    )
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        for _ in range(3):
+            try:
+                if os.path.isdir(profile):
+                    shutil.rmtree(profile, ignore_errors=False)
+                break
+            except Exception:
+                time.sleep(0.3)
+                shutil.rmtree(profile, ignore_errors=True)
+
+
+def _new_search_cursor(kw_key, pos):
+    _SEARCH_SEQ[0] += 1
+    tok = "tts%d" % _SEARCH_SEQ[0]
+    _SEARCH_CURSORS[tok] = (kw_key, pos)
+    _SEARCH_TOKEN_ORDER.append(tok)
+    while len(_SEARCH_TOKEN_ORDER) > 256:
+        old = _SEARCH_TOKEN_ORDER.pop(0)
+        _SEARCH_CURSORS.pop(old, None)
+    return tok
+
+
+def search(keyword, count=20, cursor=None):
+    """按关键词搜索 TikTok 短视频，返回 {"items": [...], "cursor": ..., "note": ...}。
+
+    - 通过无头 Edge 打开 https://www.tiktok.com/search?q=... 截获 /api/search/general/full/
+      的 data[].item，过滤 isAd 后经 _verify_one 验证直链与封面；
+    - 缓存本次关键词的已验证结果与游标偏移，游标续批优先命中缓存（毫秒级），
+      缓存耗尽时再拉起一轮浏览器并跨批去重；
+    - 失败时固定返回 {"items": [], "cursor": None, "note": "<具体原因>"}。
+    """
+    try:
+        want = max(1, min(int(count or 20), 50))
+    except Exception:
+        want = 20
+    kw = str(keyword or "").strip()
+    if not kw:
+        return {"items": [], "cursor": None, "note": "搜索关键词为空"}
+
+    notes = []
+    t_start = time.time()
+    with _LOCK:
+        if cursor is not None and str(cursor) in _SEARCH_CURSORS:
+            c_kw, start = _SEARCH_CURSORS.pop(str(cursor))
+        else:
+            if cursor is not None:
+                notes.append("搜索游标不存在或已过期，已返回新批次")
+            c_kw, start = kw.lower(), 0
+        pool = _SEARCH_POOLS.setdefault(c_kw, [])
+        avail = max(0, len(pool) - start)
+        if avail < want:
+            need = want - avail
+            if start == 0 and not pool:
+                target_new = max(want, min(24, want + 4))
+            else:
+                target_new = max(need, min(24, need + 4))
+            want_raw = max(target_new * 2, 45)
+            # 给直链验证预留时间，保证总预算可控（<=35s）
+            remaining_budget = max(9.0, min(13.5, 19.5 - (time.time() - t_start)))
+            try:
+                raws, herr, snote = _harvest_search_raw(kw, want_raw=want_raw, time_budget=remaining_budget)
+                if snote and snote not in notes:
+                    notes.append(snote)
+            except Exception as e:
+                raws, herr = [], "搜索采集异常: %r" % (e,)
+            known = {it["id"] for it in pool}
+            fresh = []
+            seen_fresh = set(known)
+            for r in raws:
+                rid = str(r.get("id") or "")
+                if rid and rid not in seen_fresh and not r.get("isAd"):
+                    seen_fresh.add(rid)
+                    fresh.append(r)
+            verified = []
+            if fresh:
+                try:
+                    verified = _verify_batch(fresh, target_new)
+                except Exception as e:
+                    notes.append("候选直链验证异常: %r" % (e,))
+            existing_after = {it["id"] for it in pool}
+            for it in verified:
+                if it["id"] not in existing_after:
+                    pool.append(it)
+                    existing_after.add(it["id"])
+            avail = max(0, len(pool) - start)
+            if not verified and avail < want:
+                if herr:
+                    notes.append(herr)
+                elif raws:
+                    notes.append("搜索到 %d 条候选作品，但直链 Range 探测均未通过（请确认 127.0.0.1:3067 代理可用）" % len(raws))
+                else:
+                    notes.append("未搜索到候选作品")
+
+        items = pool[start:start + want]
+        next_pos = start + len(items)
+        next_cursor = _new_search_cursor(c_kw, next_pos) if items else None
+        if items and len(items) < want:
+            notes.append("本次返回 %d/%d 条可播结果" % (len(items), want))
+        res = {"items": items, "cursor": next_cursor}
+        if notes:
+            res["note"] = "；".join(notes)
+        return res

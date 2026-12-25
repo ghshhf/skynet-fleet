@@ -24,9 +24,11 @@ import collections
 import concurrent.futures
 import ctypes
 import ctypes.wintypes
+import html
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -65,6 +67,10 @@ _BUFFER_IDS = set()
 _RECENT_SERVED = collections.OrderedDict()  # aweme_id -> ts
 _SEQ = itertools.count(1)
 _REFRESH_SEQ = itertools.count(1)
+_SEARCH_CURSORS = {}                  # 不透明搜索游标 -> 分页状态
+_SEARCH_SEEN = {}                     # keyword -> OrderedDict(近期已下发 aweme_id -> ts)
+_SEARCH_SEEN_MAX = 600
+_SEARCH_MAX_PAGES = 3
 _BG_WATCHDOG_STARTED = False
 
 _INIT_SCRIPT = (
@@ -128,6 +134,488 @@ _FETCH_FEED_JS = r"""
     return JSON.stringify({has_more: hasMore, batches: bs});
 })(__SPEC__)
 """
+
+
+_SEARCH_DY_JS = r"""
+(async function(spec) {
+    var kw = spec.keyword || '';
+    var count = spec.count || 10;
+    var offset = spec.offset || 0;
+    var mode = spec.mode || 'general';
+    var path = mode === 'item' ? '/aweme/v1/web/search/item/' : '/aweme/v1/web/general/search/single/';
+    var channel = mode === 'item' ? 'aweme_video_web' : 'aweme_general';
+    var params = [
+        'device_platform=webapp', 'aid=6383', 'channel=channel_pc_web',
+        'version_code=170400', 'version_name=17.4.0', 'pc_client_type=1',
+        'os_name=windows',
+        'keyword=' + encodeURIComponent(kw),
+        'search_channel=' + channel,
+        'count=' + count, 'offset=' + offset
+    ];
+    var base = location.origin + path + '?' + params.join('&');
+    try {
+        var sig = window.byted_acrawler.frontierSign({url: base});
+        if (!sig || !sig['X-Bogus']) {
+            return JSON.stringify({code: -1, msg: 'frontierSign 未返回 X-Bogus', list: []});
+        }
+        var url = base + '&X-Bogus=' + encodeURIComponent(sig['X-Bogus']);
+        var ctrl = new AbortController();
+        var timer = setTimeout(function() { ctrl.abort(); }, 7000);
+        var resp;
+        try {
+            resp = await fetch(url, {
+                credentials: 'include',
+                headers: {'Accept': 'application/json'},
+                signal: ctrl.signal
+            });
+        } finally {
+            clearTimeout(timer);
+        }
+        var txt = await resp.text();
+        if (txt === 'blocked' || !txt || txt[0] !== '{') {
+            return JSON.stringify({
+                code: -2,
+                msg: 'HTTP ' + resp.status + ' 非JSON/被拦截: ' + txt.slice(0, 80),
+                list: []
+            });
+        }
+        var j = JSON.parse(txt);
+        var rawList = [];
+        if (Array.isArray(j.aweme_list)) {
+            rawList = j.aweme_list;
+        }
+        if (!rawList.length && Array.isArray(j.data)) {
+            for (var di = 0; di < j.data.length; di++) {
+                var d = j.data[di];
+                if (d && d.aweme_info) rawList.push(d.aweme_info);
+            }
+        }
+        var trimmed = [];
+        for (var i = 0; i < rawList.length; i++) {
+            var a = rawList[i];
+            if (!a || !a.video || !a.video.play_addr) continue;
+            var pa = a.video.play_addr.url_list || [];
+            var cov = (a.video.cover && a.video.cover.url_list) || [];
+            var ocov = (a.video.origin_cover && a.video.origin_cover.url_list) || [];
+            trimmed.push({
+                id: String(a.aweme_id || ''),
+                type: a.aweme_type,
+                has_images: !!(a.images && a.images.length),
+                desc: a.desc || '',
+                author: (a.author && a.author.nickname) || '',
+                dur: a.video.duration || a.duration || 0,
+                digg: (a.statistics && a.statistics.digg_count) || 0,
+                cover: cov[0] || ocov[0] || '',
+                urls: pa,
+                vuri: a.video.play_addr.uri || a.video.uri || ''
+            });
+        }
+        return JSON.stringify({
+            code: j.status_code,
+            msg: j.status_msg || '',
+            has_more: (j.has_more === 1 || j.has_more === true) ? 1 : 0,
+            raw_count: rawList.length,
+            list: trimmed
+        });
+    } catch (e) {
+        return JSON.stringify({code: -3, msg: 'JS异常: ' + String(e), list: []});
+    }
+})(__SPEC__)
+"""
+
+# 官方搜索接口要求登录（实测未登录恒返回 status_code=2483「请先登录，再继续搜索吧」）时的
+# 免登录关键词发现链路：360 搜索精准命中结果拿种子 aweme_id -> amemv 免 Cookie 详情补齐直链字段，
+# 并以种子为起点调网页端 aweme/related（frontierSign 签名）滚雪球扩展同主题视频。
+_SEARCH_RELATED_JS = r"""
+(async function(spec) {
+    try {
+        var params = [
+            'device_platform=webapp', 'aid=6383', 'channel=channel_pc_web',
+            'pc_client_type=1', 'version_code=190500', 'version_name=19.5.0',
+            'aweme_id=' + encodeURIComponent(spec.vid), 'count=' + (spec.count || 20)
+        ];
+        var base = location.origin + '/aweme/v1/web/aweme/related/?' + params.join('&');
+        var sig = window.byted_acrawler.frontierSign({url: base});
+        if (!sig || !sig['X-Bogus']) {
+            return JSON.stringify({code: -1, msg: 'frontierSign 未返回 X-Bogus', list: []});
+        }
+        var full = base + '&X-Bogus=' + encodeURIComponent(sig['X-Bogus']);
+        var ctrl = new AbortController();
+        var timer = setTimeout(function() { ctrl.abort(); }, 8000);
+        try {
+            var resp = await fetch(full, {
+                credentials: 'include',
+                headers: {'Accept': 'application/json'},
+                signal: ctrl.signal
+            });
+            var txt = await resp.text();
+            if (!txt || txt.charAt(0) !== '{') {
+                return JSON.stringify({code: -2, msg: 'HTTP ' + resp.status + ' 非JSON/被拦截', list: []});
+            }
+            var j = JSON.parse(txt);
+            var l = j.aweme_list || [];
+            var trimmed = [];
+            for (var i = 0; i < l.length; i++) {
+                var a = l[i];
+                if (!a || !a.video || !a.video.play_addr) continue;
+                var pa = a.video.play_addr.url_list || [];
+                var cov = (a.video.cover && a.video.cover.url_list) || [];
+                var ocov = (a.video.origin_cover && a.video.origin_cover.url_list) || [];
+                trimmed.push({
+                    id: String(a.aweme_id || ''),
+                    type: a.aweme_type,
+                    has_images: !!(a.images && a.images.length),
+                    desc: a.desc || '',
+                    author: (a.author && a.author.nickname) || '',
+                    dur: a.video.duration || a.duration || 0,
+                    digg: (a.statistics && a.statistics.digg_count) || 0,
+                    cover: cov[0] || ocov[0] || '',
+                    urls: pa,
+                    vuri: a.video.play_addr.uri || a.video.uri || ''
+                });
+            }
+            return JSON.stringify({code: j.status_code, msg: j.status_msg || '', list: trimmed});
+        } finally {
+            clearTimeout(timer);
+        }
+    } catch (e) {
+        return JSON.stringify({code: -3, msg: 'JS异常: ' + String(e), list: []});
+    }
+})(__SPEC__)
+"""
+
+
+_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+
+
+def _search_http_text(url, timeout=8, ua=PROXY_UA):
+    if net is not None:
+        with net.urlopen(url, headers={"User-Agent": ua, "Accept-Language": "zh-CN,zh;q=0.9"},
+                         timeout=timeout, proxy="direct") as r:
+            return r.read().decode("utf-8", "replace")
+    req = urllib.request.Request(url, headers={"User-Agent": ua})
+    with _direct_opener().open(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def _search_360_seed_ids(keyword, timeout=8):
+    """从 360 移动搜索（m.so.com）提取抖音作品 ID（兼容明文与百分号编码链接）。"""
+    url = "https://m.so.com/s?q=" + urllib.parse.quote(keyword)
+    try:
+        txt = html.unescape(_search_http_text(url, timeout=timeout, ua=_MOBILE_UA))
+    except Exception:
+        return []
+    ids = []
+    for aid in re.findall(r'douyin\.com(?:%2F|/)video(?:%2F|/)(\d{15,22})', txt, re.I):
+        if aid not in ids:
+            ids.append(aid)
+    for aid in re.findall(r'modal_id=(\d{15,22})', txt):
+        if aid not in ids:
+            ids.append(aid)
+    return ids
+
+
+def _aweme_detail_to_raw(d):
+    """把详情接口的完整 aweme_detail 映射为 _normalize_candidate 所需的精简结构。"""
+    if not isinstance(d, dict):
+        return None
+    v = d.get("video") or {}
+    pa = v.get("play_addr") or {}
+    cov = (v.get("cover") or {}).get("url_list") or []
+    ocov = (v.get("origin_cover") or {}).get("url_list") or []
+    return {
+        "id": str(d.get("aweme_id") or ""),
+        "type": d.get("aweme_type"),
+        "has_images": bool(d.get("images")),
+        "desc": d.get("desc") or "",
+        "author": (d.get("author") or {}).get("nickname") or "",
+        "dur": v.get("duration") or d.get("duration") or 0,
+        "digg": (d.get("statistics") or {}).get("digg_count") or 0,
+        "cover": (cov[0] if cov else "") or (ocov[0] if ocov else ""),
+        "urls": pa.get("url_list") or [],
+        "vuri": pa.get("uri") or v.get("uri") or "",
+    }
+
+
+def _search_amemv_raw(aid):
+    u = ("https://api.amemv.com/aweme/v1/aweme/detail/?aid=6383&device_platform=web&aweme_id="
+         + urllib.parse.quote(str(aid)))
+    try:
+        j = json.loads(_search_http_text(u, timeout=8))
+    except Exception:
+        return None
+    if not isinstance(j, dict) or j.get("status_code") != 0:
+        return None
+    return _aweme_detail_to_raw(j.get("aweme_detail"))
+
+
+def _search_verify_cands(cands, kw=None):
+    if not cands:
+        return []
+    if kw:
+        probe = kw if len(kw) <= 4 else kw[:2]
+        cands = sorted(cands, key=lambda n: (0 if probe in (n[0].get("title") or "") else 1))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        return [e[0] for e in ex.map(_verify_one, cands) if e is not None]
+
+
+def _search_take_verified(items, out, leftover, want):
+    for it in items:
+        if len(out) < want:
+            out.append(it)
+        else:
+            leftover.append(it)
+
+
+def _remember_search_served(keyword, ids):
+    seen = _SEARCH_SEEN.setdefault(keyword, collections.OrderedDict())
+    now = time.time()
+    for aid in ids:
+        seen[aid] = now
+    while len(seen) > _SEARCH_SEEN_MAX:
+        seen.popitem(last=False)
+
+
+def _new_search_state(kw):
+    return {
+        "keyword": kw,
+        "seen": set(),
+        "queued": set(),
+        "pool": [],            # 已规范化、待 Range 实测的候选 (item, alts)
+        "leftover": [],        # 已实测可播但上次未装满的成品 dict
+        "seeds": [],
+        "seeds_set": set(),
+        "expanded": set(),
+        "official_tried": False,
+        "seeds_fetched": False,
+    }
+
+
+def search(keyword, count=20, cursor=None):
+    """按关键词搜索抖音视频并实测直链可播。
+
+    优先调抖音网页端官方搜索接口（frontierSign 签 X-Bogus + 会话内同源 fetch）；
+    若接口因未登录返回 status_code=2483 或风控失败，自动回退到免登录关键词发现
+    （360 搜索种子作品 + amemv 免 Cookie 详情 + 会话签名 aweme/related 相关视频扩展）。
+    所有候选均经 _normalize_candidate 挑选直链并用 _verify_one 实测 Range + ftyp 可播。
+    返回 {"items": [...], "cursor": ..., "note": str}；cursor 为不透明分页游标。
+    """
+    kw = str(keyword or "").strip()
+    if not kw:
+        raise RuntimeError("抖音搜索关键词不能为空")
+    try:
+        want = int(count or 20)
+    except (TypeError, ValueError):
+        want = 20
+    want = max(1, min(want, 100))
+
+    with _LOCK:
+        prev_cursor = str(cursor) if cursor else None
+        st = _SEARCH_CURSORS.get(prev_cursor) if prev_cursor else None
+        if st is not None and st.get("keyword") != kw:
+            st = None
+        if prev_cursor and prev_cursor in _SEARCH_CURSORS:
+            _SEARCH_CURSORS.pop(prev_cursor, None)
+        if st is None:
+            st = _new_search_state(kw)
+            # cursor 为空（或无法识别的旧游标）时从起始页开始，并与同一 keyword 上次下发结果去重
+            if not prev_cursor or prev_cursor.isdigit() or prev_cursor.startswith("dys"):
+                st["seen"].update(_SEARCH_SEEN.get(kw, ()))
+            if prev_cursor and prev_cursor.isdigit():
+                st["skip_offset"] = int(prev_cursor)
+
+        recent_seen = _SEARCH_SEEN.get(kw, {})
+        out = []
+        seen_out = set()
+        leftover = []
+        reasons = []
+        req_count = 0
+
+        # 先消费上次已实测未装满的余量
+        n_from_left = min(len(st["leftover"]), want)
+        for it in st["leftover"][:n_from_left]:
+            if it["id"] not in seen_out:
+                seen_out.add(it["id"])
+                st["seen"].add(it["id"])
+                out.append(it)
+        leftover = list(st["leftover"][n_from_left:])
+
+        def collect_verified(verified_items):
+            fresh = []
+            for it in verified_items:
+                if it["id"] in seen_out:
+                    continue
+                st["seen"].add(it["id"])
+                seen_out.add(it["id"])
+                fresh.append(it)
+            for it in fresh:
+                if len(out) < want:
+                    out.append(it)
+                else:
+                    leftover.append(it)
+
+        # ---- 1. 官方网页端搜索接口（每个 cursor 链只在首轮尝试，最多 2 个请求）----
+        if len(out) < want and not st["official_tried"]:
+            st["official_tried"] = True
+            page_size = max(10, min(20, want))
+            for mode in ("general", "item"):
+                if len(out) >= want:
+                    break
+                req_count += 1
+                try:
+                    session = _get_session_locked()
+                    spec = json.dumps({
+                        "keyword": kw, "offset": 0,
+                        "count": page_size, "mode": mode,
+                    }, ensure_ascii=False)
+                    raw = session.cdp.eval_js(
+                        _SEARCH_DY_JS.replace("__SPEC__", spec), timeout=12)
+                    res = json.loads(raw) if isinstance(raw, str) else {}
+                except Exception as e:
+                    reasons.append("%s 异常: %s" % (mode, str(e)[:100]))
+                    continue
+                code = res.get("code")
+                raws = res.get("list") or []
+                reasons.append("官方 %s status_code=%s status_msg=%r 原始=%d" % (
+                    mode, code, res.get("msg"), res.get("raw_count") or 0))
+                if code == 0 and raws:
+                    cands = []
+                    for r_it in raws:
+                        norm = _normalize_candidate(r_it)
+                        if not norm or norm[0]["id"] in st["seen"] or norm[0]["id"] in recent_seen:
+                            continue
+                        st["seen"].add(norm[0]["id"])
+                        cands.append(norm)
+                    collect_verified(_search_verify_cands(cands, kw=kw))
+                    if code == 0 and len(out) >= want:
+                        break
+                # 2483 是服务端强制登录门槛，item/general 同策略，不再重复请求第二个
+                if code == 2483:
+                    break
+
+        # ---- 2. 免登录关键词发现与相关视频扩展（每次 search 最多 3 次 related 请求）----
+        related_budget = 3
+        if len(out) < want:
+            if not st["seeds_fetched"]:
+                st["seeds_fetched"] = True
+                seed_ids = _search_360_seed_ids(kw)
+                more_seeds = _search_360_seed_ids(kw + " 视频")
+                for sid in more_seeds:
+                    if sid not in seed_ids:
+                        seed_ids.append(sid)
+                for sid in seed_ids:
+                    if sid not in st["seeds_set"]:
+                        st["seeds_set"].add(sid)
+                        st["seeds"].append(sid)
+                # 并发拉种子详情（amemv 免 Cookie），自己经 _normalize/_verify 把关可播
+                pending_seeds = [
+                    s for s in seed_ids
+                    if s not in st["seen"] and s not in recent_seen
+                ][:24]
+                if pending_seeds:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                        raw_details = list(ex.map(_search_amemv_raw, pending_seeds))
+                    cands = []
+                    for r_it in raw_details:
+                        norm = _normalize_candidate(r_it)
+                        if not norm or norm[0]["id"] in st["seen"]:
+                            continue
+                        st["seen"].add(norm[0]["id"])
+                        cands.append(norm)
+                    if cands:
+                        reasons.append("360移动搜索种子 %d 个, amemv详情候选 %d" % (len(seed_ids), len(cands)))
+                    else:
+                        reasons.append("360 种子 %d 个但无可规范化详情" % len(seed_ids))
+                    collect_verified(_search_verify_cands(cands, kw=kw))
+                else:
+                    reasons.append("360 未返回新种子(命中 %d)" % len(seed_ids))
+
+            pool_work = list(st["pool"])
+            st["pool"] = []
+            rounds = 0
+            while len(out) < want and rounds < 6:
+                rounds += 1
+                # 先实测队列里已有的候选
+                if pool_work:
+                    batch = []
+                    rest_pool = []
+                    cap = max(want * 2, 24)
+                    for norm in pool_work:
+                        aid = norm[0]["id"]
+                        if aid in st["seen"] or aid in seen_out:
+                            continue
+                        if len(batch) < cap:
+                            st["seen"].add(aid)
+                            batch.append(norm)
+                        else:
+                            rest_pool.append(norm)
+                    pool_work = rest_pool
+                    collect_verified(_search_verify_cands(batch, kw=kw))
+                    if len(out) >= want:
+                        break
+
+                # 取下一个未扩展过的种子调 aweme/related 扩展
+                next_seed = None
+                for sid in st["seeds"]:
+                    if sid not in st["expanded"]:
+                        next_seed = sid
+                        break
+                if next_seed is None:
+                    # 种子耗尽时，若池子还有扩展线索（新 ID 已实时补充进 seeds）则继续，否则结束
+                    break
+                st["expanded"].add(next_seed)
+                if related_budget <= 0:
+                    reasons.append("related 请求预算已用完")
+                    break
+                related_budget -= 1
+                req_count += 1
+                try:
+                    session = _get_session_locked()
+                    spec = json.dumps({"vid": next_seed, "count": 20})
+                    raw = session.cdp.eval_js(
+                        _SEARCH_RELATED_JS.replace("__SPEC__", spec), timeout=12)
+                    rel = json.loads(raw) if isinstance(raw, str) else {}
+                except Exception as e:
+                    reasons.append("related(%s) 异常: %s" % (next_seed, str(e)[:100]))
+                    _close_session_locked()
+                    continue
+                if rel.get("code") != 0:
+                    reasons.append("related status_code=%s msg=%r" % (rel.get("code"), rel.get("msg")))
+                    continue
+                new_pool = 0
+                for r_it in rel.get("list") or []:
+                    aid = str(r_it.get("id") or "")
+                    if aid and aid not in st["seeds_set"] and len(st["seeds"]) < 120:
+                        st["seeds_set"].add(aid)
+                        st["seeds"].append(aid)
+                    if aid in st["seen"] or aid in st["queued"]:
+                        continue
+                    norm = _normalize_candidate(r_it)
+                    if not norm:
+                        continue
+                    st["queued"].add(aid)
+                    pool_work.append(norm)
+                    new_pool += 1
+                reasons.append("related(%s) 新增候选 %d" % (next_seed[:8], new_pool))
+
+            # 未实测完的 pool_work 留给下次 cursor 续批
+            st["pool"] = [n for n in pool_work if n[0]["id"] not in st["seen"]][:120]
+
+        st["leftover"] = leftover[:120]
+        if not out:
+            reason_str = "; ".join(reasons) or "未知原因"
+            raise RuntimeError("抖音搜索失败 keyword=%r 无可播结果: %s" % (kw, reason_str))
+
+        _remember_search_served(kw, [it["id"] for it in out])
+        next_cursor = "dys%d" % next(_SEQ)
+        _SEARCH_CURSORS[next_cursor] = st
+        while len(_SEARCH_CURSORS) > 64:
+            _SEARCH_CURSORS.pop(next(iter(_SEARCH_CURSORS)))
+
+        note = "抖音关键词链(官方优先+360移动种子/related相关扩展+关键词命中优先) 返回=%d 内部请求=%d 余量=%d 待验池=%d | %s" % (
+            len(out), req_count, len(leftover), len(st["pool"]), " | ".join(reasons[-5:]))
+        return {"items": out, "cursor": next_cursor, "note": note}
 
 
 def _direct_opener():
