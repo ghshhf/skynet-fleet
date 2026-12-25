@@ -10,7 +10,7 @@
 
 卸载闸门（L1 诚实边界：本机管理员主动删才拦得住），两路放行：
   ① 安装密码（sha256 本地留存校验）
-  ② 配对设备一次性令牌（手机经 Commander 下发，10min 有效）
+  ② 一次性令牌（本地 --issue-token 演示签发；手机端不再经 Commander 下发）
 任何一路通过即可卸载；都不符则拒。
 
 用法：
@@ -19,7 +19,7 @@
   python install_windows.py --enroll "fleet://..." --dry-run  # 只验签看参数，不兑换不安装
   python install_windows.py --uninstall --name PC-B --password 你的密码
   python install_windows.py --uninstall --name PC-B --token <配对设备下发的一次性令牌>
-  python install_windows.py --issue-token PC-B          # 演示：签发一次性令牌（真实由 Commander/手机下发）
+  python install_windows.py --issue-token PC-B          # 演示：本地签发一次性令牌
   python install_windows.py --selftest  --password demo123     # 装->查->令牌卸->查，不留残留
 """
 import argparse

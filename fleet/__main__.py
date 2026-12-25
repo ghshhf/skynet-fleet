@@ -6,7 +6,7 @@
     transports  四条通道通不通
     call        调一项能力（--args 传 JSON）
     save        把「这设备是什么」落盘（绝不含凭据）
-    crew        角色编队：名册 / 容量闸 / 五段式契约
+    crew        角色编队：名册 / 五段式契约
     mcp        把本仓变成 MCP server（--serve 起 stdio；--list 列工具表）
     skills     列出可用的技能（SKILL.md）
 

@@ -312,6 +312,7 @@ _SLOW_MODELS_TIMEOUT = 20.0
 _MODELS_MEM = {}
 _MODELS_TTL = 300.0
 _MODELS_REFRESHING = set()
+_MODELS_REFRESH_LOCK = threading.Lock()
 
 
 def _is_timeout(exc):
@@ -351,23 +352,28 @@ def _refresh_models_bg(base, headers):
     每 TTL 就会卡一次整轮探活。所以先用旧清单回答，另起线程把新清单补上。
     同一 base 同时只跑一个刷新线程。
     """
-    if not base or base in _MODELS_REFRESHING:
+    if not base:
         return
+    with _MODELS_REFRESH_LOCK:
+        if base in _MODELS_REFRESHING:
+            return
+        _MODELS_REFRESHING.add(base)
 
     def run():
+        t0 = time.time()
         try:
             r = requests.get(base.rstrip("/") + "/models", headers=headers,
                              timeout=_SLOW_MODELS_TIMEOUT, **_proxy_kw(base))
             if r.status_code == 200:
                 ids = _model_ids_of(r.json())
                 if ids:
-                    _remember_models(base, ids, 0)
+                    _remember_models(base, ids, int((time.time() - t0) * 1000))
         except Exception:
             pass
         finally:
-            _MODELS_REFRESHING.discard(base)
+            with _MODELS_REFRESH_LOCK:
+                _MODELS_REFRESHING.discard(base)
 
-    _MODELS_REFRESHING.add(base)
     threading.Thread(target=run, daemon=True, name="providers-models-refresh").start()
 
 

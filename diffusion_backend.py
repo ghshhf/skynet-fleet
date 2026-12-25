@@ -470,7 +470,8 @@ class CapabilityProbe:
                                steps=steps, cfg=7.0, seed=42)
         err = res.get("err") or ""
         # 直驱引擎对 256 没有 patch，允许退回 512 只跑 2 步（仍是 smoke 成本）
-        if not res.get("ok") and size == SMOKE_SIZE and "patch" in err.lower():
+        if not res.get("ok") and size == SMOKE_SIZE and (
+                "没有对应 patch" in err or "no patch" in err.lower()):
             sm_size = "512x512"
             res = backend.generate("a red apple, sharp edges", neg="", size=sm_size,
                                    steps=steps, cfg=7.0, seed=42)

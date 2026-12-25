@@ -4,7 +4,7 @@
 + 安装器）以几 KB bootstrap 分发出去；目标端 fetch 后即跑，之后配置/依赖全由中心
 push——目标端不再各自去公网下。
 Windows/macOS 不能凭空被塞 exe 自动跑，故首脚需一次极小引导（手机出示二维码 ->
-设备拉几 KB bootstrap -> 之后全 push）；Android 可 adb push 直推（见 platform_android）。
+设备拉几 KB bootstrap -> 之后全 push）；Android 可 adb push 直推。
 """
 import http.server
 import os

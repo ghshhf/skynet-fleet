@@ -44,7 +44,7 @@ import kotlinx.coroutines.delay
  * 「设备与权限」页：只放人要看的三项状态（无障碍 / 入网 / 通知）。
  *
  * 🔴 本机能力清单是后台给 AI 调用的工具，**不在前台展示**（主人在 2026-11-07 定）。
- * 能力本体仍在 `PhoneSelf.caps` / `PhoneMcp`，AI 与对等节点照常调用，界面不摆条目。
+ * 能力本体在 `PhoneMcp`，AI 与对等节点照常调用，界面不摆条目。
  */
 @Composable
 fun PhoneSelfPane() {

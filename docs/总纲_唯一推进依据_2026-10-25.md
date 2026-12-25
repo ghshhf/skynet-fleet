@@ -19,7 +19,7 @@
 | eval 文件 | **100** 份 | `evals/*.py` |
 | 游离门禁 | **0** 份 | 写了但没登记，等于没写 |
 | 文档 | **1** 份 | `docs/*.md` |
-| App build | **0.1.74-proto** | `tianwang_app/version.properties`（唯一真源） |
+| App build | **0.1.76-proto** | `tianwang_app/version.properties`（唯一真源） |
 
 | 缺口 | 条 | 含义 |
 |---|---|---|

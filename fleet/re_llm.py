@@ -59,7 +59,8 @@ def ask(prompt, system="", n_try=3):
     last = ""
     for _ in range(tries):
         try:
-            txt = _strip_think(complete(prompt, system=system))
+            txt, _bk = complete(prompt, system=system)
+            txt = _strip_think(txt)
             if txt:
                 return txt, "llm.complete"
             last = "空内容"
@@ -102,7 +103,7 @@ def _selftest():
     import llm
     real_complete = llm.complete
     llm.complete = lambda prompt, model=None, system=None: (
-        "<think>先想一下</think>这是假设：NEC 协议。")
+        "<think>先想一下</think>这是假设：NEC 协议。", "mock")
     try:
         txt, used = ask("这像什么协议", system="你是逆向工程师")
         chk(txt == "这是假设：NEC 协议。" and used == "llm.complete",

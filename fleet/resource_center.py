@@ -446,7 +446,7 @@ class ResourceCenter:
             files = sorted((f for f in os.listdir(d)
                             if os.path.isfile(os.path.join(d, f))),
                            key=lambda f: os.path.getmtime(os.path.join(d, f)))
-            for name in files[max(0, len(files) - MAX_IMAGE_FILES):]:
+            for name in files[:max(0, len(files) - MAX_IMAGE_FILES)]:
                 stem, _ = os.path.splitext(name)
                 if len(stem) != 40 or not all(ch in "0123456789abcdef" for ch in stem):
                     continue

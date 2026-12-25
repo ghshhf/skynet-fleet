@@ -290,7 +290,8 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
     if backend is None:
         def _gen_keyframe(payload, src_b64):
             img_b64, _meta = ig._ld_stream_generate(
-                opener, f"http://{host}:{gen}/generate", payload, timeout)
+                opener, f"http://{host}:{gen}/generate", payload, timeout,
+                on_progress=on_progress)
             return _b.b64decode(img_b64)
     else:
         def _gen_keyframe(payload, src_b64):
@@ -464,8 +465,9 @@ def pc_video_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, model=
     ff = _ffmpeg()
     if not ff:
         raise RuntimeError("视频后端未配置：设 FLEET_VIDEO_CLI 或安装 ffmpeg（FLEET_FFMPEG）")
+    safe_prompt = "".join(ch for ch in prompt[:40] if ch not in (chr(92), chr(39), chr(58)))
     cmd = [ff, "-y", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r={fps}:d={duration}",
-           "-vf", f"drawtext=text='{prompt[:40]}':fontcolor=white:fontsize=24:x=(w-text_w)/2:y=(h-text_h)/2",
+           "-vf", f"drawtext=text='{safe_prompt}':fontcolor=white:fontsize=24:x=(w-text_w)/2:y=(h-text_h)/2",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", out_path]
     try:
         proc = _sp.run(cmd, capture_output=True, text=True, timeout=timeout)

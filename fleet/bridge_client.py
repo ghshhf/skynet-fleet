@@ -233,7 +233,7 @@ class BridgeConsole:
         hello = json.dumps({"room": self.room,
                             "token": pair_token(self.room, self.secret)}).encode("utf-8")
         _send_frame(f, hello, OP_TEXT)
-        deadline = time.time() + min(self.timeout, 100)
+        deadline = time.time() + max(self.timeout, 95)  # 与中继 PAIR_WAIT=90 对齐
         while time.time() < deadline:
             data, _op = self.rd.read()
             try:
@@ -247,20 +247,28 @@ class BridgeConsole:
         else:
             raise ConnectionError("配对超时")
         _send_frame(f, ("AUTH " + self.token).encode("utf-8"), OP_TEXT)
-        data, _op = self.rd.read()
-        reply = data.decode("utf-8", "replace")
+        reply = self._read_reply()
         if not reply.startswith("OK auth"):
             raise ConnectionError("认证失败：" + reply[:80])
         return self
 
+    def _read_reply(self):
+        """跳过设备侧主动推来的 EV 事件帧，只取命令回执。"""
+        while True:
+            data, _op = self.rd.read()
+            text = data.decode("utf-8", "replace")
+            if not text.startswith("EV "):
+                return text
+
     def send(self, cmd):
         cmd = (cmd or "").strip()
+        if "\r" in cmd or "\n" in cmd:
+            return "ERR read-only: multiline"
         op = cmd.split(None, 1)[0].upper() if cmd else ""
         if op not in READ_ONLY_OPS:
             return "ERR read-only: " + (op or "empty")
         _send_frame(self.f, (cmd + "\n").encode("utf-8"), OP_TEXT)
-        data, _op = self.rd.read()
-        return data.decode("utf-8", "replace")
+        return self._read_reply()
 
     def run(self, cmds, per_cmd_timeout=None):
         if self.f is None:
