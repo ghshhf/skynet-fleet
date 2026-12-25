@@ -454,9 +454,38 @@ def probe(item):
             "title": "", "desc": "", "http_ok": False, "err": err}
 
 
+def _atomic_write_text(path, text):
+    """原子写文本：同目录 pid 临时文件 → flush/fsync → os.replace；异常清理临时文件、保留旧文件。"""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(d, exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path, obj):
+    """原子写 JSON：先序列化再落临时文件，任何失败都不破坏旧 JSON。"""
+    s = json.dumps(obj, ensure_ascii=False, indent=2)
+    _atomic_write_text(path, s)
+
+
 def load_json(p, default):
     try:
-        return json.load(open(p, encoding="utf-8"))
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
         return default
 
@@ -492,9 +521,20 @@ def main():
                 "title": o.get("title", ""), "desc": o.get("desc", ""),
                 "http_ok": o.get("http_ok", True), "err": "",
                 "category": cat, "basis": basis}
-        json.dump(sorted(known.values(), key=lambda x: x["domain"]),
-                  open(CLS, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        _atomic_write_json(CLS, sorted(known.values(), key=lambda x: x["domain"]))
         print("离线全量重算完成（未联网）：累计 %d 个" % len(known))
+    elif full:
+        # --all 按字面语义做「已有分类结果全量重分类（复用已有标题，不重复联网）」。
+        # 原实现 full=True 时 known={} 导致 todo=全部 res，先撞上 elif todo 去全量联网重抓，
+        # 下面这段离线全量重分类成了死分支；把 full 分支移到 todo 之前即可达。
+        # 新增未分类域名仍由默认（无 --all）增量流程联网抓取。
+        for d, x in prev.items():
+            x["category"], x["basis"] = classify(
+                x["domain"], x.get("title", ""), x.get("desc", ""),
+                x.get("err", ""), x.get("http_ok", False))
+            known[d] = x
+        _atomic_write_json(CLS, sorted(known.values(), key=lambda x: x["domain"]))
+        print("全量重分类完成（复用已有标题，未重复联网）：累计 %d 个" % len(known))
     elif todo:
         if jsonly:
             # 静态阶段（每条最多 2 scheme × 10s）跑 1546 条要 20+ 分钟，而"还没标题"的
@@ -529,18 +569,8 @@ def main():
                 m.get("err", ""), m.get("http_ok", False))
             known[m["domain"]] = m
             print("  [%s] %-38s %s" % (m["category"], m["domain"], m["title"][:60]))
-        json.dump(sorted(known.values(), key=lambda x: x["domain"]),
-                  open(CLS, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        _atomic_write_json(CLS, sorted(known.values(), key=lambda x: x["domain"]))
         print("已落盘 classified.json（累计 %d 个）" % len(known))
-    elif full:
-        for d, x in prev.items():
-            x["category"], x["basis"] = classify(
-                x["domain"], x.get("title", ""), x.get("desc", ""),
-                x.get("err", ""), x.get("http_ok", False))
-            known[d] = x
-        json.dump(sorted(known.values(), key=lambda x: x["domain"]),
-                  open(CLS, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-        print("全量重分类完成（复用已有标题，未重复联网）")
     else:
         print("无新增，无需分类")
 
@@ -584,7 +614,7 @@ def main():
             b = x.get("basis", "")
             lines.append("- **%s**　%s%s　`依据:%s`" % (x["domain"], t, d, b))
         lines.append("")
-    open(MD, "w", encoding="utf-8").write("\n".join(lines))
+    _atomic_write_text(MD, "\n".join(lines))
     print("分类报告 → %s" % MD)
 
 

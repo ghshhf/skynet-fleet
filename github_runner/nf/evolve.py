@@ -44,9 +44,14 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RESOURCES = os.path.join(HERE, "resources.json")
-CLASSIFIED = os.path.join(HERE, "classified.json")
-HARVESTED = os.path.join(HERE, "_harvested.json")
+# 与 resource_finder.py 的 _OUT_DIR 口径一致：NETFORCE_OUT 指向 data/ 时，输入（resources/classified）
+# 与状态（_harvested.json）都落到 data/。原先固定写 nf/ 导致云端读不到 data/ 语料，
+# 且 _harvested.json 不在 workflow `git add -A data/` 范围内而跨轮丢失。
+_OUT_DIR = os.environ.get("NETFORCE_OUT") or HERE
+os.makedirs(_OUT_DIR, exist_ok=True)
+RESOURCES = os.path.join(_OUT_DIR, "resources.json")
+CLASSIFIED = os.path.join(_OUT_DIR, "classified.json")
+HARVESTED = os.path.join(_OUT_DIR, "_harvested.json")
 
 # 抽词用的停用词（太泛，不构成"查询意图"）
 _STOP = set("""
@@ -117,14 +122,31 @@ def _load(path, default):
 
 
 def _save(path, obj):
-    """原子写：先写临时文件再替换，避免中途崩溃写坏（和主程序同一套路）。"""
+    """原子写：先写带 pid 的临时文件再 flush + os.replace，失败清理临时文件且不动旧文件。"""
+    tmp = "%s.tmp.%d" % (path, os.getpid())
     try:
-        tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
         os.replace(tmp, path)
     except Exception:
-        pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _load_rf():
+    """兼容「nf/ 平铺直跑」与「包方式导入」两种模式导入 resource_finder。"""
+    try:
+        from . import resource_finder as rf
+    except (ImportError, ValueError):
+        import resource_finder as rf
+    return rf
 
 
 # ---------------------------------------------------------------- ① 外链矿
@@ -165,7 +187,7 @@ def harvest_outlinks(seen_doms=None, n_sites=10, timeout=6, log=print):
 
     seen_doms：已收录域名集合，传进来可以提前排除，省掉"抓完才发现重复"的开销。
     """
-    import resource_finder as rf      # 延迟导入：主程序会导入本模块，避免循环
+    rf = _load_rf()  # 延迟导入：主程序会导入本模块，避免循环
 
     picked = _candidate_sites(n_sites, log)
     if not picked:
@@ -315,7 +337,7 @@ def bootstrap_keywords(limit=80, ttl=600, log=print):
 
 def bootstrap_search(per_round=4, log=print):
     """用自举出来的关键词跑搜索（引擎轮换，不吊死在一个源上）。"""
-    import resource_finder as rf
+    rf = _load_rf()
 
     kws = bootstrap_keywords(log=log)
     if not kws:

@@ -42,6 +42,11 @@ FILES = [
     ("nf/classify.py", "nf/classify.py"),
     ("nf/evolve.py", "nf/evolve.py"),
     ("nf/graphdiffuse.py", "nf/graphdiffuse.py"),
+    # 自建发现引擎后端（resource_finder 三个泵 from skynet import ... 依赖；纯标准库）
+    ("nf/skynet/__init__.py", "nf/skynet/__init__.py"),
+    ("nf/skynet/cloud.py", "nf/skynet/cloud.py"),
+    ("nf/skynet/ghcode.py", "nf/skynet/ghcode.py"),
+    ("nf/skynet/selfindex.py", "nf/skynet/selfindex.py"),
     ("nf.yml", ".github/workflows/netforce.yml"),
     ("harvest.py", "harvest.py"),
     ("harvest.yml", ".github/workflows/harvest.yml"),

@@ -19,12 +19,24 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import evolve
+try:
+    from . import evolve
+except (ImportError, ValueError):
+    import evolve
+
+
+def _load_rf():
+    """兼容 nf/ 平铺直跑与包方式导入两种模式。"""
+    try:
+        from . import resource_finder as rf
+    except (ImportError, ValueError):
+        import resource_finder as rf
+    return rf
 
 
 def _fetch_links(dom: str, timeout: float = 6.0, per_node: int = 60):
     """抓一个站首页，抽外链（返回 [(外链URL, 外链域名)]）。"""
-    import resource_finder as rf
+    rf = _load_rf()
 
     html = ""
     for scheme in ("https://", "http://"):
@@ -66,7 +78,7 @@ def bfs(seeds, depth: int = 2, per_node: int = 60, max_total: int = 600,
     动态枢纽：每跳抓完，按「本跳新外链数」给节点排枢纽度，下一跳先挖出度高的。
     出度高的站是资源的汇聚点，深挖它们信噪比高于漫无目的地均匀扩散。
     """
-    import resource_finder as rf
+    rf = _load_rf()
 
     # 种子统一成域名（URL → host）
     frontier: list[tuple[str, int]] = []
@@ -137,7 +149,7 @@ def hubs(seeds, n: int = 20, timeout: float = 6.0, log=print) -> list[str]:
 
     给 bfs 当种子输入 —— 先找枢纽，再以枢纽为锚做多跳扩散，比均匀扩散高效。
     """
-    import resource_finder as rf
+    rf = _load_rf()
 
     deg: dict[str, int] = {}
 

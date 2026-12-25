@@ -22,13 +22,40 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-# 落盘统一走仓库的 store 层：唯一临时名（防两个写者交错）+ 分级 fsync。
-# 根目录插进 sys.path 才能 import fleet；这里显式 import sys，别依赖文件末尾那句。
+# 落盘优先走仓库的 store 层（唯一临时名 + 分级 fsync）。
+# 云端 GitHub Actions 仓库只推 nf/ 平铺脚本、没有 fleet 包：fleet 不可用时降级为本地原子写，
+# 绝不在 import 阶段硬崩。_FLEET_ROOT 仅在本地确有 fleet 包时补充搜索路径。
 import sys as _sys
+import tempfile as _tempfile
 _FLEET_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-if _FLEET_ROOT not in _sys.path:
+if os.path.isdir(os.path.join(_FLEET_ROOT, "fleet")) and _FLEET_ROOT not in _sys.path:
     _sys.path.insert(0, _FLEET_ROOT)
-from fleet import store as _store  # noqa: E402
+try:
+    from fleet import store as _store  # noqa: E402
+except Exception:  # noqa: BLE001  # 云端无 fleet 包
+    _store = None
+
+
+def _atomic_write_json(path, obj, indent=2, fsync=False):
+    """优先用 fleet.store 原子写；无 fleet（如云端）时本地「唯一临时名→flush→fsync→os.replace」。"""
+    if _store is not None:
+        return _store.atomic_write_json(path, obj, indent=indent, fsync=fsync)
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = _tempfile.mkstemp(prefix=".nf-tmp-", suffix=".part", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=indent)
+            f.flush()
+            if fsync:
+                os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 PROXY = os.environ.get("NETFORCE_PROXY", "")   # 置空字符串 = 全程直连
 # 云端（GitHub Actions）没有本机代理，默认直连；本地调试时设 NETFORCE_PROXY 即可复用同一份代码。
@@ -99,7 +126,8 @@ _HERE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 🔴 云端适配：所有状态文件（入册库 / 去重指纹库）落到 NETFORCE_OUT 指定的目录。
 #    在 Actions 里指向仓库的 data/，每次 commit 回传 ⇒ 下一轮启动就能续爬，
 #    这是「断点续爬」在无状态容器里唯一的实现方式（容器本身用完即销毁）。
-_OUT_DIR = os.environ.get("NETFORCE_OUT", _HERE_DIR)
+_OUT_DIR = os.environ.get("NETFORCE_OUT") or _HERE_DIR
+os.makedirs(_OUT_DIR, exist_ok=True)
 VISITED_FILE = os.path.join(_OUT_DIR, '_visited.json')   # 旧版指纹（迁移种子用）
 QUEUE_INJECT_MAX = 60     # 队列到这个深度就暂停注入新种子（只是节流，不是停止爬取）
 # ↑ 原值 800。实测 2026-10-21 00:2x：队列长期停在 85（泵只入册、不产目录页种子），
@@ -1569,7 +1597,7 @@ def main():
         # 这里 fsync=False 是故意的：热路径每 20 条就刷一次，真断电最多丢几秒，
         # 下一次 flush 会重写；拿确定性换吞吐不划算。
         with lock:
-            _store.atomic_write_json(out, collected, indent=2, fsync=False)
+            _atomic_write_json(out, collected, indent=2, fsync=False)
             dirty['t'], dirty['n'] = time.time(), 0
 
     def maybe_flush(_n=None):
@@ -1606,7 +1634,10 @@ def main():
     #   link = 挖已收录站点的外链（资源站互链是同质网络，信噪比高于搜索结果）
     #   boot = 从已收录站 title 抽高频短语造新词再搜（中文走"分类名×后缀"模板）
     # 它们不是替掉老泵，而是**加进同一个加权调度**：好用自然多跑，不好用自动饿死。
-    import evolve
+    try:
+        from . import evolve
+    except (ImportError, ValueError):
+        import evolve
 
     def _evo_log(m, **_):
         # evolve 内部统一用 log(msg, flush=True) 调用；这里吞掉 flush 关键字，
@@ -1626,7 +1657,10 @@ def main():
         先识别枢纽站（出度高的目录/导航站），再以枢纽为锚做 2 跳扩散。
         这是「网络本身」的图结构，供给不受收录限制。
         """
-        import graphdiffuse as gd
+        try:
+            from . import graphdiffuse as gd
+        except (ImportError, ValueError):
+            import graphdiffuse as gd
         try:
             hubs = gd.hubs(GRAPH_HUB_SEEDS, n=12, log=_evo_log)
             seeds = hubs or list(GRAPH_HUB_SEEDS)
