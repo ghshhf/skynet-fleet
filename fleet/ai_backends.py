@@ -241,6 +241,26 @@ class _ThinkStripper:
         return rest
 
 
+def strip_think(text):
+    """剥掉答案开头的思考标签（非流式；与 _ThinkStripper 同语义）。
+
+    供一次性拿到完整正文的调用方共用（re_llm / acquire / phone_llm），
+    标签常量、未闭合思考的处理都只认 _ThinkStripper 这一处。
+    末尾只剩半截标签（非流式没有后续 chunk）时原样放行，不吞字。
+    """
+    s = (text or "").lstrip(" \t\r\n")
+    op, cl = _ThinkStripper._OPEN, _ThinkStripper._CLOSE
+    if s.startswith(op):
+        end = s.find(cl)
+        if end < 0:
+            # 思考没闭合（预算被烧光）：与流式一致，超上限才当正文放行
+            return "" if len(s) < _ThinkStripper._MAX_PENDING else s
+        return s[end + len(cl):].lstrip()
+    if s.startswith(cl):
+        return s[len(cl):].lstrip()
+    return text or ""
+
+
 def _chat_stream(b, prompt, system, on_token, max_tokens, timeout):
     msgs = []
     if system:

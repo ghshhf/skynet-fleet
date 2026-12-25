@@ -19,21 +19,8 @@ from . import ai_backends as AB
 
 
 def _strip_think(txt):
-    """剥思考模型漏进正文的 <think>…</think>（与 acquire._strip_think 同规）。"""
-    txt = (txt or "").strip()
-    while True:
-        t = txt.lstrip()
-        if t.startswith("</think>"):
-            txt = t[len("</think>"):]
-            continue
-        if t.startswith("<think>"):
-            e = txt.find("</think>")
-            if e < 0:
-                break
-            txt = txt[e + len("</think>"):]
-            continue
-        break
-    return txt.strip()
+    """剥思考模型漏进正文的 <think>…</think>（共用 ai_backends.strip_think）。"""
+    return AB.strip_think(txt).strip()
 
 
 def available():

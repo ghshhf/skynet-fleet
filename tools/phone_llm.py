@@ -28,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
+from fleet import ai_backends as AB     # noqa: E402
 from fleet import memory_pack as M      # noqa: E402
 
 BASE = os.environ.get("PHONE_LLM_BASE", "http://192.168.137.40:8080")
@@ -68,26 +69,14 @@ def models():
 
 
 def _strip_leading_think(s):
-    """剥掉开头漏进正文的思考标签（自包含，手机上也能跑）。
+    """剥掉开头漏进正文的思考标签（共用 ai_backends.strip_think）。
 
     背景（2026-10-24 实测）：serve.sh 用 --reasoning-budget 0 关思考时，
     llama-server 会把裸 `</think>` 放进 content 开头（解析器没见过开标签，
     剥不掉；budget 1 / reasoning-format none 也各有别的漏法）。
     在这里剥，服务端保持最快配置。
     """
-    t = (s or "").lstrip()
-    while True:
-        if t.startswith("</think>"):
-            t = t[len("</think>"):].lstrip()
-            continue
-        if t.startswith("<think>"):
-            e = t.find("</think>")
-            if e < 0:
-                break                      # 没闭合：不动，交给上层预算逻辑
-            t = t[e + len("</think>"):].lstrip()
-            continue
-        break
-    return t
+    return AB.strip_think(s)
 
 
 def chat(messages, n=192, temp=0.7, stream=False):

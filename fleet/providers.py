@@ -175,52 +175,58 @@ def _iter_json(root, depth=2):
                 yield os.path.join(cur, fn)
 
 
+def _find_in(obj, keys, accept):
+    """在任意嵌套 JSON 里深度优先找第一个满足 accept(v) 的值。
+
+    `_find_key_in` 与 `_find_port_in` 共用这一个遍历器，差别只在候选字段名
+    与取值判据；找到第一个像的就返回，找不到返回 None。
+    """
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() in keys:
+                got = accept(v)
+                if got:
+                    return got
+            got = _find_in(v, keys, accept)
+            if got:
+                return got
+    elif isinstance(obj, list):
+        for v in obj:
+            got = _find_in(v, keys, accept)
+            if got:
+                return got
+    return None
+
+
 def _find_key_in(obj, keys=("mainkey", "lankey", "apikey", "api_key", "authkey",
                             "access_key", "token", "secret", "key")):
     """在网关自己的配置里找密钥。
 
-    和 `_find_port_in` 一个路子：都在任意嵌套 JSON 里找，找到第一个像的就返回。
     只取看起来真像凭据的值（长度够、不是明显的占位符），免得把 `"key": ""`
     或某个字段名本身当成密钥。
     """
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k.lower() in keys and isinstance(v, str):
-                s = v.strip()
-                # 太短的多半是开关/枚举，不是凭据
-                if len(s) >= 8 and not s.lower() in ("true", "false", "none", "null"):
-                    return s
-            got = _find_key_in(v, keys)
-            if got:
-                return got
-    elif isinstance(obj, list):
-        for v in obj:
-            got = _find_key_in(v, keys)
-            if got:
-                return got
-    return ""
+    def accept(v):
+        if isinstance(v, str):
+            s = v.strip()
+            # 太短的多半是开关/枚举，不是凭据
+            if len(s) >= 8 and s.lower() not in ("true", "false", "none", "null"):
+                return s
+        return ""
+    return _find_in(obj, keys, accept) or ""
 
 
 def _find_port_in(obj, keys=("port", "listen_port", "gateway_port", "http_port")):
     """在任意嵌套 JSON 里找端口。找到第一个像端口的就返回。"""
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k.lower() in keys and isinstance(v, (int, str)):
-                try:
-                    n = int(str(v).strip())
-                    if 1 <= n <= 65535:
-                        return n
-                except Exception:
-                    pass
-            got = _find_port_in(v, keys)
-            if got:
-                return got
-    elif isinstance(obj, list):
-        for v in obj:
-            got = _find_port_in(v, keys)
-            if got:
-                return got
-    return None
+    def accept(v):
+        if isinstance(v, (int, str)):
+            try:
+                n = int(str(v).strip())
+                if 1 <= n <= 65535:
+                    return n
+            except Exception:
+                pass
+        return None
+    return _find_in(obj, keys, accept)
 
 
 def _zen_gate_ports():

@@ -24,6 +24,7 @@ from collections import Counter
 import android_device as A
 from .core import DeviceResult as R
 
+from . import ai_backends as AB
 from . import text as _fleet_text
 
 # 本机 VLM 端点（手机 llama-server，带 mmproj 即视觉模型）。直连内网、不走系统代理。
@@ -185,20 +186,8 @@ def _vlm_ask(b64, user_text, system="", n=256, model="", timeout=180):
 
 
 def _strip_think(s):
-    """剥掉推理模型漏进正文的 <think>/</think> 标签（与 tools/phone_llm.py 一致）。"""
-    while True:
-        t = s.lstrip()
-        if t.startswith("</think>"):
-            s = t[len("</think>"):]
-            continue
-        if t.startswith("<think>"):
-            e = s.find("</think>")
-            if e < 0:
-                break
-            s = s[e + len("</think>"):]
-            continue
-        break
-    return s
+    """剥掉推理模型漏进正文的 <think>/</think> 标签（共用 ai_backends.strip_think）。"""
+    return AB.strip_think(s)
 
 
 def _extract_json(text):
