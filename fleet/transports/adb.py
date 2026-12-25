@@ -45,7 +45,28 @@ class AdbTransport(Transport):
         return True, ""
 
     def describe(self):
-        d = super().describe()
-        d["exe"] = self.exe()
-        d["serials"] = self.serials()
-        return d
+        # 面板刷新只该起一次 adb devices、查一次 adb_path：
+        # 走 available()+exe()+serials() 会重复拉起两次 adb devices。
+        try:
+            exe = _A().adb_path() or ""
+        except Exception:
+            exe = ""
+        devs = []
+        devs_err = ""
+        if exe:
+            try:
+                devs = list(_A().devices())
+            except Exception as e:
+                devs_err = f"adb devices 执行出错: {e}"
+        if not exe:
+            ok, reason = False, "找不到 adb（platform-tools 未装或不在 PATH）"
+        elif not os.path.exists(exe):
+            ok, reason = False, f"adb 路径不存在: {exe}"
+        elif devs_err:
+            ok, reason = False, devs_err
+        elif not devs:
+            ok, reason = False, "adb 没有已连接的设备（无线调试掉了 / 没开调试）"
+        else:
+            ok, reason = True, ""
+        return {"name": self.name, "title": self.title, "ok": ok,
+                "reason": reason, "exe": exe, "serials": devs}

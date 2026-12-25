@@ -31,6 +31,7 @@
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import socket
 import subprocess
@@ -532,6 +533,9 @@ def pinhole_open(ports, protos=("TCP", "UDP"), profile="any"):
     一半成功时报 ok=True 会让上层以为入站已经通了，
     然后去等一个永远连不进来的连接。
     """
+    if profile not in ("any", "domain", "private", "public"):
+        return {"ok": False, "err": f"非法 profile: {profile!r}",
+                "need_admin": False, "results": []}
     if os.name != "nt":
         return {"ok": False, "err": "pinhole 只处理 Windows 防火墙",
                 "need_admin": False, "results": []}
@@ -953,7 +957,7 @@ def validate_offer(msg):
         pa = float(clean.get("punch_at"))
     except (TypeError, ValueError):
         return False, None, "punch_at 不是数字"
-    if pa <= 0 or pa > 4102444800:      # 2100-01-01，明显离谱的直接拒
+    if not math.isfinite(pa) or pa <= 0 or pa > 4102444800:  # 2100-01-01
         return False, None, "punch_at 超出合理范围"
 
     cands = clean.get("candidates")
@@ -984,7 +988,8 @@ def validate_offer(msg):
     clean["punch_at"] = pa
     clean["nat"] = str(clean.get("nat") or "unknown")[:32]
     try:
-        clean["stability"] = max(0.1, min(1.0, float(clean.get("stability") or 1.0)))
+        st = float(clean.get("stability") or 1.0)
+        clean["stability"] = max(0.1, min(1.0, st)) if math.isfinite(st) else 1.0
     except (TypeError, ValueError):
         clean["stability"] = 1.0
     return True, clean, ""
@@ -1046,7 +1051,10 @@ class Tunnel:
     # ---- 状态
     def _set(self, new, why=""):
         with self._lock:
-            old, self.state = self.state, new
+            old = self.state
+            if old == S_CLOSED and new != S_CLOSED:
+                return False                # 已关闭的状态不能被后台升级复活
+            self.state = new
             if old != new:
                 self.history.append((round(time.time(), 3), old, new, why))
         if old != new and self._on_state:
@@ -1105,10 +1113,23 @@ class Tunnel:
                 got = self._punch_factory(self.sid, peer_candidates or [], seconds)
             except Exception as e:
                 got = {"ok": False, "err": f"{type(e).__name__}: {e}"}
-            if got and got.get("ok"):
-                self.sock = got.get("sock")
-                self.peer = got.get("peer")
-                self.path = "direct"
+            ok = bool(got and got.get("ok"))
+            sock = got.get("sock") if isinstance(got, dict) else None
+            with self._lock:
+                stopped = self._stop.is_set()
+                if not stopped and ok:
+                    self.sock = sock
+                    self.peer = got.get("peer")
+                    self.path = "direct"
+            if stopped:
+                # close() 已经收摊：别复活状态，也别泄漏刚打出来的 socket
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                return
+            if ok:
                 self._set(S_DIRECT, "直连打通，主路已切换；中继保留为兜底")
             else:
                 # 关键：退回 relayed，而不是退回 idle。

@@ -141,11 +141,13 @@ def _decode_addr(v):
     if fam == 0x01:
         return socket.inet_ntoa(v[4:8]), port
     if fam == 0x02:
+        if len(v) < 20:
+            return None
         return socket.inet_ntop(socket.AF_INET6, v[4:20]), port
     return None
 
 
-def _decode_xor_addr(v):
+def _decode_xor_addr(v, txid=b""):
     if len(v) < 8:
         return None
     fam = v[1]
@@ -154,8 +156,10 @@ def _decode_xor_addr(v):
         raw = bytes(a ^ b for a, b in zip(v[4:8], MAGIC_B))
         return socket.inet_ntoa(raw), xport
     if fam == 0x02:
-        # IPv6 的 XOR 是与 (magic ++ txid) 共 16 字节异或
-        key = MAGIC_B + b"\x00" * 12
+        if len(v) < 20:
+            return None
+        # RFC 5769：IPv6 的 XOR 掩码是 (magic ++ txid) 共 16 字节
+        key = MAGIC_B + (txid or b"")[:12].ljust(12, b"\x00")
         raw = bytes(a ^ b for a, b in zip(v[4:20], key))
         return socket.inet_ntop(socket.AF_INET6, raw), xport
     return None
@@ -183,7 +187,7 @@ def parse_binding(data, txid=None):
         atype, alen = struct.unpack("!HH", data[off:off + 4])
         val = data[off + 4:off + 4 + alen]
         if atype == A_XOR_MAPPED:
-            out["mapped"] = _decode_xor_addr(val)
+            out["mapped"] = _decode_xor_addr(val, data[8:20])
         elif atype == A_MAPPED:
             out.setdefault("mapped", _decode_addr(val))
         elif atype == A_OTHER_ADDR:
@@ -660,7 +664,11 @@ class Puncher:
             return {"ok": False, "err": "还没 prepare"}
         targets = []
         for c in peer_candidates:
-            ip, port = c.get("ip"), int(c.get("port") or 0)
+            ip = c.get("ip")
+            try:
+                port = int(c.get("port") or 0)
+            except (TypeError, ValueError):
+                continue
             if not ip or not port:
                 continue
             targets.append((ip, port))
@@ -724,7 +732,7 @@ class Puncher:
 
     # ---- 之后的使用
     def send(self, data):
-        if not self.peer:
+        if not self.peer or self.sock is None:
             return False
         try:
             self.sock.sendto(data, self.peer)
@@ -762,7 +770,7 @@ class Puncher:
         默认 15 秒一次，因为运营商 CGNAT 实测常在 30 秒左右过期；
         按 RFC 4787 的「至少 2 分钟」来设会大面积掉线。
         """
-        if not self.peer:
+        if not self.peer or self.sock is None:
             return 0
         ok = 0
         for _ in range(max(1, times)):

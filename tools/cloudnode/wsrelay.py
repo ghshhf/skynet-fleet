@@ -60,6 +60,7 @@ for _stream in (sys.stdout, sys.stderr):
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 OP_CONT, OP_TEXT, OP_BIN, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
 CONNECT_TIMEOUT = 15
+MAX_FRAME = 16 * 1024 * 1024   # 单帧上限，防恶意 length 把内存吃光
 
 
 # ---------------------------------------------------------------- 帧编解码
@@ -123,16 +124,22 @@ def ws_send(f, payload: bytes, opcode: int = OP_BIN, mask: bool = False):
 class FrameReader:
     """从 socket 文件对象读 WS 帧。带缓冲，因为一帧可能被拆在多次 recv 里。"""
 
-    def __init__(self, f):
+    def __init__(self, f, masked: bool = True):
+        """masked=True 用于服务端（客户端帧必须加掩码），客户端侧传 False。"""
         self.f = f
+        self.masked = masked
         self.buf = bytearray()
 
     def _need(self, n: int) -> bytes:
+        if n < 0 or n > MAX_FRAME or len(self.buf) > MAX_FRAME:
+            raise ConnectionError("frame too large")
         while len(self.buf) < n:
             chunk = self.f.read(max(4096, n - len(self.buf)))
             if not chunk:
                 raise ConnectionError("peer closed")
             self.buf += chunk
+            if len(self.buf) > MAX_FRAME:
+                raise ConnectionError("frame too large")
         out = bytes(self.buf[:n])
         del self.buf[:n]
         return out
@@ -142,11 +149,15 @@ class FrameReader:
         b0, b1 = self._need(2)
         opcode = b0 & 0x0F
         masked = bool(b1 & 0x80)
+        if masked != self.masked:
+            raise ConnectionError("bad mask flag")
         n = b1 & 0x7F
         if n == 126:
             n = struct.unpack(">H", self._need(2))[0]
         elif n == 127:
             n = struct.unpack(">Q", self._need(8))[0]
+        if n & (1 << 63) or n > MAX_FRAME:
+            raise ConnectionError("frame too large")
         key = self._need(4) if masked else None
         payload = self._need(n) if n else b""
         if key:
@@ -237,6 +248,7 @@ class _PairEnd:
             return True
         except Exception:
             self._closed = True
+            self.stop.set()
             return False
 
     def close(self):
@@ -275,6 +287,7 @@ def _keepalive(ep, interval=PAIR_PING):
     """定期发 WS ping。PaaS 会掐空闲连接，不保活的话「已连接」几分钟后静默失效。"""
     while not ep.stop.wait(interval):
         if not ep.send(b"", OP_PING):
+            ep.stop.set()
             return
 
 
@@ -403,18 +416,26 @@ class _AddrBook:
         if not fp:
             return {"ok": False, "err": "fingerprint 不能为空"}
         clean = []
-        for c in (addrs or [])[:16]:
-            if isinstance(c, dict) and c.get("ip"):
-                clean.append({"ip": str(c["ip"])[:64],
-                              "port": int(c.get("port") or 0),
-                              "temporary": c.get("temporary")})
-            elif isinstance(c, str) and c:
-                clean.append({"ip": c[:64], "port": 0, "temporary": None})
+        items = addrs if isinstance(addrs, list) else []
+        for c in items[:16]:
+            try:
+                if isinstance(c, dict) and c.get("ip"):
+                    clean.append({"ip": str(c["ip"])[:64],
+                                  "port": int(c.get("port") or 0),
+                                  "temporary": c.get("temporary")})
+                elif isinstance(c, str) and c:
+                    clean.append({"ip": c[:64], "port": 0, "temporary": None})
+            except (TypeError, ValueError):
+                continue
         if not clean:
             return {"ok": False, "err": "没有可用地址"}
 
         now = time.time()
-        rec = {"fp": fp, "addrs": clean, "ts": float(ts or now),
+        try:
+            ts_val = float(ts or now)
+        except (TypeError, ValueError):
+            ts_val = now
+        rec = {"fp": fp, "addrs": clean, "ts": ts_val,
                "seen": now, "meta": (meta or {}) if isinstance(meta, dict) else {}}
         with self._lock:
             self._d[fp] = rec
@@ -587,7 +608,7 @@ class WsTunnelServer:
         f = conn.makefile("rwb", buffering=0)
         if rest:
             f = _PreloadedFile(rest, f)
-        reader = FrameReader(f)
+        reader = FrameReader(f, masked=True)
 
         # 第一条文本帧：路由参数
         op, payload = reader.read_frame()
@@ -627,44 +648,47 @@ class WsTunnelServer:
             return
 
         ep = _PairEnd(f, reader, addr=addr[0])
-        other = self.hub.put(room, ep)
+        try:
+            other = self.hub.put(room, ep)
 
-        if other is None:
-            # 我是第一个：先告诉它「在等」，再阻塞等对端。
-            # 等待期间必须保活，否则 PaaS 会在第 30 秒把这条连接掐掉，
-            # 而配对超时恰好也是 30 秒 —— 会变成「永远差一点点」。
-            ws_send(f, b'{"ok":true,"waiting":true}', OP_TEXT)
-            threading.Thread(target=_keepalive, args=(ep,), daemon=True).start()
+            if other is None:
+                # 我是第一个：先告诉它「在等」，再阻塞等对端。
+                # 等待期间必须保活，否则 PaaS 会在第 30 秒把这条连接掐掉，
+                # 而配对超时恰好也是 30 秒 —— 会变成「永远差一点点」。
+                ws_send(f, b'{"ok":true,"waiting":true}', OP_TEXT)
+                threading.Thread(target=_keepalive, args=(ep,), daemon=True).start()
 
-            deadline = time.time() + PAIR_WAIT
-            while time.time() < deadline and ep.peer is None and not ep.stop.is_set():
-                time.sleep(0.05)
-            if ep.peer is None:
-                self.hub.drop(room, ep)
-                self.hub.stats["expired"] += 1
-                ep.send(b'{"ok":false,"err":"no peer in time"}', OP_TEXT)
-                ep.close()
-                self.log(f"pair 超时 room={room[:8]}")
+                deadline = time.time() + PAIR_WAIT
+                while time.time() < deadline and ep.peer is None and not ep.stop.is_set():
+                    time.sleep(0.05)
+                if ep.peer is None:
+                    self.hub.stats["expired"] += 1
+                    ep.send(b'{"ok":false,"err":"no peer in time"}', OP_TEXT)
+                    ep.close()
+                    self.log(f"pair 超时 room={room[:8]}")
+                    return
+                # 对端到了。**每个端点各自跑自己的 pump**，谁都不替别人起线程 ——
+                # 因为本连接的 socket 生命周期归本线程管（_handle 的 finally 会在
+                # 本函数返回后才关，替别人跑的话线程一放出去就被掐断）。
+                self.log(f"pair 成对 room={room[:8]} {addr[0]}（等待侧）")
+                ep.pump()
                 return
-            # 对端到了。**每个端点各自跑自己的 pump**，谁都不替别人起线程 ——
-            # 因为本连接的 socket 生命周期归本线程管（_handle 的 finally 会在
-            # 本函数返回后才关，替别人跑的话线程一放出去就被掐断）。
-            self.log(f"pair 成对 room={room[:8]} {addr[0]}（等待侧）")
-            ep.pump()
-            return
 
-        # 我是第二个到：把两边互指，通知双方，然后跑自己的 pump
-        other.peer = ep
-        ep.peer = other
-        self.log(f"pair 成对 room={room[:8]} {other.addr} <-> {addr[0]}")
-        if not other.send(b'{"ok":true,"paired":true}', OP_TEXT):
-            ep.close()
-            return
-        if not ep.send(b'{"ok":true,"paired":true}', OP_TEXT):
-            other.close()
-            return
-        threading.Thread(target=_keepalive, args=(ep,), daemon=True).start()
-        ep.pump()
+            # 我是第二个到：把两边互指，通知双方，然后跑自己的 pump
+            other.peer = ep
+            ep.peer = other
+            self.log(f"pair 成对 room={room[:8]} {other.addr} <-> {addr[0]}")
+            if not other.send(b'{"ok":true,"paired":true}', OP_TEXT):
+                ep.close()
+                return
+            if not ep.send(b'{"ok":true,"paired":true}', OP_TEXT):
+                other.close()
+                return
+            threading.Thread(target=_keepalive, args=(ep,), daemon=True).start()
+            ep.pump()
+        finally:
+            ep.stop.set()
+            self.hub.drop(room, ep)
 
     # ---- /tunnel：出口代理（原逻辑）
     def _serve_tunnel(self, f, reader, req, addr):
@@ -798,6 +822,11 @@ class WsTunnelServer:
     def _pump(self, reader, f, up):
         """双向泵：WS 二进制帧 ↔ TCP。任一侧断开就收摊。"""
         stop = threading.Event()
+        send_lock = threading.Lock()      # down 线程与主线程 PONG 共用同一个 f
+
+        def ws_out(payload, opcode=OP_BIN):
+            with send_lock:
+                ws_send(f, payload, opcode)
 
         def down():
             # TCP → WS
@@ -806,13 +835,13 @@ class WsTunnelServer:
                     data = up.recv(65536)
                     if not data:
                         break
-                    ws_send(f, data, OP_BIN)
+                    ws_out(data)
             except Exception:
                 pass
             finally:
                 stop.set()
                 try:
-                    ws_send(f, b"", OP_CLOSE)
+                    ws_out(b"", OP_CLOSE)
                 except Exception:
                     pass
 
@@ -824,7 +853,7 @@ class WsTunnelServer:
                 if op == OP_CLOSE:
                     break
                 if op == OP_PING:
-                    ws_send(f, payload, OP_PONG)
+                    ws_out(payload, OP_PONG)
                     continue
                 if op in (OP_BIN, OP_CONT) and payload:
                     up.sendall(payload)
@@ -859,6 +888,9 @@ class _PreloadedFile:
 
     def flush(self):
         return self.f.flush()
+
+    def close(self):
+        return self.f.close()
 
 
 # ---------------------------------------------------------------- 客户端
@@ -948,43 +980,56 @@ def connect_via_ws(url: str, host: str, port: int, timeout: float = 20.0) -> WsS
     path = _tunnel_auth_path(u.path or "/", u.query)
 
     raw = socket.create_connection((thost, tport), timeout=timeout)
-    if tls:
-        ctx = ssl.create_default_context()
-        raw = ctx.wrap_socket(raw, server_hostname=thost)
-    raw.settimeout(timeout)
+    f = None
+    try:
+        if tls:
+            ctx = ssl.create_default_context()
+            raw = ctx.wrap_socket(raw, server_hostname=thost)
+        raw.settimeout(timeout)
 
-    key = base64.b64encode(os.urandom(16)).decode()
-    raw.sendall(
-        f"GET {path} HTTP/1.1\r\nHost: {thost}\r\n"
-        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-        f"User-Agent: skynet-wsrelay/1\r\n\r\n".encode()
-    )
+        key = base64.b64encode(os.urandom(16)).decode()
+        raw.sendall(
+            f"GET {path} HTTP/1.1\r\nHost: {thost}\r\n"
+            f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            f"User-Agent: skynet-wsrelay/1\r\n\r\n".encode()
+        )
 
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        d = raw.recv(4096)
-        if not d:
-            raise ConnectionError("handshake closed")
-        buf += d
-    head, _, rest = buf.partition(b"\r\n\r\n")
-    first = head.split(b"\r\n", 1)[0]
-    if b" 101 " not in first:
-        raise ConnectionError(f"upgrade refused: {first[:80]!r}")
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            d = raw.recv(4096)
+            if not d:
+                raise ConnectionError("handshake closed")
+            buf += d
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        first = head.split(b"\r\n", 1)[0]
+        if b" 101 " not in first:
+            raise ConnectionError(f"upgrade refused: {first[:80]!r}")
 
-    f = raw.makefile("rwb", buffering=0)
-    if rest:
-        f = _PreloadedFile(rest, f)
-    reader = FrameReader(f)
+        f = raw.makefile("rwb", buffering=0)
+        if rest:
+            f = _PreloadedFile(rest, f)
+        reader = FrameReader(f, masked=False)
 
-    ws_send(f, json.dumps({"host": host, "port": port}).encode(), OP_TEXT, mask=True)
-    op, payload = reader.read_frame()
-    if op != OP_TEXT:
-        raise ConnectionError(f"expected text reply, got op={op}")
-    resp = json.loads(payload.decode())
-    if not resp.get("ok"):
-        raise ConnectionError(f"relay refused: {resp.get('err')}")
-    return WsSock(raw, f, reader)
+        ws_send(f, json.dumps({"host": host, "port": port}).encode(), OP_TEXT, mask=True)
+        op, payload = reader.read_frame()
+        if op != OP_TEXT:
+            raise ConnectionError(f"expected text reply, got op={op}")
+        resp = json.loads(payload.decode())
+        if not resp.get("ok"):
+            raise ConnectionError(f"relay refused: {resp.get('err')}")
+        return WsSock(raw, f, reader)
+    except Exception:
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+        try:
+            raw.close()
+        except Exception:
+            pass
+        raise
 
 
 def _open_ws(url: str, timeout: float = 20.0):
@@ -996,34 +1041,47 @@ def _open_ws(url: str, timeout: float = 20.0):
     path = _tunnel_auth_path(u.path or "/", u.query)
 
     raw = socket.create_connection((thost, tport), timeout=timeout)
-    if tls:
-        ctx = ssl.create_default_context()
-        raw = ctx.wrap_socket(raw, server_hostname=thost)
-    raw.settimeout(timeout)
+    f = None
+    try:
+        if tls:
+            ctx = ssl.create_default_context()
+            raw = ctx.wrap_socket(raw, server_hostname=thost)
+        raw.settimeout(timeout)
 
-    key = base64.b64encode(os.urandom(16)).decode()
-    raw.sendall(
-        f"GET {path} HTTP/1.1\r\nHost: {thost}\r\n"
-        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-        f"User-Agent: skynet-wsrelay/2\r\n\r\n".encode()
-    )
+        key = base64.b64encode(os.urandom(16)).decode()
+        raw.sendall(
+            f"GET {path} HTTP/1.1\r\nHost: {thost}\r\n"
+            f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            f"User-Agent: skynet-wsrelay/2\r\n\r\n".encode()
+        )
 
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        d = raw.recv(4096)
-        if not d:
-            raise ConnectionError("handshake closed")
-        buf += d
-    head, _, rest = buf.partition(b"\r\n\r\n")
-    first = head.split(b"\r\n", 1)[0]
-    if b" 101 " not in first:
-        raise ConnectionError(f"upgrade refused: {first[:80]!r}")
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            d = raw.recv(4096)
+            if not d:
+                raise ConnectionError("handshake closed")
+            buf += d
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        first = head.split(b"\r\n", 1)[0]
+        if b" 101 " not in first:
+            raise ConnectionError(f"upgrade refused: {first[:80]!r}")
 
-    f = raw.makefile("rwb", buffering=0)
-    if rest:
-        f = _PreloadedFile(rest, f)
-    return raw, f, FrameReader(f)
+        f = raw.makefile("rwb", buffering=0)
+        if rest:
+            f = _PreloadedFile(rest, f)
+        return raw, f, FrameReader(f, masked=False)
+    except Exception:
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+        try:
+            raw.close()
+        except Exception:
+            pass
+        raise
 
 
 class PairedSock:
@@ -1042,7 +1100,7 @@ class PairedSock:
         self.f = f
         self.reader = reader
         self.room = room
-        self.q = queue.Queue()
+        self.q = queue.Queue(maxsize=256)
         self.closed = False
         self.err = ""
         self._stop = threading.Event()
@@ -1072,7 +1130,11 @@ class PairedSock:
             self.err = f"{type(e).__name__}: {e}"
         finally:
             self.closed = True
-            self.q.put(None)      # 唤醒还在 recv 里的调用方
+            self._stop.set()
+            try:
+                self.q.put_nowait(None)   # 唤醒还在 recv 里的调用方
+            except queue.Full:
+                pass
 
     def _raw_send(self, data, opcode=OP_BIN):
         if self.closed:
@@ -1099,6 +1161,8 @@ class PairedSock:
         if self._pending:
             out, self._pending = self._pending[:n], self._pending[n:]
             return out
+        if self.closed and self.q.empty():
+            return b""
         item = self.q.get()
         if item is None:
             return b""
@@ -1117,48 +1181,68 @@ class PairedSock:
                 pass
         self._stop.set()
         try:
+            self.q.put_nowait(None)   # 唤醒还在 recv 里的调用方
+        except queue.Full:
+            pass
+        try:
             self.sock.close()
         except Exception:
             pass
 
 
-def connect_pair(url: str, room: str, secret: str, timeout: float = 30.0) -> PairedSock:
+def connect_pair(url: str, room: str, secret: str, timeout: float = 95.0) -> PairedSock:
     """连中继的 /pair，等对端到齐，返回可双向读写的端点。
 
-    会阻塞到配对成功（或超时）。`timeout` 默认与服务端 PAIR_WAIT 对齐：
-    短了对端还没连上来就放弃，长了要白占一条 PaaS 连接。
+    会阻塞到配对成功（或超时）。`timeout` 默认比服务端 PAIR_WAIT 多 5s：
+    短了对端还没连上来就自己先超时，长了要白占一条 PaaS 连接。
     """
     raw, f, reader = _open_ws(url, timeout=timeout)
-    ws_send(f, json.dumps({"room": room, "token": pair_token(room, secret)}).encode(),
-            OP_TEXT, mask=True)
+    try:
+        ws_send(f, json.dumps({"room": room, "token": pair_token(room, secret)}).encode(),
+                OP_TEXT, mask=True)
 
-    op, payload = reader.read_frame()
-    if op != OP_TEXT:
-        raise ConnectionError(f"expected text reply, got op={op}")
-    resp = json.loads(payload.decode())
-    if not resp.get("ok"):
-        raise ConnectionError(f"pair refused: {resp.get('err')}")
+        op, payload = reader.read_frame()
+        if op != OP_TEXT:
+            raise ConnectionError(f"expected text reply, got op={op}")
+        resp = json.loads(payload.decode())
+        if not resp.get("ok"):
+            raise ConnectionError(f"pair refused: {resp.get('err')}")
 
-    if resp.get("waiting"):
-        deadline = time.time() + timeout
-        paired = False
-        while time.time() < deadline:
-            op, payload = reader.read_frame()
-            if op == OP_PING:
-                ws_send(f, payload, OP_PONG, mask=True)
-                continue
-            if op != OP_TEXT:
-                continue
-            r2 = json.loads(payload.decode())
-            if r2.get("paired"):
-                paired = True
-                break
-            if not r2.get("ok"):
-                raise ConnectionError(f"pair lost: {r2.get('err')}")
-        if not paired:
-            raise ConnectionError("pair timeout: 对端在等待窗口内没有连上来")
+        if resp.get("waiting"):
+            deadline = time.time() + timeout
+            paired = False
+            while time.time() < deadline:
+                raw.settimeout(max(0.1, deadline - time.time()))
+                try:
+                    op, payload = reader.read_frame()
+                except socket.timeout:
+                    break
+                if op == OP_PING:
+                    ws_send(f, payload, OP_PONG, mask=True)
+                    continue
+                if op != OP_TEXT:
+                    continue
+                r2 = json.loads(payload.decode())
+                if r2.get("paired"):
+                    paired = True
+                    break
+                if not r2.get("ok"):
+                    raise ConnectionError(f"pair lost: {r2.get('err')}")
+            if not paired:
+                raise ConnectionError("pair timeout: 对端在等待窗口内没有连上来")
 
-    return PairedSock(raw, f, reader, room=room)
+        raw.settimeout(timeout)   # 等待窗口的剩余超时不能带进长连接
+        return PairedSock(raw, f, reader, room=room)
+    except Exception:
+        try:
+            f.close()
+        except Exception:
+            pass
+        try:
+            raw.close()
+        except Exception:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------- 地址簿客户端
