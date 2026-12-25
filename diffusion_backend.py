@@ -310,8 +310,12 @@ class LiteRTNpuBackend(DiffusionBackend):
                      seed=seed, model=model, image=image, denoise=denoise,
                      on_progress=on_progress)
             if isinstance(res, (str, bytes)):
-                return _envelope(self.name, t0, path=res if isinstance(res, str) else "",
-                                 data=res if isinstance(res, bytes) else None)
+                if isinstance(res, str):
+                    if not os.path.isfile(res):
+                        return _envelope(self.name, t0, ok=False,
+                                         err=f"runner 返回了非文件路径的字符串：{res[:120]!r}")
+                    return _envelope(self.name, t0, path=res)
+                return _envelope(self.name, t0, data=res)
             if isinstance(res, dict):
                 name = res.get("backend") or self.name
                 return _envelope(name, t0, ok=bool(res.get("ok", True)),
@@ -359,8 +363,12 @@ class MnnCpuBackend(DiffusionBackend):
                      seed=seed, model=model, image=image, denoise=denoise,
                      on_progress=on_progress)
             if isinstance(res, (str, bytes)):
-                return _envelope(self.name, t0, path=res if isinstance(res, str) else "",
-                                 data=res if isinstance(res, bytes) else None)
+                if isinstance(res, str):
+                    if not os.path.isfile(res):
+                        return _envelope(self.name, t0, ok=False,
+                                         err=f"runner 返回了非文件路径的字符串：{res[:120]!r}")
+                    return _envelope(self.name, t0, path=res)
+                return _envelope(self.name, t0, data=res)
             if isinstance(res, dict):
                 return _envelope(res.get("backend") or self.name, t0,
                                  ok=bool(res.get("ok", True)),
@@ -390,6 +398,7 @@ class CapabilityProbe:
         self.cache_path = cache_path or os.environ.get("FLEET_CAPABILITY_CACHE") or os.path.join(
             os.path.expanduser("~"), ".fleet", "capability.json")
         self.ttl = ttl
+        self.selected_backend = None   # 第三层 smoke 晋级的实例（含 runner）
 
     def _sh(self, *args, **kw):
         try:
@@ -416,6 +425,21 @@ class CapabilityProbe:
         root = os.environ.get("FLEET_ENGINE_ROOT") or DEFAULT_ROOT
         lib_dirs = (root.rstrip("/") + "/runtime_libs", "/vendor/lib64",
                     "/data/local/tmp/litert")
+        # QNN 库实际装在 App 的 arm64 库目录；惰性导入，保持本文件单文件 stdlib 直跑可用
+        try:
+            from fleet import engine as _eng
+        except Exception:
+            try:
+                import engine as _eng
+            except Exception:
+                _eng = None
+        if _eng is not None:
+            try:
+                app_lib = _eng.native_lib_dir()
+            except Exception:
+                app_lib = ""
+            if app_lib:
+                lib_dirs = (app_lib,) + lib_dirs
         listings = [self._ls(d) for d in lib_dirs]
         blob = "\n".join(listings)
         qnn_htp = any("libQnnHtp" in ln for ln in blob.splitlines())
@@ -471,7 +495,7 @@ class CapabilityProbe:
         err = res.get("err") or ""
         # 直驱引擎对 256 没有 patch，允许退回 512 只跑 2 步（仍是 smoke 成本）
         if not res.get("ok") and size == SMOKE_SIZE and (
-                "没有对应 patch" in err or "no patch" in err.lower()):
+                "的 patch" in err or "没有对应 patch" in err or "no patch" in err.lower()):
             sm_size = "512x512"
             res = backend.generate("a red apple, sharp edges", neg="", size=sm_size,
                                    steps=steps, cfg=7.0, seed=42)
@@ -518,22 +542,34 @@ class CapabilityProbe:
         """跑完三层探测并缓存；FLEET_SD_BACKEND 直接覆盖结果。"""
         override = normalize_name(os.environ.get("FLEET_SD_BACKEND"))
         if override:
+            self.selected_backend = None
             return {"ok": True, "selected": override, "source": "env",
                     "vendor": "", "props": {}, "runtimes": {},
                     "smoke": None, "reason": "", "ts": int(time.time())}
         cached = None if force else self._load_cache()
         if (cached and isinstance(cached, dict)
                 and time.time() - float(cached.get("ts") or 0) < self.ttl):
+            sel = cached.get("selected") or ""
+            if sel and (self.selected_backend is None
+                        or getattr(self.selected_backend, "name", "") != sel):
+                for n, b in self._candidates(
+                        vendor_from_props(cached.get("props") or {}),
+                        cached.get("runtimes") or {}):
+                    if n == sel:
+                        self.selected_backend = b
+                        break
             return dict(cached, source="cache")
         props = self.read_props()
         vendor = vendor_from_props(props)
         rt = self.runtimes(props)
         candidates = self._candidates(vendor, rt)
+        self.selected_backend = None
         smoke, fails, selected = None, [], ""
         for name, b in candidates:
             sm = self.smoke(b)
             if sm.get("ok"):
                 smoke, selected = dict(sm, backend=name), name
+                self.selected_backend = b
                 break
             fails.append("%s: %s" % (name, sm.get("reason") or "未知"))
         info = {
@@ -543,7 +579,8 @@ class CapabilityProbe:
             "reason": "" if selected else "三层探测未晋级后端（" + "; ".join(fails) + "）",
             "ts": int(time.time()), "source": "probe",
         }
-        self._save_cache(info)
+        if selected:
+            self._save_cache(info)
         return info
 
 
@@ -588,7 +625,11 @@ def backend_for(device=None, probe=None, runners=None, force=False, **kw):
     name = info.get("selected") or ""
     if not name:
         raise RuntimeError("扩散后端探测失败：%s" % (info.get("reason") or "无可用运行时"))
-    return _named_backend(name, device=p.device, runners=runners)
+    kind = {"localdream_direct": LocalDreamDirectBackend,
+            "litert_npu": LiteRTNpuBackend, "mnn_cpu": MnnCpuBackend}.get(name)
+    if kind and isinstance(getattr(p, "selected_backend", None), kind):
+        return p.selected_backend
+    return _named_backend(name, device=p.device, runners=p.runners or runners)
 
 
 def _selftest():

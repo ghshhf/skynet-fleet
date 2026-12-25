@@ -364,10 +364,11 @@ def _ld_ensure_model(opener, host, ctl, model, width, height, wait_s=300):
     if serving and not same_size:
         model = model or serving
     if not model or (serving == model and same_size):
-        if status.get("state") == "error":
+        state = status.get("state") or ""
+        if state != "running":
             raise RuntimeError(
-                f"手机后端处于错误态：{status.get('message') or '未知'}"
-                f"（模型 {status.get('error_model_id') or '?'}）")
+                f"手机后端未就绪（state={state or '?'}，{status.get('message') or '未知'}）"
+                f"（模型 {status.get('error_model_id') or serving or '?'}）")
         return serving or ""
 
     # /select 是异步的：它只是把加载请求交给 BackendService，进程重启并加载
@@ -484,6 +485,29 @@ def _ld_stream_generate(opener, url, payload, timeout, on_progress=None):
     raise RuntimeError("手机 SSE 流结束了但没有收到 complete 事件（出图被中断或客户端超时）")
 
 
+def _ld_handshake():
+    """解析端点并校验 App 控制口（直驱模式跳过）。返回 (host, ctl, gen, opener, direct)。"""
+    host, ctl, gen = _ld_endpoints()
+    opener = _ld_opener()
+    try:
+        from fleet import engine as _eng
+        direct = _eng.enabled()
+    except Exception:
+        direct = False
+    if not direct:
+        # 走 App 模式才需要 App 的控制口；直驱模式下手机侧没有 8808
+        try:
+            info = _ld_json(opener, f"http://{host}:{ctl}/info", 10)
+        except Exception as e:
+            raise RuntimeError(
+                f"连不上手机控制口 {host}:{ctl}（{type(e).__name__}: {e}）——"
+                "多半是 host mode 没开，或手机不在同一网段")
+        if info.get("app") != "localdream":
+            raise RuntimeError(
+                f"{host}:{ctl} 不是 local-dream 的控制口（/info 返回 app={info.get('app')!r}）")
+    return host, ctl, gen, opener, direct
+
+
 def localdream_backend(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.0,
                        model=None, out_dir=None, timeout=900, image=None, denoise=None,
                        on_progress=None):
@@ -497,25 +521,7 @@ def localdream_backend(prompt, neg="", size="512x512", steps=20, seed=-1, cfg=7.
     """
     import base64 as _b
     import time as _t
-    host, ctl, gen = _ld_endpoints()
-    opener = _ld_opener()
-    try:
-        from fleet import engine as _eng
-        direct = _eng.enabled()
-    except Exception:
-        direct = False
-
-    if not direct:
-        # 走 App 模式才需要 App 的控制口；直驱模式下手机侧没有 8808
-        try:
-            info = _ld_json(opener, f"http://{host}:{ctl}/info", 10)
-        except Exception as e:
-            raise RuntimeError(
-                f"连不上手机控制口 {host}:{ctl}（{type(e).__name__}: {e}）——"
-                "多半是 host mode 没开，或手机不在同一网段")
-        if info.get("app") != "localdream":
-            raise RuntimeError(
-                f"{host}:{ctl} 不是 local-dream 的控制口（/info 返回 app={info.get('app')!r}）")
+    host, ctl, gen, opener, direct = _ld_handshake()
 
     w, h = 512, 512
     if size and "x" in str(size).lower():
@@ -815,7 +821,7 @@ def _selftest():
         print("\n[" + t + "]")
 
     # 假手机侧的可变状态
-    st = {"serving": None, "state": "idle", "mode": "ok", "payload": None,
+    st = {"serving": None, "state": "running", "mode": "ok", "payload": None,
           "selects": 0, "width": None, "height": None,
           "known": {"sd15-npu"}, "models_calls": 0, "up": None,
           "upscalers": [{"id": "upscaler_realistic",
@@ -1004,6 +1010,11 @@ def _selftest():
         before = st["selects"]
         r = run("x", model="sd15-npu")
         check(st["selects"] == before, "同模型第二次不再 /select（不重启进程）")
+        st["state"] = "idle"
+        r = run("x", model="sd15-npu")
+        check(r["ok"] is False and "未就绪" in r["err"],
+              "state=idle 即使 serving 命中也不当就绪")
+        st["state"] = "running"
 
         # ---- 5b. 后推的模型：404 时先 /models 重扫再试（自动化场景没人手点 App）
         section("后推模型的可见性")

@@ -42,18 +42,8 @@ except Exception:
 
 
 def _parse_wh(size):
-    s = str(size or "512x512").lower().replace("×", "x")
-    if "x" not in s:
-        raise RuntimeError(f"size 要写成 WxH（如 512x512），收到 {size!r}")
-    try:
-        w, h = (int(v) for v in s.split("x", 1))
-    except ValueError:
-        raise RuntimeError(f"size 解析失败：{size!r}")
-    if (w, h) not in FRAME_SIZES:
-        allowed = "、".join("%dx%d" % p for p in sorted(FRAME_SIZES))
-        raise RuntimeError(
-            f"手机帧链不支持 {w}x{h}（没有对应 patch，会出噪声）。可选：{allowed}")
-    return w, h
+    from diffusion_backend import parse_size
+    return parse_size(size)
 
 
 def _need_pil():
@@ -89,14 +79,6 @@ def _sharpen_to(im, target, cap=180):
     if percent <= 0:
         return im
     return im.filter(ImageFilter.UnsharpMask(radius=1.4, percent=percent, threshold=3))
-
-
-def _blend(ref, cur, alpha):
-    import numpy as np
-    from PIL import Image
-    a = np.asarray(ref, dtype=np.float32)
-    b = np.asarray(cur, dtype=np.float32)
-    return Image.fromarray(np.clip(a * alpha + b * (1 - alpha), 0, 255).astype("uint8"))
 
 
 def _ffmpeg():
@@ -195,24 +177,7 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
 
     _need_pil()
     if backend is None:
-        host, ctl, gen = ig._ld_endpoints()
-        opener = ig._ld_opener()
-        try:
-            from fleet import engine as _eng
-            direct = _eng.enabled()
-        except Exception:
-            direct = False
-        if not direct:
-            # 直驱模式下手机侧没有 8808 控制口，跳过 App 握手这一步
-            try:
-                info = ig._ld_json(opener, f"http://{host}:{ctl}/info", 10)
-            except Exception as e:
-                raise RuntimeError(
-                    f"连不上手机控制口 {host}:{ctl}（{type(e).__name__}: {e}）——"
-                    "多半是 host mode 没开，或手机不在同一网段")
-            if info.get("app") != "localdream":
-                raise RuntimeError(
-                    f"{host}:{ctl} 不是 local-dream 的控制口（app={info.get('app')!r}）")
+        host, ctl, gen, opener, _direct = ig._ld_handshake()
 
     w, h = _parse_wh(size)
     try:
@@ -281,7 +246,7 @@ def localdream_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, mode
                 if pt <= 0:
                     continue
                 if abs(t - pt) <= half:
-                    return min(0.62, dn * 1.9)
+                    return max(dn, min(0.62, dn * 1.9))
         return dn
 
     neg = ("lowres, bad anatomy, worst face, extra fingers, missing fingers, "
@@ -455,7 +420,8 @@ def pc_video_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, model=
         if model:
             cmd += ["--model", model]
         try:
-            proc = _sp.run(cmd, capture_output=True, text=True, timeout=timeout)
+            proc = _sp.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
         except Exception as e:
             raise RuntimeError(f"视频 CLI 执行失败：{type(e).__name__}: {e}")
         if proc.returncode != 0 or not _os.path.isfile(out_path):
@@ -467,10 +433,11 @@ def pc_video_backend(prompt, duration=3, fps=24, size="512x512", seed=-1, model=
         raise RuntimeError("视频后端未配置：设 FLEET_VIDEO_CLI 或安装 ffmpeg（FLEET_FFMPEG）")
     safe_prompt = "".join(ch for ch in prompt[:40] if ch not in (chr(92), chr(39), chr(58)))
     cmd = [ff, "-y", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r={fps}:d={duration}",
-           "-vf", f"drawtext=text='{safe_prompt}':fontcolor=white:fontsize=24:x=(w-text_w)/2:y=(h-text_h)/2",
+           "-vf", f"drawtext=text='{safe_prompt}':fontcolor=white:fontsize=24:x=(w-text_w)/2:y=(h-text_h)/2:expansion=none",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", out_path]
     try:
-        proc = _sp.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = _sp.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout)
     except Exception as e:
         raise RuntimeError(f"ffmpeg 执行失败：{type(e).__name__}: {e}")
     if proc.returncode != 0 or not _os.path.isfile(out_path):
@@ -495,25 +462,24 @@ def _default_backend(prompt, duration, fps, size, seed, model, **kw):
             path, _frames = localdream_backend(
                 prompt, duration, fps, size, seed, model, **kw)
             return path
-        if want_name == "localdream_direct" and _localdream_ready():
-            path, _frames = localdream_backend(
-                prompt, duration, fps, size, seed, model, **kw)
-            return path
-        # 点名 litert_npu / mnn_cpu（或 auto 无直驱）→ 三层探测自动选路
-        if want_name != "localdream_direct":
-            old = os.environ.get("FLEET_SD_BACKEND")
-            if want_name:
-                os.environ["FLEET_SD_BACKEND"] = want_name
-            try:
-                db = backend_for()
-            finally:
-                if old is None:
-                    os.environ.pop("FLEET_SD_BACKEND", None)
-                else:
-                    os.environ["FLEET_SD_BACKEND"] = old
-            path, _frames = localdream_backend(
-                prompt, duration, fps, size, seed, model, backend=db, **kw)
-            return path
+        if want_name == "localdream_direct":
+            if _localdream_ready():
+                path, _frames = localdream_backend(
+                    prompt, duration, fps, size, seed, model, **kw)
+                return path
+            raise RuntimeError(
+                "FLEET_VIDEO_BACKEND=localdream_direct 但直驱未就绪："
+                "设 FLEET_LOCAL_DREAM_ENGINE=<手机IP>:8082 或 FLEET_LOCAL_DREAM=<手机IP>；"
+                "不静默降级为占位片")
+        # 点名 litert_npu / mnn_cpu（或 auto 无直驱）→ 三层探测自动选路，不串写环境变量
+        db = backend_for(force=bool(want_name))
+        if want_name and db.name != want_name:
+            raise RuntimeError(
+                f"点名的 {want_name} 未通过三层探测（实际选中 {db.name}）；"
+                "不静默换后端或出占位片")
+        path, _frames = localdream_backend(
+            prompt, duration, fps, size, seed, model, backend=db, **kw)
+        return path
     # 手机 NPU 帧链是真画面，占位片是黑底打字，先给真画面。
     if _localdream_ready():
         path, _frames = localdream_backend(
@@ -573,9 +539,9 @@ def run(prompt, duration=3, fps=24, size="512x512", seed=-1, model=None,
         return {"ok": False, "path": "", "err": "prompt 不能为空"}
     try:
         try:
-            duration = int(duration)
+            duration = float(duration)
         except (TypeError, ValueError):
-            duration = 3
+            duration = 3.0
         try:
             fps = int(fps)
         except (TypeError, ValueError):
@@ -1082,14 +1048,41 @@ def _selftest():
             check(r["ok"] is True and os.path.isfile(r["path"]),
                   "run(backend=DiffusionBackend) 自动适配")
             os.environ["FLEET_VIDEO_BACKEND"] = "litert_npu"
-            old_named = db._named_backend
-            db._named_backend = lambda name, **kw: _FakeDB()
+            def fake_sh(*args, **kw):
+                if len(args) >= 3 and args[1] == "getprop":
+                    return 0, {"ro.board.platform": "mt6991",
+                               "ro.chipname": "MT6991"}.get(args[2], "") + "\n", ""
+                if "pm" in args and "packages" in args:
+                    return 0, "package:ai-edge-litert-sdk-mediatek\n", ""
+                if "ls" in args:
+                    return 0, "liblitert_runtime.so\n", ""
+                if "which" in args:
+                    return 1, "", ""
+                return 0, "", ""
+            def fake_runner(*a, **kw):
+                return {"ok": True, "bytes": _b.b64decode(frame_png(0)),
+                        "backend": "litert_npu"}
+            real_probe = db.CapabilityProbe
+            class _ProbeWithRunner(real_probe):
+                def __init__(self, *a, **kw):
+                    kw.setdefault("adb_sh", fake_sh)
+                    if not kw.get("runners"):
+                        kw["runners"] = {"litert_npu": fake_runner}
+                    kw.setdefault("cache_path", os.path.join(tmp, "vg_video_cap.json"))
+                    super().__init__(*a, **kw)
+            db.CapabilityProbe = _ProbeWithRunner
             try:
                 r2 = run("a rainy street", duration=1, fps=4, steps=4)
                 check(r2["ok"] is True and os.path.isfile(r2["path"]),
-                      "FLEET_VIDEO_BACKEND=litert_npu 走本地后端（不再报远端桥未落地）")
+                      "FLEET_VIDEO_BACKEND=litert_npu 走真三层探测并出片（%s）"
+                      % (r2["err"] or "ok"))
+                sel = db.backend_for(force=True)
+                check(isinstance(sel, db.LiteRTNpuBackend)
+                      and getattr(sel, "runner", None) is not None
+                      and sel.generate("x")["ok"],
+                      "探测晋级后端保留 runner 且 generate ok=True")
             finally:
-                db._named_backend = old_named
+                db.CapabilityProbe = real_probe
         _selftest_diffusion(tmp, frame_png, check, section)
     finally:
         for k, v in saved.items():
