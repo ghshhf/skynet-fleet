@@ -108,8 +108,8 @@ class DownloadEngine:
                     if self.progress_cb:
                         self.progress_cb(self._done, self._total)
 
-    def _simple(self, url, dest, resume):
-        req = urllib.request.Request(url)
+    def _simple(self, url, dest, resume, headers=None):
+        req = urllib.request.Request(url, headers=dict(headers or {}))
         t0 = time.time()
         with self._opener.open(req, timeout=self.timeout) as r, open(dest, 'wb') as f:
             while True:
@@ -121,16 +121,21 @@ class DownloadEngine:
                 f.write(b)
         return {'ok': True, 'size': os.path.getsize(dest), 'seconds': round(time.time() - t0, 2)}
 
-    def download(self, urls, dest, resume=True, multi_source=False):
+    def download(self, urls, dest, resume=True, multi_source=False, headers=None):
         if not urls:
             return {'ok': False, 'err': '空 url 列表'}
         primary = urls[0]
+        hdr = dict(headers) if headers else None
+        if hdr is not None and not any(k.lower() == 'user-agent' for k in hdr):
+            hdr['User-Agent'] = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                                 'AppleWebKit/537.36 (KHTML, like Gecko) '
+                                 'Chrome/126.0.0.0 Safari/537.36')
         os.makedirs(os.path.dirname(os.path.abspath(dest)) or '.', exist_ok=True)
-        total, err = self._size_of(primary)
+        total, err = self._size_of(primary, headers=hdr)
         if total is None:
             # 未知大小：退化为单线程整下
             try:
-                return self._simple(primary, dest, resume)
+                return self._simple(primary, dest, resume, headers=hdr)
             except Exception as e:
                 return {'ok': False, 'err': str(e)}
         existing = os.path.getsize(dest) if (resume and os.path.exists(dest)) else 0
@@ -160,7 +165,7 @@ class DownloadEngine:
             futs = {}
             for i, (s, e) in enumerate(slices):
                 src = srcs[i % len(srcs)]
-                futs[ex.submit(self._fetch_slice, src, s, e, dest, None)] = (s, e)
+                futs[ex.submit(self._fetch_slice, src, s, e, dest, hdr)] = (s, e)
             for fut in concurrent.futures.as_completed(futs):
                 try:
                     fut.result()

@@ -8,7 +8,7 @@
 设计原则（对齐 OSINT / 下载「提取万物融入己身」）：
 - 解析层零依赖（urllib + 标准库），签名算法全用纯 Python 重写进源码
 - 平台识别（口令/短链→URL）+ 抖音解析（签名请求→无水印直链）+ 对接下载引擎
-- 抖音需登录态 Cookie（提供 uifid 等）拿满血无水印；无 Cookie 走降级（可能因风控失败）
+- 抖音解析 amemv 快路径优先，失效自动回退网页端 frontierSign 详情与分享页（可选 cookie 增强）
 - 多平台端点登记（douyin 完整样本，tiktok/bilibili 待深化），待逐一读源码内化，不编造 API
 - AI 读本文件即可知道如何调用（capabilities 经 catalog 暴露）
 
@@ -454,9 +454,9 @@ def follow_redirect(short_url, timeout=15, ua=None):
 class DouyinResolver:
     """抖音免登录解析（吸收 jiuhunwl/short_videos + zouzanyan/douyin_crawl）。
 
-    主路径：api.amemv.com/aweme/v1/aweme/detail/ —— 免 Cookie、免签名
-    （a_bogus / x_bogus / websign 一律不需要），仅带 aweme_id + aid + device_platform + version
-    即可拿 aweme_detail JSON。兜底：分享页 iesdouyin.com/share/video/{id}/ 抠 window._ROUTER_DATA。
+    链路：amemv 快路径优先（免 Cookie 免签名，部分作品被 core_dep 过滤）→ 失效自动回退
+    网页端 frontierSign 签 X-Bogus 的 aweme/detail（复用 shorts_dy 共享无头会话）
+    → 末位分享页 iesdouyin.com/share/video/{id}/ 抠 window._ROUTER_DATA 兜底。
 
     签名器（XBogus / ABogus / WebSign）保留给 TikTok / 强制签名场景复用，抖音主路径不调用。
     """
@@ -595,16 +595,31 @@ class DouyinResolver:
     def extract_meta(data):
         aweme = (data.get("aweme_detail") or {}) if isinstance(data, dict) else {}
         author = aweme.get("author") or {}
-        cover = (aweme.get("video") or {}).get("cover") or {}
-        cl = cover.get("url_list") or []
+        video = aweme.get("video") or {}
+        cover = video.get("cover") or {}
+        ocover = video.get("origin_cover") or {}
+        dcover = video.get("dynamic_cover") or {}
+        cl = cover.get("url_list") or ocover.get("url_list") or dcover.get("url_list") or []
+        try:
+            duration = round(float(video.get("duration") or 0) / 1000.0, 3)
+        except (TypeError, ValueError):
+            duration = 0.0
+        try:
+            likes = int((aweme.get("statistics") or {}).get("digg_count") or 0)
+        except (TypeError, ValueError):
+            likes = 0
+        aid = aweme.get("aweme_id")
         return {
-            "aweme_id": aweme.get("aweme_id"),
+            "aweme_id": aid,
             "desc": aweme.get("desc"),
             "create_time": aweme.get("create_time"),
             "author_nickname": author.get("nickname"),
-            "author_sec_uid": author.get("sec_uid"),
+            "author_sec_uid": author.get("sec_uid") or author.get("secUid"),
             "cover_url": cl[0] if cl else None,
             "content_type": "image" if aweme.get("aweme_type") in (2, 68) or aweme.get("images") else "video",
+            "duration": duration,
+            "likes": likes,
+            "share_url": "https://www.douyin.com/video/%s" % aid if aid else None,
         }
 
     # ---- 免登录详情接口 URL（锁死：无 a_bogus / 无 x_bogus / 无 cookie）----
@@ -612,12 +627,81 @@ class DouyinResolver:
         params = dict(self.DETAIL_PARAMS, aweme_id=vid)
         return self.DETAIL_ENDPOINT + "?" + urllib.parse.urlencode(params)
 
+    WEB_DETAIL_JS = r"""
+(async function(spec) {
+    try {
+        if (!window.byted_acrawler || !window.byted_acrawler.frontierSign) {
+            return JSON.stringify({code: -10, err: 'byted_acrawler not ready'});
+        }
+        var params = [
+            'aweme_id=' + encodeURIComponent(spec.vid),
+            'device_platform=webapp', 'aid=6383', 'channel=channel_pc_web',
+            'pc_client_type=1', 'version_code=190500', 'version_name=19.5.0'
+        ];
+        var base = 'https://www.douyin.com/aweme/v1/web/aweme/detail/?' + params.join('&');
+        var sig = window.byted_acrawler.frontierSign({url: base});
+        if (!sig || !sig['X-Bogus']) return JSON.stringify({code: -1, err: 'no X-Bogus'});
+        var url = base + '&X-Bogus=' + encodeURIComponent(sig['X-Bogus']);
+        var r = await fetch(url, {credentials: 'include', headers: {'Accept': 'application/json'}});
+        var txt = await r.text();
+        if (!txt || txt.charAt(0) !== '{') {
+            return JSON.stringify({code: -2, err: 'non-json status=' + r.status});
+        }
+        var j = JSON.parse(txt);
+        if (j && j.status_code === 0 && j.aweme_detail) {
+            return JSON.stringify({code: 0, detail: j.aweme_detail});
+        }
+        return JSON.stringify({code: (j && j.status_code) || -3, err: 'status_code=' + (j && j.status_code)});
+    } catch (e) {
+        return JSON.stringify({code: -4, err: String(e)});
+    }
+})(__SPEC__)
+"""
+
+    def _fetch_web_detail(self, vid):
+        """网页端签名详情回退：frontierSign 签 X-Bogus + 页面同源 fetch(credentials:include)。
+
+        会话策略：复用 fleet.shorts_dy 的全局共享无头会话（同一浏览器同时服务推荐流与详情回退），
+        不另拉常驻浏览器；shorts_dy 内部有锁串行、异常自愈、atexit 与 Windows Job Object 兜底回收。
+        """
+        session = None
+        try:
+            from fleet import shorts_dy
+        except Exception:
+            from .. import shorts_dy
+        expr = self.WEB_DETAIL_JS.replace("__SPEC__", json.dumps({"vid": str(vid)}))
+        try:
+            with shorts_dy._LOCK:
+                session = shorts_dy._get_session_locked()
+                raw = session.cdp.eval_js(expr, timeout=25)
+        except Exception:
+            if session is not None:
+                try:
+                    if not session.alive():
+                        shorts_dy._close_session_locked()
+                except Exception:
+                    pass
+            return None
+        if not isinstance(raw, str):
+            return None
+        try:
+            j = json.loads(raw)
+        except Exception:
+            return None
+        detail = j.get("detail") if isinstance(j, dict) else None
+        if isinstance(detail, dict) and detail:
+            return {"aweme_detail": detail}
+        return None
+
     def _fetch_detail(self, vid):
-        """主路径：免 Cookie 详情接口，直接拿 aweme_detail JSON。"""
-        req = urllib.request.Request(self._detail_url(vid), headers={
+        """快路径：免 Cookie 详情接口，直接拿 aweme_detail JSON。"""
+        hdrs = {
             "User-Agent": self.ua,
             "Accept": "application/json, text/plain, */*",
-        })
+        }
+        if self.cookie:
+            hdrs["Cookie"] = self.cookie
+        req = urllib.request.Request(self._detail_url(vid), headers=hdrs)
         try:
             d = net.urlopen(req, timeout=15).read().decode("utf-8", "replace")
             j = json.loads(d)
@@ -721,25 +805,61 @@ class DouyinResolver:
         return None
 
     def resolve(self, share_url, retries=2):
-        """解析：免登录详情接口优先（带重试），分享页末位兜底。全程不需要 cookie / 签名。"""
+        """解析：amemv 快路径 → 网页端 frontierSign 详情回退 → 分享页兜底。
+
+        仅当提取到非空视频直链才返回 ok=True；纯图文或拿不到直链返回 ok=False + 原因（附 meta）。
+        """
         vid = self.get_video_id(share_url)
         if not vid:
             return {"ok": False, "err": "无法提取视频 ID（口令/短链/链接均失败）"}
         data = None
-        for _ in range(max(1, retries)):
-            data = self._fetch_detail(vid)
-            if data:
-                break
-        if not data:
-            data = self._fetch_share_page(vid)
-        if not data or not data.get("aweme_detail"):
-            return {"ok": False, "login_required": False,
-                    "err": "免登录解析失败（接口限流或作品已删除/私密）", "video_id": vid}
+        via = None
+        seen_detail = None   # 兜底诊断用：拿到过详情但没直链（如纯图文）
+        seen_via = None
+        for _ in range(max(1, int(retries or 1))):
+            cand = self._fetch_detail(vid)
+            if cand and cand.get("aweme_detail"):
+                if seen_detail is None:
+                    seen_detail, seen_via = cand, "amemv"
+                if self.extract_qualities(cand):
+                    data, via = cand, "amemv"
+                    break
+        if data is None:
+            cand = self._fetch_web_detail(vid)
+            if cand and cand.get("aweme_detail"):
+                if seen_detail is None:
+                    seen_detail, seen_via = cand, "web_detail"
+                if self.extract_qualities(cand):
+                    data, via = cand, "web_detail"
+        if data is None:
+            cand = self._fetch_share_page(vid)
+            if cand and cand.get("aweme_detail"):
+                if seen_detail is None:
+                    seen_detail, seen_via = cand, "share_page"
+                if self.extract_qualities(cand):
+                    data, via = cand, "share_page"
+        if data is None:
+            if seen_detail is not None:
+                sm = self.extract_meta(seen_detail)
+                serr = ("作品为纯图文，无视频直链" if sm.get("content_type") == "image"
+                        else "amemv 被过滤(core_dep)，网页端详情回退也未取到直链")
+                return {"ok": False, "login_required": False, "video_id": vid, "via": seen_via,
+                        "nwm_url": None, "qualities": [], "meta": sm, "err": serr}
+            return {"ok": False, "login_required": False, "video_id": vid,
+                    "err": "amemv 被过滤(core_dep)/失败，网页端 frontierSign 详情回退与分享页兜底均未取到作品详情"}
+
         meta = self.extract_meta(data)
-        qualities = self.extract_qualities(data)
+        qualities = [q for q in self.extract_qualities(data) if q.get("url")]
+        # 优先 /aweme/v1/play/ 跳转链（部分 *-web-prime 直链直连易 403），保持稳定排序
+        qualities = sorted(qualities, key=lambda q: 0 if "/aweme/v1/play" in q["url"] else 1)
         nwm = qualities[0]["url"] if qualities else None
+        if meta.get("content_type") == "image" or not nwm or not qualities:
+            err = ("作品为纯图文，无视频直链" if meta.get("content_type") == "image"
+                   else "amemv 被过滤(core_dep)，网页端详情回退也未取到直链")
+            return {"ok": False, "login_required": False, "video_id": vid, "via": via,
+                    "nwm_url": nwm, "qualities": qualities, "meta": meta, "err": err}
         return {"ok": True, "video_id": vid, "login_required": False,
-                "nwm_url": nwm, "qualities": qualities, "meta": meta}
+                "nwm_url": nwm, "qualities": qualities, "meta": meta, "via": via}
 
 
 # ============================ 解析设备（对齐 Download 骨架） ============================
@@ -749,7 +869,7 @@ class Parse(BaseDevice):
 
     def __init__(self, name="parse:resolver", **kw):
         super().__init__(name, via="internet", **kw)
-        self.meta.setdefault("note", "解析层全内化：分享链接→直链；抖音免登录（api.amemv.com 详情接口，零 cookie/零签名），分享页兜底")
+        self.meta.setdefault("note", "解析层全内化：分享链接→直链；抖音 amemv 快路径优先，失效自动回退网页端 frontierSign 详情与分享页")
 
     def probe(self):
         return True, ""
@@ -757,38 +877,120 @@ class Parse(BaseDevice):
     def caps(self):
         return ("parse.douyin", "parse.resolve")
 
+    DESKTOP_DL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+
     def _douyin(self, args):
         share = args.get("share") or args.get("url") or args.get("share_url")
         if not share:
             return {"ok": False, "err": "缺少 share"}
-        # 免登录：不读 cookie（cookie 仅保留可选，传给签名器备用，非必需）
+        # cookie 可选：非空时透传给 amemv 快路径增强
         cookie = args.get("cookie") or os.environ.get("DOUYIN_COOKIE", "")
-        return DouyinResolver(cookie=cookie).resolve(share)
+        r = DouyinResolver(cookie=cookie).resolve(share)
+        if args.get("download") and r.get("ok") and r.get("nwm_url"):
+            return self._download_result(r, args, "douyin")
+        return r
+
+    def _bilibili(self, args):
+        share = args.get("share") or args.get("url") or args.get("share_url") or ""
+        raw = share.strip()
+        m = re.search(r"(BV[0-9A-Za-z]{10})", raw)
+        if not m and "b23.tv" in raw:
+            url = extract_url(raw)
+            real = follow_redirect(url, ua=self.DESKTOP_DL_UA) if url else None
+            m = re.search(r"(BV[0-9A-Za-z]{10})", real or "")
+        if not m:
+            return {"ok": False, "err": "无法从链接提取 BV 号: %s" % share}
+        bvid = m.group(1)
+        try:
+            from fleet import shorts_bili
+        except Exception:
+            from .. import shorts_bili
+        api_url = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid
+        j = None
+        try:
+            j = shorts_bili._http_json(api_url)
+        except Exception:
+            j = None
+        # B站 WAF 对首页 Referer 连刷 view 偶发 412：回退带视频页 Referer 请求
+        if not isinstance(j, dict) or j.get("code") != 0:
+            try:
+                hdrs = dict(shorts_bili._HEADERS,
+                            Referer="https://www.bilibili.com/video/%s" % bvid)
+                with net.urlopen(api_url, headers=hdrs, timeout=12, proxy="direct") as resp:
+                    j = json.loads(resp.read().decode("utf-8", "replace"))
+            except Exception as e:
+                return {"ok": False, "video_id": bvid, "err": "B站 view 接口请求失败: %s" % e}
+        if not isinstance(j, dict) or j.get("code") != 0 or not isinstance(j.get("data"), dict):
+            return {"ok": False, "video_id": bvid,
+                    "err": "B站 view 接口返回异常: %s" % (j.get("message") if isinstance(j, dict) else j)}
+        info = j["data"]
+        cid = info.get("cid")
+        vurl = shorts_bili.resolve_playurl(bvid, cid)
+        if not vurl:
+            return {"ok": False, "video_id": bvid, "err": "B站 playurl 未返回可用视频直链"}
+        owner = info.get("owner") or {}
+        st = info.get("stat") or {}
+        return {
+            "ok": True, "platform": "bilibili", "video_id": bvid, "cid": cid,
+            "nwm_url": vurl,
+            "qualities": [{"url": vurl, "ratio": "html5", "bit_rate": 0, "gear_name": "bilibili"}],
+            "meta": {
+                "bvid": bvid, "cid": cid, "title": info.get("title"),
+                "desc": info.get("desc"), "cover": shorts_bili._https(info.get("pic")),
+                "author_nickname": owner.get("name"), "duration": info.get("duration"),
+                "likes": st.get("like"), "share_url": "https://www.bilibili.com/video/%s" % bvid,
+            },
+        }
+
+    def _download_result(self, r, args, platform):
+        """解析成功后的统一下载落盘（带平台所需 Referer/UA；direct 默认不带 Referer）。"""
+        from .download import DownloadEngine
+        vid = r.get("video_id") or "out"
+        if args.get("dest"):
+            dest = args["dest"]
+        elif platform == "douyin":
+            dest = "downloads/douyin_%s.mp4" % vid
+        elif platform == "bilibili":
+            dest = "downloads/bili_%s.mp4" % vid
+        else:
+            dest = "downloads/out.bin"
+        headers = args.get("headers")
+        if headers is None:
+            if platform == "douyin":
+                headers = {"Referer": "https://www.douyin.com/", "User-Agent": self.DESKTOP_DL_UA}
+            elif platform == "bilibili":
+                headers = {"Referer": "https://www.bilibili.com/video/%s" % vid,
+                           "User-Agent": self.DESKTOP_DL_UA}
+        d0 = os.path.dirname(dest)
+        if d0:
+            os.makedirs(d0, exist_ok=True)
+        eng = DownloadEngine(concurrency=int(args.get("concurrency", 4)),
+                             proxy=args.get("proxy"))
+        dl = eng.download([r["nwm_url"]], dest, resume=args.get("resume", True),
+                          headers=headers)
+        r["download"] = dl
+        r["download_dest"] = dest
+        return r
 
     def _resolve(self, args):
-        share = args.get("share") or args.get("url")
+        share = args.get("share") or args.get("url") or args.get("share_url")
         if not share:
             return {"ok": False, "err": "缺少 share"}
         plat = args.get("platform") or detect_platform(share)
         if plat == "direct":
             r = {"ok": True, "platform": "direct", "nwm_url": extract_url(share) or share, "qualities": []}
         elif plat == "douyin":
-            r = self._douyin(args)
+            r = self._douyin(dict(args, share=share, download=False))
             if r.get("ok"):
                 r["platform"] = "douyin"
+        elif plat == "bilibili":
+            r = self._bilibili(args)
         else:
             return {"ok": False, "err": "未支持平台: %s" % plat}
         # 可选：解析后直接交给下载引擎
         if args.get("download") and r.get("ok") and r.get("nwm_url"):
-            from .download import DownloadEngine
-            dest = args.get("dest", "downloads/out.bin")
-            d0 = os.path.dirname(dest)
-            if d0:
-                os.makedirs(d0, exist_ok=True)
-            eng = DownloadEngine(concurrency=int(args.get("concurrency", 4)),
-                                 proxy=args.get("proxy"))
-            dl = eng.download([r["nwm_url"]], dest, resume=args.get("resume", True))
-            r["download"] = dl
+            return self._download_result(r, args, plat)
         return r
 
     def invoke(self, cap, args=None):
