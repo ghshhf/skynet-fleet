@@ -640,7 +640,7 @@ class _Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
-    def _read_json(self):
+    def _read_json(self, allow_list=False):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -653,8 +653,9 @@ class _Handler(BaseHTTPRequestHandler):
             obj = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as e:
             raise ValueError(f"请求体不是合法 JSON: {e}")
-        if not isinstance(obj, dict):
-            raise ValueError("请求体必须是 JSON 对象")
+        if not isinstance(obj, (dict, list) if allow_list else dict):
+            raise ValueError("请求体必须是 JSON 对象或数组" if allow_list
+                             else "请求体必须是 JSON 对象")
         return obj
 
     def _authorized(self, gui_only=False):
@@ -1781,26 +1782,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json_loose(self):
-        """读请求体，允许**数组**（JSON-RPC 批请求）。
-
-        普通接口只收对象（多一层类型约束，错得更早）；MCP 是唯一例外——
-        JSON-RPC 2.0 明确规定批请求是一个数组，按对象的规矩拒了，
-        客户端就只能一条一条发，MCP 的批能力等于没接。
-        """
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = 0
-        raw = self.rfile.read(n) if n > 0 else b""
-        if not raw:
-            return {}
-        try:
-            obj = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as e:
-            raise ValueError(f"请求体不是合法 JSON: {e}")
-        if not isinstance(obj, (dict, list)):
-            raise ValueError("请求体必须是 JSON 对象或数组")
-        return obj
+        """JSON-RPC 2.0 批请求允许数组（MCP 唯一例外）。"""
+        return self._read_json(allow_list=True)
 
     def _post_mcp(self, body=None):
         """Sky MCP over HTTP：一个 JSON-RPC 请求进、一个 JSON-RPC 响应出。

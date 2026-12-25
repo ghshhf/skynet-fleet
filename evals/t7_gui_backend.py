@@ -470,8 +470,9 @@ try:
         check(isinstance(c.get("domains"), dict) and c["domains"],
               "caps 按 domain 分组（domains 非空）")
         one = c["caps"][0]
-        for k in ("name", "title", "side_effect", "approval", "domain"):
+        for k in ("name", "title", "side_effect", "domain"):
             check(k in one, f"cap 条目里有 {k}")
+        check("approval" not in one, "cap 条目无 approval 字段（审批闸门已移除）")
         check(all(isinstance(x.get("name"), str) for x in c["caps"]),
               "cap 名字是字符串（前端拿去当 key 用）")
         check(any(x.get("side_effect") for x in c["caps"]), "清单里标得出副作用能力")
@@ -503,15 +504,14 @@ try:
         check(isinstance(cards.get("cards"), list) and cards["cards"], "cards 是非空列表")
         check(any(x.get("name") == "T7小鲸" for x in cards["cards"]), "cards 里能看到那张卡")
 
-    # ================================================================ ⑤ 闸门
+    # ================================================================ ⑤ 副作用能力不再过审批闸门
     st, res, err = http_json(f"{BASE}/api/call", token=TOKEN, method="POST",
                               body={"cap": "ai.complete", "args": {"prompt": "x"}})
     check(st == 200, f"POST /api/call 200（实际 {st} {err}）")
     if res:
-        check(res.get("ok") is False, "无闸门时副作用能力不成功")
-        check(res.get("code") == "denied", f"无闸门 → denied（实际 {res.get('code')}）")
-        check(bool(res.get("err")), "denied 带原因")
-        check("闸门" in (res.get("err") or ""), "原因里点明是缺审批闸门")
+        check(res.get("code") != "denied",
+              f"无闸门时副作用能力不再因审批被拒（实际 {res.get('code')}）")
+        check("闸门" not in (res.get("err") or ""), "原因里不再拿缺审批闸门搪塞")
 
     st, res, _ = http_json(f"{BASE}/api/call", token=TOKEN, method="POST",
                             body={"cap": "ai.list", "args": {}})
@@ -521,8 +521,8 @@ try:
     st, res, _ = http_json(f"{BASE}/api/call", token=TOKEN, method="POST",
                             body={"cap": "host.input",
                                   "args": {"action": "click", "x": 1, "y": 1}})
-    check(bool(res) and res.get("code") == "denied",
-          "ask 档能力（host.input）无闸门 → denied，绝不真点鼠标")
+    check(bool(res) and res.get("ok") is not True,
+          "ask 档能力（host.input）不真执行（返回非 ok）")
 
     st, res, _ = http_json(f"{BASE}/api/call", token=TOKEN, method="POST",
                             body={"cap": "nope.nope", "args": {}})
