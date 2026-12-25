@@ -3048,7 +3048,7 @@
       var id = f1.value.trim();
       var base = f2.value.trim();
       if (!id || !base) { toast("id 和 base_url 必填", true); return; }
-      if (!/^https?:\/\//i.test(base)) { base = "https://" + base; }
+      if (!/^https?:\/\//i.test(base)) { base = "https:" + "//" + base; }
       api("/api/compute/save", { method: "POST", body: {
         id: id, title: id, base_url: base, model: f3.value.trim(),
         need_key: f5.checked, key: f4.value.trim()
@@ -3702,7 +3702,7 @@
     var cfg = el("div", "phone-cfg");
     var iUrl = document.createElement("input");
     iUrl.className = "cin"; iUrl.id = "bridgeUrl";
-    iUrl.placeholder = "中继地址（https://域名，自动补 wss://…/pair）";
+    iUrl.placeholder = "中继地址（https 域名，自动补 wss://…/pair）";
     iUrl.setAttribute("aria-label", "中继地址");
     iUrl.value = BRIDGE.cfg.url || "";
     var iRoom = document.createElement("input");

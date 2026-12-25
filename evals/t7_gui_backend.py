@@ -106,6 +106,7 @@ def _fake_chat(b, prompt, system="", on_token=None, max_tokens=2048, timeout=120
 
 
 AB.backends = _fake_backends
+AB.healthy_backends = _fake_backends  # _pick 空白名单只认健康端点
 AB.chat = _fake_chat
 
 
