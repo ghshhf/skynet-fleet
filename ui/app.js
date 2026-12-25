@@ -77,7 +77,7 @@
     }).then(function (r) {
       return r.text().then(function (txt) {
         var data = null;
-        if (txt) { try { data = JSON.parse(txt); } catch (e) { data = { ok: false, err: "后端返回的不是 JSON：" + txt.slice(0, 200) }; } }
+        if (txt) { try { data = JSON.parse(txt); } catch (e) { var why = "后端返回的不是 JSON：" + txt.slice(0, 200); data = { ok: false, err: why, error: why }; } }
         if (!r.ok) {
           var why = (data && data.err) ? data.err : ("HTTP " + r.status);
           var e = new Error(why);
@@ -288,7 +288,7 @@
     // 若等 Promise.all 再画，卡/技能/连接器/声音四个徽标会被它一起拖住。
     function grab(key, promise) {
       jobs.push(promise.then(function (d) {
-        ASSET_CACHE[key] = d;
+        if (!ASSET_CACHE[key]) { ASSET_CACHE[key] = d; }
         paintTabCounts();
       }).catch(function () { /* 单源失败不连坐：其余徽标照常亮 */ }));
     }
@@ -666,6 +666,8 @@
       head.appendChild(el("span", "doc-line",
         "网关 " + h.gateways.alive + "/" + h.gateways.total + " 活 · "
         + (h.gateways.models || 0) + " 模型"));
+    } else if (h.gateways && h.gateways.err) {
+      head.appendChild(el("span", "doc-line deny", "网关探测失败：" + h.gateways.err));
     }
     var bDeep = el("button", "hbtn", deep ? "重新浅扫" : "深度体检");
     bDeep.onclick = function () { loadDoctorTab(!deep); };
@@ -1137,7 +1139,7 @@
         if (confirm("「" + name + "」已经存在。\n"
           + "把它发布为**新版本**（覆盖）？\n"
           + "四闸仍会在服务端重跑，不过就拒绝。")) {
-          doPromoteSkill(btn, true);
+          return doPromoteSkill(btn, true);
         }
       } else {
         toast("落盘被拒：" + (d.err || "四闸不过"), true);
@@ -2141,8 +2143,7 @@
     }
     var mood = st.mood || {};
     body.appendChild(el("div", "drow",
-      "口癖：" + (st.catchphrase || "（没有）")
-      + "　情绪：" + (st.name || "她")));
+      "口癖：" + (st.catchphrase || "（没有）")));
     body.appendChild(el("dmood"));
     var bars = body.lastChild;
     [["valence", "心情"], ["energy", "精力"], ["cling", "黏人"]].forEach(function (p) {
@@ -3047,6 +3048,7 @@
       var id = f1.value.trim();
       var base = f2.value.trim();
       if (!id || !base) { toast("id 和 base_url 必填", true); return; }
+      if (!/^https?:\/\//i.test(base)) { base = "https://" + base; }
       api("/api/compute/save", { method: "POST", body: {
         id: id, title: id, base_url: base, model: f3.value.trim(),
         need_key: f5.checked, key: f4.value.trim()
@@ -3583,6 +3585,7 @@
       setBar("barMem", "valMem", 0, "—");
       setBar("barDisk", "valDisk", 0, "—");
       setBar("barUp", "valNet", 0, "—");
+      $("barDown").style.width = "0%";
       renderProcs([]);
     }
 
@@ -3706,7 +3709,7 @@
     iRoom.className = "cin"; iRoom.id = "bridgeRoom";
     iRoom.placeholder = "房间号（room）";
     iRoom.setAttribute("aria-label", "配对房间号");
-    iRoom.value = BRIDGE.cfg.room || "kidphone";
+    iRoom.value = BRIDGE.cfg.room || "";
     var iSec = document.createElement("input");
     iSec.className = "cin"; iSec.id = "bridgeSecret"; iSec.type = "password";
     iSec.placeholder = "配对密钥（secret）";

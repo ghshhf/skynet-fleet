@@ -280,7 +280,9 @@ class BridgeConsole:
             try:
                 reply = self.send(cmd)
             except Exception as e:
-                reply = "ERR " + type(e).__name__ + ": " + str(e)
+                rows.append({"cmd": cmd,
+                             "reply": ("ERR " + type(e).__name__ + ": " + str(e))[:20000]})
+                break  # 半帧残留会让后续回执错位，直接中断本批
             rows.append({"cmd": cmd, "reply": reply[:20000]})
         return {"ok": True, "rows": rows}
 
