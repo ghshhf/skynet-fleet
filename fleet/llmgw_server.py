@@ -331,7 +331,21 @@ class Handler(BaseHTTPRequestHandler):
                   mid_stream_err=bool(meta.get("stream_err")),
                   degraded=meta.get("degraded_tools"),
                   fails=_fails_brief(data))
-        self._chunk(frame({}, "stop", {"_tianwang": meta}))
+        # 先出正文再出工具调用（如「我查一下」+ tool_calls）时，on_delta 只推了正文，
+        # 聚合结果里仍带着 tool_calls——必须在收尾帧补发，否则客户端永远不会调工具。
+        _body = _as_completion(data or {}, model_name)
+        _msg = (_body.get("choices") or [{}])[0].get("message") or {}
+        _tcs = _msg.get("tool_calls") or []
+        if _tcs and not err:
+            _tcd = []
+            for _i, _tc in enumerate(_tcs):
+                if isinstance(_tc, dict):
+                    _d = dict(_tc)
+                    _d.setdefault("index", _i)
+                    _tcd.append(_d)
+            self._chunk(frame({"tool_calls": _tcd}, "tool_calls", {"_tianwang": meta}))
+        else:
+            self._chunk(frame({}, "stop", {"_tianwang": meta}))
         self._chunk(b"data: [DONE]\n\n")
         try:
             self.wfile.write(b"0\r\n\r\n")

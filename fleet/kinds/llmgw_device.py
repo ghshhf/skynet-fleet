@@ -42,6 +42,7 @@ import math
 import os
 import random
 import re
+import sys
 import threading
 import time
 import uuid
@@ -549,6 +550,7 @@ def discover_gateways():
 # =====================================================================
 
 _LOCK = threading.RLock()
+_SAVE_LOCK = threading.Lock()
 _NOW = time.time
 
 # per-key cooldown 状态：(gw, model) -> {"until": ts, "source": "heuristic|authoritative|credit|tier", "hits": [ts,...], "set_at": ts}
@@ -655,28 +657,30 @@ def _ensure_state_dir():
 def _save_state():
     """持久化 cooldown / model bench / bandit / learned limits 到磁盘。"""
     _ensure_state_dir()
+    # 在锁内完成序列化：避免 json.dump 期间其它线程改字典抛 RuntimeError 或写出半截对象。
+    # 写盘串行化 + 唯一 tmp 名：多线程共用同一个 .tmp 会互相覆盖/搬走对方未写完的文件，
+    # Windows 上 os.replace 直接抛 PermissionError，状态大片丢失。
     with _LOCK:
         payload = {
-            "cooldown": {f"{g}|{m or '*'}": v for (g, m), v in _COOLDOWN.items()},
-            "model_failures": {m: ts for m, ts in _MODEL_FAILURES.items()},
-            "model_cooldown": _MODEL_COOLDOWN,
-            "bandit": {f"{g}|{m or '*'}": v for (g, m), v in _BANDIT.items()},
-            "learned_limits": {f"{g}|{m or '*'}": v for (g, m) in _LEARNED_LIMITS.keys() for v in [_LEARNED_LIMITS[(g, m)]]},
-            "rate": {f"{g}|{m or '*'}": v for (g, m), v in _RATE.items()},
-            # 健康图谱必须落盘：不落盘的话每次重启网关都「失忆」，
-            # 那些额度已尽/并发已满的端点会被当成健康重新撞一遍 ——
-            # 而重启恰恰是我们最常做的动作（改完代码就重启）。
-            # 注意 key 必须转字符串：_HEALTH 的 key 是 (gateway, model) 元组，
-            # 直接塞进 json.dump 会抛 TypeError，然后被下面的 except 吞掉 ——
-            # 结果**整个状态文件都写不出去**（cooldown/bandit 跟着一起丢）。
-            # 这个坑 11-01 踩过：改成 dict(_HEALTH) 后盘上永远是 0 条。
-            "health": {f"{g}|{m}": v for (g, m), v in _HEALTH.items()},
+            "cooldown": {f"{g}|{m or '*'}": dict(v, hits=list(v.get("hits") or [])) for (g, m), v in _COOLDOWN.items()},
+            "model_failures": {m: list(ts) if isinstance(ts, list) else ts for m, ts in _MODEL_FAILURES.items()},
+            "model_cooldown": dict(_MODEL_COOLDOWN),
+            "bandit": {f"{g}|{m or '*'}": dict(v) for (g, m), v in _BANDIT.items()},
+            "learned_limits": {f"{g}|{m or '*'}": dict(v) for (g, m), v in _LEARNED_LIMITS.items()},
+            "rate": {f"{g}|{m or '*'}": dict(v) for (g, m), v in _RATE.items()},
+            "health": {f"{g}|{m}": dict(v) for (g, m), v in _HEALTH.items()},
         }
+        try:
+            blob = json.dumps(payload, ensure_ascii=False, indent=1)
+        except Exception as _e:
+            sys.stderr.write("[llmgw] 状态序列化失败：%r\n" % (_e,))
+            return
     try:
-        tmp = _STATE_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, _STATE_PATH)
+        with _SAVE_LOCK:
+            tmp = "%s.%d.%d.tmp" % (_STATE_PATH, os.getpid(), threading.get_ident())
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(blob)
+            os.replace(tmp, _STATE_PATH)
     except Exception as _e:
         # 以前这里是 `pass`。静默失败最贵：状态写不出去，表现是「重启后全忘」，
         # 而人只会看到「怎么又变慢了」，根本追不到这里。宁可刷一行噪音。
@@ -686,48 +690,53 @@ def _save_state():
 
 
 def _load_state():
-    """从磁盘加载持久化状态。"""
+    """从磁盘加载持久化状态（文件损坏/结构不符时静默忽略，绝不影响模块导入）。"""
     global _COOLDOWN, _MODEL_FAILURES, _MODEL_COOLDOWN, _BANDIT, _LEARNED_LIMITS, _RATE
     try:
         with open(_STATE_PATH, encoding="utf-8") as f:
             payload = json.load(f)
+        if not isinstance(payload, dict):
+            return
+        def _sub(name):
+            v = payload.get(name)
+            return v if isinstance(v, dict) else {}
+        with _LOCK:
+            _COOLDOWN = {}
+            for k, v in _sub("cooldown").items():
+                parts = str(k).split("|", 1)
+                if len(parts) == 2 and isinstance(v, dict):
+                    _COOLDOWN[(parts[0], parts[1] if parts[1] != "*" else None)] = v
+            _MODEL_FAILURES = {str(k): list(v) for k, v in _sub("model_failures").items()
+                               if isinstance(v, list)}
+            _MODEL_COOLDOWN = {str(k): float(v) for k, v in _sub("model_cooldown").items()
+                               if isinstance(v, (int, float))}
+            _BANDIT = {}
+            for k, v in _sub("bandit").items():
+                parts = str(k).split("|", 1)
+                if len(parts) == 2 and isinstance(v, dict):
+                    _BANDIT[(parts[0], parts[1] if parts[1] != "*" else None)] = v
+            _LEARNED_LIMITS = {}
+            for k, v in _sub("learned_limits").items():
+                parts = str(k).split("|", 1)
+                if len(parts) == 2 and isinstance(v, dict):
+                    _LEARNED_LIMITS[(parts[0], parts[1] if parts[1] != "*" else None)] = v
+            _RATE = {}
+            for k, v in _sub("rate").items():
+                parts = str(k).split("|", 1)
+                if len(parts) == 2 and isinstance(v, dict):
+                    _RATE[(parts[0], parts[1] if parts[1] != "*" else None)] = v
+            _HEALTH.clear()
+            now = _NOW()
+            for k, v in _sub("health").items():
+                if not isinstance(v, dict):
+                    continue
+                if (now - max(v.get("fail") or 0, v.get("ok") or 0)) > 86400:
+                    continue
+                parts = str(k).split("|", 1)
+                if len(parts) == 2:
+                    _HEALTH[(parts[0], parts[1])] = v
     except Exception:
         return
-    with _LOCK:
-        _COOLDOWN = {}
-        for k, v in payload.get("cooldown", {}).items():
-            parts = k.split("|", 1)
-            if len(parts) == 2:
-                _COOLDOWN[(parts[0], parts[1] if parts[1] != "*" else None)] = v
-        _MODEL_FAILURES = payload.get("model_failures", {})
-        _MODEL_COOLDOWN = payload.get("model_cooldown", {})
-        _BANDIT = {}
-        for k, v in payload.get("bandit", {}).items():
-            parts = k.split("|", 1)
-            if len(parts) == 2:
-                _BANDIT[(parts[0], parts[1] if parts[1] != "*" else None)] = v
-        _LEARNED_LIMITS = {}
-        for k, v in payload.get("learned_limits", {}).items():
-            parts = k.split("|", 1)
-            if len(parts) == 2:
-                _LEARNED_LIMITS[(parts[0], parts[1] if parts[1] != "*" else None)] = v
-        _RATE = {}
-        for k, v in payload.get("rate", {}).items():
-            parts = k.split("|", 1)
-            if len(parts) == 2:
-                _RATE[(parts[0], parts[1] if parts[1] != "*" else None)] = v
-        # 健康图谱：连败/判脏跨重启保留。只保留 24h 内的记录，
-        # 太久的不再当证据（端点可能早就恢复了，硬拦着反而错过好货源）。
-        now = _NOW()
-        _HEALTH.clear()
-        for k, v in (payload.get("health") or {}).items():
-            if not isinstance(v, dict):
-                continue
-            if (now - max(v.get("fail") or 0, v.get("ok") or 0)) > 86400:
-                continue
-            parts = str(k).split("|", 1)
-            if len(parts) == 2:
-                _HEALTH[(parts[0], parts[1])] = v
 
 
 _load_state()
@@ -780,6 +789,10 @@ def _looks_like_quota_window(low):
     return any(m in low for m in _QUOTA_MARKERS)
 
 
+_RATE_TEXT_RE = re.compile(
+    r"\brate[\s_-]?limits?\b|\brates?\b|\bratelimit\b|too many requests", re.I)
+
+
 def _classify_error(status_code, err_text):
     """把 HTTP 状态 + 错误体分类为：
     auth / credit / quota / forbidden / rate / server / timeout / context / transport / other"""
@@ -796,7 +809,7 @@ def _classify_error(status_code, err_text):
         if status_code == 403:
             return "forbidden"
         return "auth"
-    if status_code == 429 or "rate" in low or "quota" in low:
+    if status_code == 429 or _RATE_TEXT_RE.search(low) or re.search(r"\bquotas?\b", low):
         if status_code == 429 and _looks_like_quota_window(low):
             return "quota"
         return "rate"
@@ -816,7 +829,7 @@ def _reason_for(cls):
     return {"auth": "auth", "credit": "credit", "quota": "quota",
             "forbidden": "forbidden", "tier": "tier", "rate": "429",
             "server": "5xx", "context": "context", "timeout": "timeout",
-            "transport": "timeout", "client": "429", "other": "5xx"}.get(cls, "5xx")
+            "transport": "timeout", "client": "client", "other": "5xx"}.get(cls, "5xx")
 
 
 # ---------- 可用性图谱（实时流量驱动；freellmapi model_probe_status 的轻量版） ----------
@@ -1088,23 +1101,34 @@ def _cooldown_decision(gw, model, reason, retry_after_s=None):
     if reason == "context":
         return {"seconds": 24 * 3600, "source": "authoritative"}
 
-    # rate / 429：按 24h 命中次数走升级阶梯
-    entry = _COOLDOWN.get(k, {"until": 0, "source": "heuristic", "hits": [], "set_at": 0})
-    hits = [t for t in entry.get("hits", []) if now - t < COOLDOWN_HIT_WINDOW_S]
+    # 超时 / 传输错：短 bench（不碰 429 命中数，也不走 2m→10m→1h→1d 限流阶梯）
+    if reason in ("timeout", "transport"):
+        if retry_after_s is not None:
+            return {"seconds": min(max(30, retry_after_s), 24 * 3600), "source": "authoritative"}
+        return {"seconds": 30, "source": "heuristic"}
+    # 400/404 等客户端错误（参数不合法/模型不存在）：短 bench 该组合并换下一跳，
+    # 不是限流，不进 429 阶梯，也不随重试升级到 24h。
+    if reason == "client":
+        return {"seconds": 300, "source": "heuristic"}
+    # 5xx / 服务端错误：短冷却；服务端给了 Retry-After（常见于 503）则按声明等待。
+    if reason not in ("rate", "429"):
+        if retry_after_s is not None:
+            return {"seconds": min(max(60, retry_after_s), 24 * 3600), "source": "authoritative"}
+        return {"seconds": 60, "source": "heuristic"}
+
+    # rate / 429：按 24h 命中次数走升级阶梯（只计算，不落盘；由 set_cooldown 统一写 _COOLDOWN）
+    with _LOCK:
+        entry = _COOLDOWN.get(k, {})
+        hits = [t for t in (entry.get("hits") or []) if now - t < COOLDOWN_HIT_WINDOW_S]
     hits.append(now)
-    entry["hits"] = hits
-    entry["set_at"] = now
     idx = min(len(hits) - 1, len(COOLDOWN_DURATIONS) - 1)
     base = COOLDOWN_DURATIONS[idx]
     # 供应商 Retry-After：服务端明确告知要等多久 → 标 authoritative（不可被 cooldown-probe 提前恢复），
     # 时长取 max(升级阶梯, Retry-After)，既尊重服务端声明又不低于我们的阶梯（封顶 1 天）。
     if retry_after_s is not None:
         dur = min(max(base, retry_after_s), 24 * 3600)
-        return {"seconds": dur, "source": "authoritative"}
-    entry["until"] = now + base
-    entry["source"] = "heuristic"
-    _COOLDOWN[k] = entry
-    return {"seconds": base, "source": "heuristic"}
+        return {"seconds": dur, "source": "authoritative", "hits": hits}
+    return {"seconds": base, "source": "heuristic", "hits": hits}
 
 
 def _gw_base(gw_name):
@@ -1118,33 +1142,36 @@ def is_cooled(gw, model):
     """返回 (cooled: bool, remaining_s: float, source: str|None)。"""
     now = _now()
     k = _ckey(gw, model)
-    entry = _COOLDOWN.get(k)
-    if not entry:
-        return False, 0.0, None
-    until = entry.get("until", 0)
-    if until and now < until:
-        return True, round(until - now, 1), entry.get("source", "heuristic")
-    # 过期则清理
     with _LOCK:
+        entry = _COOLDOWN.get(k)
+        if not entry:
+            return False, 0.0, None
+        until = entry.get("until", 0)
+        if until and now < until:
+            return True, round(until - now, 1), entry.get("source", "heuristic")
+        # 过期则清理
         _COOLDOWN.pop(k, None)
     return False, 0.0, None
 
 
 def set_cooldown(gw, model, reason="429", seconds=None, retry_after_s=None, source=None):
-    """设置 cooldown。若 seconds 给定则优先使用，否则走 _cooldown_decision。"""
+    """设置 cooldown。若 seconds 给定则优先使用，否则走 _cooldown_decision。
+    保留窗口内的 429 命中历史，否则每次写冷却都把 hits 清成空、升级阶梯永不生效。"""
     now = _now()
     k = _ckey(gw, model)
-    if seconds is not None:
-        entry = {"until": now + seconds, "source": source or "heuristic",
-                 "hits": [], "set_at": now}
-        with _LOCK:
-            _COOLDOWN[k] = entry
-    else:
+    if seconds is None:
         dec = _cooldown_decision(gw, model, reason, retry_after_s)
-        entry = {"until": now + dec["seconds"], "source": dec["source"],
-                 "hits": [], "set_at": now}
-        with _LOCK:
-            _COOLDOWN[k] = entry
+        seconds, source = dec["seconds"], dec["source"]
+        dec_hits = dec.get("hits")
+    else:
+        dec_hits = None
+    with _LOCK:
+        prev_hits = [t for t in ((_COOLDOWN.get(k) or {}).get("hits") or [])
+                     if now - t < COOLDOWN_HIT_WINDOW_S]
+        hits = list(dec_hits) if dec_hits is not None else prev_hits
+        entry = {"until": now + seconds, "source": source or "heuristic",
+                 "hits": hits, "set_at": now}
+        _COOLDOWN[k] = entry
     _save_state()
 
 
@@ -1347,7 +1374,8 @@ def record_failure(gw, model, err_text="", reason="other", retry_after_s=None):
     # cooldown（透传 Retry-After → authoritative，不可被 cooldown-probe 提前恢复）
     set_cooldown(gw, model, reason=reason, retry_after_s=retry_after_s)
     # model-level bench：只有速率/服务器/上下文错误才计入模型级 failure
-    if reason in ("rate", "server", "context"):
+    # （兼容 _reason_for 产出的 "429"/"5xx" 与原始分类名 "rate"/"server"）
+    if reason in ("rate", "429", "server", "5xx", "context"):
         record_model_failure(model)
     _save_state()
 
@@ -1517,11 +1545,26 @@ def _to_resp_input(messages):
         if role == "system":
             sys_parts.append(c)
             continue
+        # Responses 协议里工具结果不是 role="tool" 消息，而是 function_call_output 条目
+        if role == "tool":
+            turns.append({"type": "function_call_output",
+                          "call_id": m.get("tool_call_id") or "", "output": c})
+            continue
         typ = "output_text" if role == "assistant" else "input_text"
         content = ([{"type": typ, "text": c}] if c else []) + extra
-        if not content:
-            continue
-        turns.append({"role": role, "content": content})
+        if content:
+            turns.append({"role": role, "content": content})
+        # assistant 发起过的 tool_calls 也必须以 function_call 条目回放，否则模型下一轮看不到自己调过什么
+        for tc in (m.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            if not fn.get("name"):
+                continue
+            turns.append({"type": "function_call",
+                          "call_id": tc.get("id") or "",
+                          "name": fn["name"],
+                          "arguments": fn.get("arguments") or "{}"})
     return "\n\n".join(p for p in sys_parts if p), (turns or [{
         "role": "user", "content": [{"type": "input_text", "text": ""}]}])
 
@@ -1655,6 +1698,10 @@ def _responses_once(gw, payload, timeout):
     if st == 200 and isinstance(body, dict) and (body.get("output") is not None
                                                  or body.get("output_text")):
         chat = _from_resp_body(body)
+        _m0 = chat["choices"][0]["message"]
+        if not (_m0.get("content") or _m0.get("tool_calls")):
+            return (None, "上游返回空回答（Responses output 无正文与工具调用）",
+                    None, 0, "server", "5xx", None)
         chat["_routed_via"] = (hd or {}).get("X-Routed-Via") or gw["name"]
         tokens = (chat.get("usage") or {}).get("total_tokens", 0)
         return chat, None, chat["_routed_via"], tokens, "ok", "ok", None
@@ -1663,15 +1710,7 @@ def _responses_once(gw, payload, timeout):
         err = "HTTP %s" % st
     cls = _classify_error(st, err)
     reason = _reason_for(cls)
-    retry_after_s = None
-    if st == 429:
-        ra = (hd or {}).get("Retry-After") or (hd or {}).get("retry-after")
-        if ra:
-            try:
-                retry_after_s = float(ra)
-            except ValueError:
-                pass
-    return None, err, None, 0, cls, reason, retry_after_s
+    return None, err, None, 0, cls, reason, _retry_after_of(hd)
 
 
 # ---------- SSE 流式（首字节前可换上游，首字节后不重试，保住已得内容）----------
@@ -1733,7 +1772,7 @@ def _sse_once(gw, payload, timeout, on_delta=None, first_byte_timeout=None):
             req_body["tools"] = _rt2
             if payload.get("tool_choice") is not None:
                 req_body["tool_choice"] = payload["tool_choice"]
-        path = "/v1/responses"
+        path = gw.get("responses_path") or "/v1/responses"
     else:
         req_body = dict(payload)
         req_body["stream"] = True
@@ -1754,7 +1793,14 @@ def _sse_once(gw, payload, timeout, on_delta=None, first_byte_timeout=None):
     handlers += [urllib.request.HTTPHandler(), urllib.request.HTTPSHandler()]
     opener = urllib.request.build_opener(*handlers)
     headers = {"Accept": "text/event-stream", "Content-Type": "application/json"}
-    if gw.get("key"):
+    if gw.get("auth") == "codex":
+        _tok, _acc, _err_c = _codex_access()
+        if not _tok:
+            return (None, _err_c or "codex 未连接", None, 0, "auth", "auth", None,
+                    {"ttft_s": None, "chunks": 0, "partial": False})
+        headers["Authorization"] = "Bearer " + _tok
+        headers.update(_codex_headers(_acc))
+    elif gw.get("key"):
         headers["Authorization"] = "Bearer " + gw["key"]
     if gw.get("ua"):
         headers["User-Agent"] = gw["ua"]
@@ -1773,31 +1819,63 @@ def _sse_once(gw, payload, timeout, on_delta=None, first_byte_timeout=None):
     open_timeout = timeout
     if fb and fb > 0:
         open_timeout = max(3.0, min(float(timeout), fb))
+    resp_calls = {}         # call_id -> Responses function_call（防 output_item.done 与 completed 重复计）
     try:
         with opener.open(req, timeout=open_timeout) as r:
             via = r.headers.get("X-Routed-Via") or gw["name"]
             first = True
+            got_any = [False]
             _sock = None
             try:
                 # http.client.HTTPResponse -> fp(BufferedReader) -> raw(SocketIO) -> _sock
                 _sock = r.fp.raw._sock
             except Exception:
                 _sock = None
-            while True:
-                line = r.readline()
-                if not line:
-                    break
-                s = line.decode("utf-8", "replace").strip()
-                if not s or s.startswith(":"):
-                    continue
-                if not s.startswith("data:"):
-                    continue
-                seg = s[5:].strip()
-                if seg == "[DONE]":
-                    break
+
+            def _sse_payloads():
+                """按 SSE 事件边界（空行）合并多条 data: 行后产出载荷。
+
+                只在行边界切分不会切断 UTF-8 多字节，但一个事件的 JSON 若拆在多条
+                `data:` 行里，逐行 json.loads 会全部失败并静默丢块（空流）。
+                另：上游若一直发 `: ping` 心跳注释，readline 不会阻塞超时，必须在
+                首字节前加一道墙钟上限，避免死上游永远挂着不切换。
+                """
+                buf = []
+                while True:
+                    if not got_any[0] and fb and fb > 0 and (_now() - t0) > fb:
+                        raise TimeoutError("SSE 首字节超时（仅心跳/无数据事件）")
+                    line = r.readline()
+                    if not line:
+                        if buf:
+                            yield "\n".join(buf)
+                        return
+                    s = line.decode("utf-8", "replace").rstrip("\r\n")
+                    if not s.strip():
+                        if buf:
+                            payload_s = "\n".join(buf)
+                            buf = []
+                            got_any[0] = True
+                            if payload_s.strip() == "[DONE]":
+                                return
+                            yield payload_s
+                        continue
+                    if s.lstrip().startswith(":") or not s.startswith("data:"):
+                        continue
+                    seg_s = s[5:]
+                    buf.append(seg_s[1:] if seg_s.startswith(" ") else seg_s)
+
+            for seg in _sse_payloads():
                 try:
                     ev = json.loads(seg)
                 except Exception:
+                    # 兼容非规范上游把 JSON 从 token 中间拆成多条 data:（标准拼接引入换行后非法）
+                    try:
+                        ev = json.loads(seg.replace(chr(10), "")) if chr(10) in seg else None
+                    except Exception:
+                        continue
+                    if ev is None:
+                        continue
+                if not isinstance(ev, dict):
                     continue
                 if isinstance(ev.get("usage"), dict) and ev["usage"]:
                     usage = ev["usage"]
@@ -1824,6 +1902,14 @@ def _sse_once(gw, payload, timeout, on_delta=None, first_byte_timeout=None):
                                 pass
                     if d.get("reasoning_content"):
                         reasoning.append(d["reasoning_content"])
+                        if first:
+                            ttft = round(_now() - t0, 3)
+                            first = False
+                            if _sock is not None:
+                                try:
+                                    _sock.settimeout(timeout)
+                                except Exception:
+                                    pass
                     # 流式工具调用：arguments 是**分片**下发的（`{"pa` + `th": "x"}`），
                     # 必须按 index 累积拼接，不能把每个 chunk 当独立的 tool_call。
                     # 11-01 接 Pi 时实测踩到：上游只回 tool_calls、正文为空，
@@ -1876,8 +1962,35 @@ def _sse_once(gw, payload, timeout, on_delta=None, first_byte_timeout=None):
                                 pass
                 elif typ.endswith("reasoning_summary_text.delta"):
                     reasoning.append(ev.get("delta") or "")
+                elif typ == "response.output_item.done":
+                    _it = ev.get("item") or {}
+                    if isinstance(_it, dict) and _it.get("type") == "function_call":
+                        _cid = _it.get("call_id") or _it.get("id") or ("call_%d" % len(resp_calls))
+                        resp_calls[_cid] = _it
+                        if first:
+                            ttft = round(_now() - t0, 3)
+                            first = False
+                            if _sock is not None:
+                                try:
+                                    _sock.settimeout(timeout)
+                                except Exception:
+                                    pass
                 elif typ == "response.completed":
-                    usage = (ev.get("response") or {}).get("usage") or usage
+                    _resp = ev.get("response") or {}
+                    usage = _resp.get("usage") or usage
+                    # 有的上游只发 response.completed（不带 delta/done 工具事件）：
+                    # 从完整 output 兜底捞 function_call；若全程没有文本增量也兜底捞正文。
+                    for _it in (_resp.get("output") or []):
+                        if not isinstance(_it, dict):
+                            continue
+                        if _it.get("type") == "function_call":
+                            _cid = _it.get("call_id") or _it.get("id") or ("call_%d" % len(resp_calls))
+                            resp_calls[_cid] = _it
+                        elif not parts and _it.get("type") == "message":
+                            for _seg in (_it.get("content") or []):
+                                if isinstance(_seg, dict) and _seg.get("type") in ("output_text", "text"):
+                                    if _seg.get("text"):
+                                        parts.append(_seg["text"])
     except urllib.error.HTTPError as e:
         raw = ""
         try:
@@ -1897,6 +2010,10 @@ def _sse_once(gw, payload, timeout, on_delta=None, first_byte_timeout=None):
     except Exception as e:
         # 首字节前挂 = 普通失败（可换上游）；首字节后挂 = 保住 partial，不重试
         _tcs_p = [_tool_slot(tool_acc[k]) for k in sorted(tool_acc)]
+        _tcs_p += [_tool_slot({"id": v.get("call_id") or v.get("id"),
+                              "function": {"name": v.get("name"),
+                                           "arguments": v.get("arguments")}})
+                   for v in resp_calls.values()]
         if not parts and not _tcs_p:
             # 注意 _tcs_p 不只是「有没有」，它还承担修参数/丢坏件的职责：
             # 半截 JSON 被丢掉之后这里可能是空，那说明这轮真的什么都没拿到，
@@ -1909,6 +2026,10 @@ def _sse_once(gw, payload, timeout, on_delta=None, first_byte_timeout=None):
                  "err": str(e)[:200]})
 
     _tcs = [_tool_slot(tool_acc[k]) for k in sorted(tool_acc)]
+    _tcs += [_tool_slot({"id": v.get("call_id") or v.get("id"),
+                         "function": {"name": v.get("name"),
+                                      "arguments": v.get("arguments")}})
+             for v in resp_calls.values()]
     if not parts and not _tcs:
         return (None, "流结束但没有内容（上游返回空流，也没有工具调用）", None, 0,
                 "server", "5xx", None,
@@ -1920,9 +2041,22 @@ def _sse_once(gw, payload, timeout, on_delta=None, first_byte_timeout=None):
 
 
 def _retry_after_of(headers):
+    """解析 Retry-After：支持秒数与 HTTP-date（RFC 7231），非法/非有限值返回 None，负值夹到 0。"""
     try:
         ra = headers.get("Retry-After") or headers.get("retry-after")
-        return float(ra) if ra else None
+        if not ra:
+            return None
+        ra = str(ra).strip()
+        try:
+            v = float(ra)
+            return max(0.0, v) if math.isfinite(v) else None
+        except ValueError:
+            pass
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(ra)
+        if dt is None:
+            return None
+        return max(0.0, dt.timestamp() - time.time())
     except Exception:
         return None
 
@@ -2462,15 +2596,7 @@ def _chat_once_inner(gw, payload, timeout, prefer_stream=None):
         err = "HTTP %s" % st
     cls = _classify_error(st, err)
     reason = _reason_for(cls)
-    retry_after_s = None
-    if st == 429:
-        ra = (hdrs or {}).get("Retry-After") or (hdrs or {}).get("retry-after")
-        if ra:
-            try:
-                retry_after_s = float(ra)
-            except ValueError:
-                pass
-    return None, err, None, 0, cls, reason, retry_after_s
+    return None, err, None, 0, cls, reason, _retry_after_of(hdrs)
 
 
 # ---------- 网关层上下文压缩（RTK / Caveman 思路，OmniRoute·9router 同款） ----------
@@ -3084,10 +3210,13 @@ def _h_chat(cap, args, dev):
         p = dict(payload_base)
         p["model"] = m
         t0 = _now()
-        body, err, via, tokens, retry_after_s = _chat_once_simple(g, p, serial_timeout)
+        body, err, via, tokens, cls, reason, retry_after_s = _chat_once(g, p, serial_timeout)
         lat = round(_now() - t0, 2)
         if body is not None:
-            record_success(g["name"], m, tokens=tokens)
+            ttft_s = body.pop("_ttft_s", None) if isinstance(body, dict) else None
+            record_success(g["name"], m, tokens=tokens,
+                           ttfb_ms=(ttft_s * 1000) if ttft_s else None)
+            _update_health(g["name"], m, True)
             if session:
                 with _LOCK:
                     _STICKY[session] = {"gw": g["name"], "model": m, "ts": _now()}
@@ -3100,9 +3229,8 @@ def _h_chat(cap, args, dev):
                 "compress_saved_chars": comp_saved,
                 "degraded_tools": degraded_tools,
             })
-        cls = _classify_error(0, err)
-        reason = {"timeout": "timeout", "transport": "timeout"}.get(cls, "5xx")
-        record_failure(g["name"], m, err_text=err, reason=reason, retry_after_s=retry_after_s)
+        record_failure(g["name"], m, err_text=err, reason=reason or "other",
+                       retry_after_s=retry_after_s)
         _update_health(g["name"], m, False, hard=_is_hard_fail(err))
         attempts.append({"gateway": g["name"], "model": m,
                          "err": (err or "")[:150], "latency_s": lat,
@@ -3182,63 +3310,6 @@ def _chat_stream_serial(cap, dev, candidates, payload_base, timeout, session, co
                    device=dev.name, via=dev.via)
 
 
-def _chat_once_simple(gw, payload, timeout):
-    """简化版 _chat_once，返回 (body, err, via, tokens, retry_after_s)。
-
-    用于串行 fallback；多返回一个 retry_after_s（429 时从 Retry-After 头取），
-    透传给 record_failure → set_cooldown 标记 authoritative。
-
-    这里也优先走上游流式（同 _sse_chat_once）：串行 fallback 本来就是「免费端点全挂了，
-    退到带 key 的额度型」的时候，那时是最不该浪费额度的时刻。
-    """
-    with _Gate(gw) as _gt:
-        if not _gt.ok:
-            return None, _busy_tuple(_gt.name)[1], None, 0, 1.0
-        return _chat_once_simple_inner(gw, payload, timeout)
-
-
-def _chat_once_simple_inner(gw, payload, timeout):
-    if gw.get("api_style") == "responses":
-        # _responses_once 返回 7 元组，这里要 5 元组 —— 以前直接 return 会让
-        # 上层解包 ValueError（responses 上游一旦走到串行 fallback 就崩）。
-        r7 = _responses_once(gw, payload, timeout)
-        return r7[0], r7[1], r7[2], r7[3], r7[6]
-    if gw.get("api_style") == "kiro":
-        r7 = _kiro_once(gw, payload, timeout)
-        return r7[0], r7[1], r7[2], r7[3], r7[6]
-    if UPSTREAM_STREAM and gw["name"] not in _NO_STREAM:
-        body, err, via, tk, cls, reason, ra, meta = _sse_once(gw, payload, timeout)
-        if body is not None:
-            return body, None, via, tk, None
-        low = (err or "").lower()
-        if not (cls == "client" and ("stream" in low or "unsupported" in low
-                                     or "not supported" in low)):
-            return None, err, None, 0, ra
-        _NO_STREAM.add(gw["name"])   # 这家不认 stream，登记后重走下面非流式
-    st, hdrs, body, err0 = _req_json(
-        gw["base"], "/v1/chat/completions", gw["key"],
-        timeout=timeout, method="POST", body=payload)
-    if err0 and st == 0:
-        return None, err0, None, 0, None
-    if st == 200 and isinstance(body, dict) and "choices" in body:
-        via = (hdrs or {}).get("X-Routed-Via") or gw["name"]
-        body["_routed_via"] = via
-        tokens = (body.get("usage") or {}).get("total_tokens", 0)
-        return body, None, via, tokens, None
-    err = _extract_err(body)
-    retry_after_s = None
-    if st == 429:
-        ra = (hdrs or {}).get("Retry-After") or (hdrs or {}).get("retry-after")
-        if ra:
-            try:
-                retry_after_s = float(ra)
-            except ValueError:
-                pass
-    if not err:
-        err = "HTTP %s" % st
-    return None, err, None, 0, retry_after_s
-
-
 # sticky 状态（内存，持久化可选）
 _STICKY = {}
 _STICKY_TTL = 30 * 60  # 30 分钟（FreeLLMAPI 同款）
@@ -3258,14 +3329,15 @@ def _h_embeddings(cap, args, dev):
     if endpoint_pref:
         matched = [g for g in gws if g["name"] == endpoint_pref]
         if not matched:
-            # 点名一个「已停用」的上游必须报错，不能静默换一家返回 200：
-            # 否则调用方会以为 agentrouter 在工作（实测踩到：指定 agentrouter 却拿到
-            # pollinations 的 openai-fast 还报 ok）。这就是「HTTP 200 ≠ 发生了一件事」。
+            # 与 llmgw.chat 一致：点名未知/已停用上游必须显式报错，不能静默换一家返回 200。
             off = {e["name"]: e.get("disabled_note", "") for e in KEYED_ENDPOINTS if e.get("disabled")}
             if endpoint_pref in off:
                 return R.error(cap, f"上游 {endpoint_pref} 已停用：{off[endpoint_pref]}",
                                device=dev.name, via=dev.via)
-        gws = matched or gws
+            return R.error(cap, "未知的上游 %s（可选：%s）"
+                           % (endpoint_pref, ", ".join(g["name"] for g in gws)),
+                           device=dev.name, via=dev.via)
+        gws = matched
 
     if not model:
         for g in gws:
@@ -3289,23 +3361,20 @@ def _h_embeddings(cap, args, dev):
         payload = {"model": model, "input": inputs}
         st, hdrs, body, _ = _req_json(g["base"], "/v1/embeddings", g["key"],
                                     timeout=timeout, method="POST", body=payload)
-        if st == 200 and isinstance(body, dict) and "data" in body:
+        if st == 200 and isinstance(body, dict) and body.get("data"):
             body["_routed_via"] = (hdrs or {}).get("X-Routed-Via") or g["name"]
             record_success(g["name"], model)
+            _update_health(g["name"], model, True)
             return R.success(cap, dev.name, via=dev.via, data={
                 "result": body, "endpoint": g["name"], "model": model,
                 "routed_via": body["_routed_via"]})
-        err = _extract_err(body)
-        attempts.append({"gateway": g["name"], "err": (err or "HTTP %s" % st)[:150]})
+        err = _extract_err(body) or ("HTTP %s" % st)
+        attempts.append({"gateway": g["name"], "err": err[:150]})
         cls = _classify_error(st, err)
         reason = _reason_for(cls)
-        record_failure(g["name"], model, err_text=err, reason=reason)
-        # 二次冷却只为把 429/5xx 标成阶梯；quota 已经由 record_failure 设成窗口冷却，别再覆盖
-        if cls != "quota":
-            if st == 429:
-                set_cooldown(g["name"], model, "429")
-            elif st >= 500:
-                set_cooldown(g["name"], model, "5xx")
+        # record_failure 已统一设置冷却并透传 Retry-After；不要再二次 set_cooldown 覆盖来源与时长
+        record_failure(g["name"], model, err_text=err, reason=reason,
+                       retry_after_s=_retry_after_of(hdrs))
     return R.error(cap, "全部候选失败：%s" % attempts, device=dev.name, via=dev.via)
 
 
@@ -3316,7 +3385,9 @@ def _h_probe(cap, args, dev):
     gws = discover_gateways()
     ep = args.get("endpoint")
     if ep:
-        gws = [g for g in gws if g["name"] == ep] or gws
+        gws = [g for g in gws if g["name"] == ep]
+        if not gws:
+            return R.error(cap, "未知的上游 %s" % ep, device=dev.name, via=dev.via)
     out = []
     for g in gws:
         cooled, _, _ = is_cooled(g["name"], model)
@@ -3337,9 +3408,10 @@ def _h_probe(cap, args, dev):
                                           "messages": [{"role": "user", "content": "hi"}],
                                           "max_tokens": 4})
         ttfb = round((_now() - t0) * 1000)
-        ok = st == 200
+        ok = st == 200 and isinstance(body, dict) and bool(body.get("choices"))
+        err_txt = _extract_err(body) or ("HTTP %s" % st)
         out.append({"gateway": g["name"], "ok": ok, "ttfb_ms": ttfb if ok else None,
-                    "http": st, "err": None if ok else str(body)[:120]})
+                    "http": st, "err": None if ok else err_txt[:120]})
         if ok:
             tok_per_sec = 0
             usage = (body or {}).get("usage") or {}
@@ -3349,35 +3421,35 @@ def _h_probe(cap, args, dev):
             record_success(g["name"], model, tokens=total_tok,
                            tok_per_sec=tok_per_sec, ttfb_ms=ttfb)
         else:
-            cls = _classify_error(st, str(body)[:120])
+            cls = _classify_error(st, err_txt)
             reason = _reason_for(cls)
-            record_failure(g["name"], model, err_text=str(body)[:120], reason=reason)
-            if cls != "quota" and st in (429, 500, 502, 503):
-                set_cooldown(g["name"], model, "429" if st == 429 else "5xx")
+            record_failure(g["name"], model, err_text=err_txt, reason=reason,
+                           retry_after_s=_retry_after_of(hdrs))
     return R.success(cap, dev.name, via=dev.via, data={"model": model, "probes": out})
 
 
 def _h_cooldowns(cap, args, dev):
     now = _now()
     items = []
-    for (gw, model), entry in list(_COOLDOWN.items()):
-        until = entry.get("until", 0)
-        if until <= now:
-            del _COOLDOWN[(gw, model)]
-            continue
-        items.append({"gateway": gw, "model": model if model != "*" else None,
-                      "reason": entry.get("source", "heuristic"),
-                      "remaining_s": round(until - now, 1),
-                      "hits_24h": len(entry.get("hits", []))})
-    # model-level bench
-    for mk, until in list(_MODEL_COOLDOWN.items()):
-        if until <= now:
-            _MODEL_COOLDOWN.pop(mk, None)
-            continue
-        items.append({"gateway": "*", "model": mk if mk != "*" else None,
-                      "reason": "model-benched",
-                      "remaining_s": round(until - now, 1),
-                      "hits_24h": 0})
+    with _LOCK:
+        for (gw, model), entry in list(_COOLDOWN.items()):
+            until = entry.get("until", 0)
+            if until <= now:
+                _COOLDOWN.pop((gw, model), None)
+                continue
+            items.append({"gateway": gw, "model": model if model != "*" else None,
+                          "reason": entry.get("source", "heuristic"),
+                          "remaining_s": round(until - now, 1),
+                          "hits_24h": len(entry.get("hits", []))})
+        # model-level bench
+        for mk, until in list(_MODEL_COOLDOWN.items()):
+            if until <= now:
+                _MODEL_COOLDOWN.pop(mk, None)
+                continue
+            items.append({"gateway": "*", "model": mk if mk != "*" else None,
+                          "reason": "model-benched",
+                          "remaining_s": round(until - now, 1),
+                          "hits_24h": 0})
     items.sort(key=lambda x: x["remaining_s"])
     return R.success(cap, dev.name, via=dev.via,
                      data={"cooldowns": items, "count": len(items)})
@@ -3722,6 +3794,9 @@ def _selftest():
     import copy as _copy
 
     # 备份并清空模块级状态，避免与真实持久化互相污染
+    real_state_path = _STATE_PATH
+    globals()["_STATE_PATH"] = os.path.join(
+        os.environ.get("TEMP") or "/tmp", "llmgw_selftest_state_%d.json" % os.getpid())
     saved = {
         "_COOLDOWN": _COOLDOWN.copy(), "_MODEL_COOLDOWN": _MODEL_COOLDOWN.copy(),
         "_MODEL_FAILURES": _MODEL_FAILURES.copy(), "_BANDIT": _BANDIT.copy(),
@@ -4677,6 +4752,12 @@ def _selftest():
         for name, val in saved.items():
             globals()[name].clear()
             globals()[name].update(val)
+        globals()["_STATE_PATH"] = real_state_path
+        try:
+            os.remove(os.path.join(os.environ.get("TEMP") or "/tmp",
+                                  "llmgw_selftest_state_%d.json" % os.getpid()))
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
