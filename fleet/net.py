@@ -74,8 +74,12 @@ def system_proxy_url():
         if v:
             if "://" not in v:
                 v = "http://" + v
-            return v, "系统代理(%s)=%s" % (scheme, v)
-    return None, "系统未设代理"
+            host, _port = parse_proxy(v)
+            # PAC 模式（如 gitport.pac）下 ProxyServer 常为空串，getproxies() 会
+            # 解析出 "http://" 这种无主机假地址；必须当「未设静态代理」处理。
+            if host:
+                return v, "系统代理(%s)=%s" % (scheme, v)
+    return None, "系统未设代理（或为 PAC 自动配置模式）"
 
 
 def reg_proxy_raw():

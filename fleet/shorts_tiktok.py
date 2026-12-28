@@ -8,7 +8,7 @@
     TikTok 网页端 /api/recommend/item_list 与 /api/explore/item_list 强制校验
     X-Gnarly + X-Dynosaur（纯 Python XBogus 请求只回空体），SSR /foryou 的
     __UNIVERSAL_DATA_FOR_REHYDRATION__ 里仅内嵌固定 2 条（边缘缓存）。
-    因此主链路用无头 Edge（--headless=new，走 127.0.0.1:3067 代理）打开
+    因此主链路用无头 Edge（--headless=new，走 _proxy_url() 动态解析的活代理）打开
     https://www.tiktok.com/explore ，由 TikTok 自己的前端 JS 完成签名请求，
     通过 CDP 拦截 api/explore/item_list 响应体并模拟滚轮加载更多批次；
     抓完即关闭浏览器并清理临时 profile，不留驻后台进程。
@@ -18,8 +18,9 @@
     https://v16-webapp.tiktok.com/...（以及 UrlList 里的 www.tiktok.com 跳转链）
     实测返回 206 video/mp4 且带 ftyp。这里每条候选都经过 Range 探测验证后才返回。
 
-流代理常量：
-    MEDIA_PROXY   = http://127.0.0.1:3067
+流代理解析：
+    media_proxy()  动态选路（net.resolve_proxy → proxycore.ensure_cached_proxy 自建 7891）
+    MEDIA_PROXY    兜底常量 http://127.0.0.1:3067（不再写死用于请求）
     PROXY_REFERER = https://www.tiktok.com/
     PROXY_UA      = 验证时使用的桌面 Chrome UA
 """
@@ -44,11 +45,40 @@ PROXY_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 MEDIA_PROXY = "http://127.0.0.1:3067"
 
 _PROXY = MEDIA_PROXY
+_PROXY_CACHE = {"ts": 0.0, "url": ""}
+
+
+def _proxy_url():
+    """动态解析可用出网代理：先走 net.resolve_proxy（自有7891/活着的系统代理），
+    都没有时用 proxycore.ensure_cached_proxy 按需拉起本地 sing-box 出海内核。"""
+    now = time.time()
+    if _PROXY_CACHE["url"] and now - _PROXY_CACHE["ts"] < 15.0:
+        return _PROXY_CACHE["url"]
+    url = ""
+    try:
+        url = net.resolve_proxy()[0] or ""
+    except Exception:
+        url = ""
+    if not url:
+        try:
+            from fleet import proxycore
+            url = proxycore.ensure_cached_proxy()[0] or ""
+        except Exception:
+            url = ""
+    _PROXY_CACHE["ts"] = now
+    _PROXY_CACHE["url"] = url or _PROXY
+    return _PROXY_CACHE["url"]
+
+
+def media_proxy():
+    """给流代理用的动态代理地址入口（避免 MEDIA_PROXY 常量写死过期端口）。"""
+    return _proxy_url()
 _EDGE_CANDIDATES = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 )
-_PROFILE_PARENT = r"E:\Temp"
+_PROFILE_PARENT = os.path.join(
+    os.path.splitdrive(os.path.dirname(os.path.abspath(__file__)))[0] + os.sep, "Temp")
 
 _LOCK = threading.RLock()
 _POOL = []            # 已验证可播的 item（按抓取顺序追加）
@@ -187,7 +217,7 @@ def _probe_url(url, is_video=True):
         headers["Range"] = "bytes=0-1023"
     for _attempt in range(2):
         try:
-            r = net.urlopen(url, headers=headers, timeout=10, proxy=_PROXY, fallback=False)
+            r = net.urlopen(url, headers=headers, timeout=10, proxy=_proxy_url(), fallback=False)
             try:
                 head = r.read(64 if is_video else 32)
                 st = r.status
@@ -292,7 +322,7 @@ def _harvest_raw(want_raw, time_budget=22.0):
         "--remote-debugging-port=0",
         "--window-size=1280,960",
         "--user-agent=" + PROXY_UA,
-        "--proxy-server=" + _PROXY,
+        "--proxy-server=" + _proxy_url(),
         "--user-data-dir=" + profile,
         "about:blank",
     ]
@@ -455,8 +485,9 @@ def _ssr_fallback(want):
     """兜底：纯 HTTP 抓 /foryou SSR 的 webapp.foryou.video.itemList（通常 2 条固定数据）。"""
     import http.cookiejar
     cj = http.cookiejar.CookieJar()
+    px = _proxy_url()
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": _PROXY, "https": _PROXY}),
+        urllib.request.ProxyHandler({"http": px, "https": px}),
         urllib.request.HTTPCookieProcessor(cj),
     )
     req = urllib.request.Request("https://www.tiktok.com/foryou", headers={
@@ -549,7 +580,7 @@ def fetch(count=20, cursor=None):
         next_cursor = _new_cursor(next_pos) if items else None
         if not items:
             next_cursor = None
-            notes.append("未抓到可验证播放的 TikTok 作品（请确认 127.0.0.1:3067 代理可用）")
+            notes.append("未抓到可验证播放的 TikTok 作品（出海代理不可用或 CDN 校验未过）")
         elif len(items) < want:
             notes.append("本次返回 %d/%d 条（部分候选直链探测未通过）" % (len(items), want))
         res = {"items": items, "cursor": next_cursor}
@@ -620,7 +651,7 @@ def _harvest_search_raw(keyword, want_raw=50, time_budget=15.0):
         "--remote-debugging-port=0",
         "--window-size=1280,960",
         "--user-agent=" + PROXY_UA,
-        "--proxy-server=" + _PROXY,
+        "--proxy-server=" + _proxy_url(),
         "--user-data-dir=" + profile,
         "about:blank",
     ]
@@ -911,7 +942,7 @@ def search(keyword, count=20, cursor=None):
                 if herr:
                     notes.append(herr)
                 elif raws:
-                    notes.append("搜索到 %d 条候选作品，但直链 Range 探测均未通过（请确认 127.0.0.1:3067 代理可用）" % len(raws))
+                    notes.append("搜索到 %d 条候选作品，但直链 Range 探测均未通过（出海代理 CDN 可达性异常）" % len(raws))
                 else:
                     notes.append("未搜索到候选作品")
 

@@ -25,6 +25,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 # 相对导入（作为 fleet 包成员）/ 独立运行 双兼容
@@ -925,6 +926,259 @@ def _main(argv):
         return 0 if ok else 1
     print(f"  未知命令：{cmd}")
     return 2
+
+
+# ------------------------------------------------------------------ 按需出海内核（无需 Karing GUI / 不动系统代理）
+# 适用场景：本机 Karing 装了但没开（3067 没人听），系统里挂着只代理 GitHub 的 PAC。
+# 直接借用 Karing 自带的 sing-box 内核二进制 + 本地缓存节点配置，在 127.0.0.1:7891
+# 起一个独立 mixed 入站（urltest 自动挑最快活节点），只供显式指定该端口的客户端用。
+
+_OUTBOUND_DIR = os.path.normpath(os.path.join(SB_DIR, "..", "..", "tmp", "outbound_core"))
+_ENSURE_LOCK = threading.Lock()
+_ENSURE_STATE = {"ts": 0.0, "ok": False, "note": ""}
+_NODE_TYPES = ("hysteria2", "vmess", "vless", "trojan", "shadowsocks", "ss", "anytls", "tuic")
+
+
+def _karing_files():
+    appdata = os.environ.get("APPDATA") or os.path.expanduser(r"~\AppData\Roaming")
+    base = os.path.join(appdata, "karing", "karing")
+    return (os.path.join(base, "service_core.json"),
+            os.path.join(base, "service.json"))
+
+
+def _karing_singbox_bin():
+    env_bin = os.environ.get("FLEET_SINGBOX_BIN") or ""
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    for cand in (r"C:\Program Files\Karing\karingService.exe",
+                 r"C:\Program Files (x86)\Karing\karingService.exe"):
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _probe_proxy_http(proxy_url, test_url="https://api.ipify.org?format=json", timeout=5.0):
+    from . import net
+    try:
+        r = net.urlopen(test_url, headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=timeout, proxy=proxy_url, fallback=False)
+        try:
+            code, body = r.status, r.read(512)
+        finally:
+            r.close()
+        return 200 <= code < 400 and len(body) > 0
+    except Exception:
+        return False
+
+
+def _free_tcp_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _prepare_outbound_core(port, run_dir):
+    """从 Karing 缓存配置筛出 TCP 可达节点，生成本地独立 sing-box 配置。返回 (core_path, svc_path, n_nodes)。"""
+    import concurrent.futures
+    src_core_p, src_svc_p = _karing_files()
+    if not os.path.isfile(src_core_p):
+        raise RuntimeError("找不到 Karing 缓存配置 %s" % src_core_p)
+    with open(src_core_p, encoding="utf-8-sig") as f:
+        src = json.load(f)
+    raw_nodes = [o for o in (src.get("outbounds") or [])
+                 if isinstance(o, dict) and o.get("type") in _NODE_TYPES
+                 and o.get("server") and o.get("server_port")]
+
+    def _check(o):
+        t0 = time.monotonic()
+        try:
+            with socket.create_connection((o["server"], int(o["server_port"])), timeout=2.0):
+                return int((time.monotonic() - t0) * 1000), o
+        except Exception:
+            return 10 ** 9, o
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
+        checked = list(ex.map(_check, raw_nodes))
+    checked.sort(key=lambda x: x[0])
+
+    nodes, tags, used_tags = [], [], set()
+    for ms, o in checked:
+        if ms >= 2000 or len(nodes) >= 14:
+            continue
+        c = dict(o)
+        c.pop("domain_resolver", None)
+        srv = str(c.get("server") or "")
+        try:
+            socket.inet_aton(srv)
+        except OSError:
+            try:
+                c["server"] = socket.getaddrinfo(srv, int(c["server_port"]), socket.AF_INET)[0][4][0]
+            except OSError:
+                continue
+        tag = str(c.get("tag") or ("node_%d" % len(nodes)))
+        if tag in used_tags:
+            tag = "%s_%d" % (tag, len(used_tags))
+        c["tag"] = tag
+        used_tags.add(tag)
+        tags.append(tag)
+        nodes.append(c)
+    if not nodes:
+        raise RuntimeError("缓存里 %d 个节点 TCP 全部不可达" % len(raw_nodes))
+
+    core = {
+        "log": {"level": "warn", "output": os.path.join(run_dir, "core.log")},
+        "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": int(port)}],
+        "outbounds": nodes + [
+            {"type": "direct", "tag": "direct"},
+            {"type": "urltest", "tag": "proxy_auto", "outbounds": tags,
+             "url": "http://www.gstatic.com/generate_204", "interval": "3m", "tolerance": 50},
+        ],
+        "route": {
+            "rules": [
+                {"ip_is_private": True, "outbound": "direct"},
+                {"domain_suffix": [".lan", ".local"], "outbound": "direct"},
+            ],
+            "final": "proxy_auto",
+        },
+    }
+    os.makedirs(run_dir, exist_ok=True)
+    core_p = os.path.join(run_dir, "core.json")
+    with open(core_p, "w", encoding="utf-8") as f:
+        json.dump(core, f, ensure_ascii=False, indent=2)
+
+    svc = {}
+    if os.path.isfile(src_svc_p):
+        try:
+            with open(src_svc_p, encoding="utf-8-sig") as f:
+                svc = dict(json.load(f) or {})
+        except Exception:
+            svc = {}
+    svc.update({
+        "control_port": str(_free_tcp_port()),
+        "base_dir": run_dir, "work_dir": run_dir, "cache_dir": run_dir,
+        "core_path": core_p,
+        "log_path": os.path.join(run_dir, "svc.log"),
+        "err_path": os.path.join(run_dir, "err.log"),
+        "id": "skynet-outbound-core",
+        "auto_connect_at_boot": False,
+        "auto_connect_after_launch": False,
+    })
+    svc_p = os.path.join(run_dir, "service.json")
+    with open(svc_p, "w", encoding="utf-8") as f:
+        json.dump(svc, f, ensure_ascii=False, indent=2)
+    return core_p, svc_p, len(nodes)
+
+
+def _owned_core_pid(run_dir):
+    pid_p = os.path.join(run_dir, "sb.pid")
+    try:
+        pid = int(open(pid_p, encoding="ascii").read().strip())
+    except Exception:
+        return None
+    if not IS_WIN:
+        return pid
+    try:
+        r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+                           capture_output=True, timeout=6, creationflags=0x08000000)
+        txt = r.stdout.decode("gbk", "replace")
+        if "karingService.exe" in txt or "sing-box.exe" in txt:
+            return pid
+    except Exception:
+        pass
+    return None
+
+
+def stop_outbound_core(port=MIXED_PORT):
+    """只停由 ensure_cached_proxy 拉起并登记在 sb.pid 里的核心，绝不杀别人的进程。"""
+    run_dir = os.path.normpath(os.path.abspath(_OUTBOUND_DIR))
+    pid = _owned_core_pid(run_dir)
+    if not pid:
+        return False, "没有登记的出海内核 PID"
+    try:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=8, creationflags=0x08000000)
+        else:
+            os.kill(pid, 15)
+    except Exception as e:
+        return False, "停止失败: %r" % (e,)
+    try:
+        os.remove(os.path.join(run_dir, "sb.pid"))
+    except OSError:
+        pass
+    return True, "已停止 pid=%d" % pid
+
+
+def ensure_cached_proxy(port=MIXED_PORT, force=False, timeout=14.0):
+    """确保本机 127.0.0.1:<port> 有可用出海代理。返回 (proxy_url_or_None, 说明)。
+
+    - 已有健康代理在监听：直接复用，不重启。
+    - 没有在跑：用 Karing 缓存节点 + 本机 sing-box 内核无窗拉起（不改系统代理、不开 GUI）。
+    - 拉起失败有 90s 退避，避免每次请求都重扫节点。
+    """
+    proxy_url = "http://127.0.0.1:%d" % int(port)
+    with _ENSURE_LOCK:
+        now = time.time()
+        if not force and _ENSURE_STATE["ok"] and is_running(port):
+            return proxy_url, _ENSURE_STATE["note"] or "本地出海内核已在监听"
+        if not force and not _ENSURE_STATE["ok"] and (now - _ENSURE_STATE["ts"]) < 90.0 and _ENSURE_STATE["note"]:
+            if not is_running(port):
+                return None, "上次出海内核拉起失败（退避中）：" + _ENSURE_STATE["note"]
+        if is_running(port):
+            if _probe_proxy_http(proxy_url):
+                _ENSURE_STATE.update(ts=time.time(), ok=True, note="复用已监听的 %s" % proxy_url)
+                return proxy_url, _ENSURE_STATE["note"]
+            # 端口被我们自己的旧实例占着但出海失败 → 先停旧实例重建
+            _stop_ok, _stop_msg = stop_outbound_core(port)
+            if not _stop_ok and is_running(port):
+                _ENSURE_STATE.update(ts=time.time(), ok=False, note="端口 %d 被未知进程占用且出海探测失败" % int(port))
+                return None, _ENSURE_STATE["note"]
+
+        run_dir = os.path.normpath(os.path.abspath(_OUTBOUND_DIR))
+        os.makedirs(run_dir, exist_ok=True)
+        sb_exe = find_exe()
+        ks_exe = _karing_singbox_bin()
+        if not sb_exe and not ks_exe:
+            _ENSURE_STATE.update(ts=time.time(), ok=False, note="找不到 sing-box 内核二进制")
+            return None, _ENSURE_STATE["note"]
+        try:
+            core_p, svc_p, n_nodes = _prepare_outbound_core(port, run_dir)
+        except Exception as e:
+            _ENSURE_STATE.update(ts=time.time(), ok=False, note="配置生成失败: %s" % e)
+            return None, _ENSURE_STATE["note"]
+
+        if sb_exe:
+            args = [sb_exe, "run", "-c", core_p]
+        else:
+            args = [ks_exe, "run2", "-s", svc_p, "-c", core_p, "-D", run_dir]
+        logf = open(os.path.join(run_dir, "stdout.log"), "ab")
+        try:
+            flags = 0x08000000  # CREATE_NO_WINDOW
+            if IS_WIN:
+                flags |= 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+                p = subprocess.Popen(args, cwd=run_dir, stdin=subprocess.DEVNULL,
+                                     stdout=logf, stderr=logf, creationflags=flags)
+            else:
+                p = subprocess.Popen(args, cwd=run_dir, stdin=subprocess.DEVNULL,
+                                     stdout=logf, stderr=logf, start_new_session=True)
+        except OSError as e:
+            logf.close()
+            _ENSURE_STATE.update(ts=time.time(), ok=False, note="进程拉起失败: %r" % (e,))
+            return None, _ENSURE_STATE["note"]
+        logf.close()
+        with open(os.path.join(run_dir, "sb.pid"), "w", encoding="ascii") as f:
+            f.write(str(p.pid))
+
+        deadline = time.time() + max(3.0, float(timeout))
+        while time.time() < deadline:
+            if is_running(port) and _probe_proxy_http(proxy_url, timeout=4.0):
+                note = "已用 %d 个缓存节点拉起独立 sing-box 于 %s（pid=%d）" % (n_nodes, proxy_url, p.pid)
+                _ENSURE_STATE.update(ts=time.time(), ok=True, note=note)
+                return proxy_url, note
+            time.sleep(0.8)
+        _ENSURE_STATE.update(ts=time.time(), ok=False,
+                             note="拉起后 %ds 内代理出海探测未通过（候选节点 %d 个）" % (int(timeout), n_nodes))
+        return None, _ENSURE_STATE["note"]
 
 
 if __name__ == "__main__":

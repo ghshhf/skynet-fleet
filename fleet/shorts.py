@@ -604,7 +604,12 @@ def _stream_opener(p):
     if p == "tiktok":
         proxy_url = ""
         try:
-            proxy_url = str(getattr(_get_mod("tiktok"), "MEDIA_PROXY", "") or "")
+            mod = _get_mod("tiktok")
+            fn = getattr(mod, "media_proxy", None)
+            if callable(fn):
+                proxy_url = str(fn() or "")
+            else:
+                proxy_url = str(getattr(mod, "MEDIA_PROXY", "") or "")
         except Exception:
             pass
         if not proxy_url:
