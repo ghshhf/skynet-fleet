@@ -32,7 +32,7 @@ _PROTO_MAP = {
     "vmess": "vmess", "vless": "vless", "trojan": "trojan",
     "ss": "shadowsocks", "shadowsocks": "shadowsocks",
     "shadowsocksr": "shadowsocks", "ssr": "shadowsocks",
-    "socks": "socks", "socks5": "socks", "http": "http",
+    "socks": "socks", "socks5": "socks", "socks5h": "socks", "http": "http",
     "https": "http", "tuic": "tuic", "hysteria": "hysteria2",
     "hysteria2": "hysteria2", "wireguard": "wireguard",
     "snell": "snell", "anytls": "anytls",
@@ -233,12 +233,15 @@ def _strip(v):
 def _mini_node(d, source):
     proto = _PROTO_MAP.get((d.get("type") or "").lower(),
                            (d.get("type") or "unknown").lower())
+    # extra 不能带 type/name/server/port，否则 to_outbound() 的 ob.update(extra)
+    # 会把 sing-box 类型改回 Clash 的 "ss" 并混入 name/port 字段。
+    extra = {k: v for k, v in d.items() if k not in ("name", "type", "server", "port")}
     return ProxyNode(d.get("name", ""), proto, d.get("server", ""),
-                     d.get("port", 0) or 0, d, source)
+                     d.get("port", 0) or 0, extra, source)
 
 
 _HOST_PORT = re.compile(
-    r"^(?P<host>\[[0-9A-Fa-f:.]+\]|[^:/?#]+):(?P<port>\d+)")
+    r"^(?P<host>\[[0-9A-Fa-f:.%]+\]|[^:/?#\[\]]+):(?P<port>\d+)$")
 
 
 def _link_name(uri, fallback):
@@ -255,33 +258,51 @@ def _link_name(uri, fallback):
 
 
 def _host_port(hostpart):
-    """`host:port` / `[::1]:port` → (host, port)；不合法返回 (None, 0)。"""
-    m = _HOST_PORT.match(hostpart)
+    """`host:port` / `[::1]:port` → (host, port)；不合法或端口越界返回 (None, 0)。"""
+    m = _HOST_PORT.match(hostpart or "")
     if not m:
         return None, 0
-    return m.group("host").strip("[]"), int(m.group("port"))
+    port = int(m.group("port"))
+    if not (1 <= port <= 65535):
+        return None, 0
+    return m.group("host").strip("[]"), port
+
+
+def _split_link(uri):
+    """用 urlsplit 拆链接 → (auth 原文, host, port, query)；不合法返回 None。
+
+    旧的 `[^@]*@` + `[^:/?#]+` 正则遇到 IPv6 字面量（`[::1]:1080`）或密码里带
+    原始 `@` 就整条丢节点；urlsplit 走标准 netloc 解析，支持 `[v6]` 与最后一个 `@`。
+    """
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(uri)
+        port = u.port
+    except ValueError:
+        return None
+    if not u.hostname or not port or not (1 <= port <= 65535):
+        return None
+    auth = u.netloc.rpartition("@")[0] if "@" in u.netloc else None
+    return auth, u.hostname, port, u.query
 
 
 def _parse_vless_trojan(uri, proto):
     """vless:// / trojan:// / socks:// / http:// 这类 `scheme://user@host:port?query#name`"""
-    m = re.match(r"^(?P<scheme>\w+)://(?P<auth>[^@]*)@(?P<host>[^:/?#]+):(?P<port>\d+)", uri)
-    if not m:
+    parsed = _split_link(uri)
+    if not parsed or parsed[0] is None:
         return None
-    auth = m.group("auth")
+    _auth, host, port, query = parsed
     extra = {}
-    query = ""
-    if "?" in uri:
-        query = uri.split("?", 1)[1].split("#")[0]
     for kv in query.split("&"):
         if "=" in kv:
             k, v = kv.split("=", 1)
             extra[k] = unquote(v)   # 参数是 URL 编码的（path=%2Fws → /ws）
-    if proto == "vless" and auth:
-        extra.setdefault("uuid", unquote(auth))
-    elif proto == "trojan" and auth:
-        extra.setdefault("password", unquote(auth))
-    elif proto in ("socks", "http") and auth:
-        cred = unquote(auth)
+    if proto == "vless" and _auth:
+        extra.setdefault("uuid", unquote(_auth))
+    elif proto == "trojan" and _auth:
+        extra.setdefault("password", unquote(_auth))
+    elif proto in ("socks", "http") and _auth:
+        cred = unquote(_auth)
         if ":" not in cred:
             cred = _b64decode(cred) or cred   # socks://base64(user:pass)@ 也常见
         if ":" in cred:
@@ -289,9 +310,8 @@ def _parse_vless_trojan(uri, proto):
             extra["username"], extra["password"] = u, p
         elif cred:
             extra["username"] = cred
-    name = _link_name(uri, f"{proto}-{m.group('host')}")
-    return ProxyNode(name, proto, m.group("host"),
-                     int(m.group("port")), extra, "v2ray-link")
+    name = _link_name(uri, f"{proto}-{host}")
+    return ProxyNode(name, proto, host, port, extra, "v2ray-link")
 
 
 def _parse_hysteria2(uri):
@@ -301,11 +321,11 @@ def _parse_hysteria2(uri):
     常用参数：sni / insecure / obfs(salamander) / obfs-password / upmbps / downmbps /
     ports(多端口) / alpn / pinSHA256 / ip_version。
     """
-    m = re.match(r"^(?P<scheme>hysteria2|hy2)://(?P<password>[^@/?#]+)@(?P<host>[^:/?#]+):(?P<port>\d+)", uri)
-    if not m:
+    parsed = _split_link(uri)
+    if not parsed or not parsed[0]:
         return None
-    extra = {"password": unquote(m.group("password"))}
-    query = uri.split("?", 1)[1].split("#")[0] if "?" in uri else ""
+    _auth, host, port, query = parsed
+    extra = {"password": unquote(_auth)}
     for kv in query.split("&"):
         if "=" not in kv:
             continue
@@ -316,9 +336,8 @@ def _parse_hysteria2(uri):
         extra.setdefault("servername", extra["sni"])
     if extra.get("insecure") in ("1", "true", "True"):
         extra["skip-cert-verify"] = True
-    name = _link_name(uri, f"hy2-{m.group('host')}")
-    return ProxyNode(name, "hysteria2", m.group("host"),
-                     int(m.group("port")), extra, "v2ray-link")
+    name = _link_name(uri, f"hy2-{host}")
+    return ProxyNode(name, "hysteria2", host, port, extra, "v2ray-link")
 
 
 def parse_v2ray_links(text, source="v2ray"):
@@ -336,7 +355,7 @@ def parse_v2ray_links(text, source="v2ray"):
         try:
             if scheme == "vmess":
                 n = _parse_vmess(u)
-            elif scheme in ("vless", "trojan", "socks", "socks5", "http", "https"):
+            elif scheme in ("vless", "trojan", "socks", "socks5", "socks5h", "http", "https"):
                 n = _parse_vless_trojan(u, _PROTO_MAP.get(scheme, scheme))
             elif scheme in ("ss", "shadowsocks"):
                 n = _parse_ss(u)
@@ -452,8 +471,9 @@ def parse_subscription(raw, fmt=None, source="subscription"):
             return parse_singbox_json(raw, source)
         except Exception:
             pass
-    # 含 vmess:// vless:// hysteria2:// 等链接 → 链接串
-    if re.search(r"^(vmess|vless|trojan|ss|socks|http|hysteria2|hy2)s?://", raw, re.M):
+    # 含 vmess:// vless:// socks5:// hysteria2:// 等链接 → 链接串
+    # 旧正则 `socks` + `s?` 匹配不到 `socks5://`，整条订阅掉到 YAML 分支返回空。
+    if re.search(r"^(vmess|vless|trojan|ss|socks5h|socks5?|https?|hysteria2|hy2)://", raw, re.M | re.I):
         return parse_v2ray_links(raw, source)
     # 否则当 Clash YAML
     if fmt == "clash" or raw.lstrip().startswith("proxies:") or "proxies:" in raw[:4000]:
@@ -562,15 +582,21 @@ def probe_node(node, timeout=3.0):
     except (OSError, UnicodeError, ValueError):
         infos = []
     ok = False
+    rtt_ms = -1
     for fam, typ, proto, _canon, sa in infos:
         remain = timeout - (time.monotonic() - t0)
         if remain <= 0:
             break
-        sock = socket.socket(fam, typ, proto)
+        try:
+            sock = socket.socket(fam, typ, proto)
+        except OSError:
+            continue
         sock.settimeout(remain)
+        t_conn = time.monotonic()
         try:
             sock.connect(sa)
             ok = True
+            rtt_ms = round((time.monotonic() - t_conn) * 1000, 1)
         except (OSError, socket.timeout):
             ok = False
         finally:
@@ -581,7 +607,7 @@ def probe_node(node, timeout=3.0):
         if ok:
             break
     if ok:
-        node.latency_ms = round((time.monotonic() - t0) * 1000, 1)
+        node.latency_ms = rtt_ms
         node.ok = True
     else:
         node.latency_ms = -1
@@ -590,13 +616,42 @@ def probe_node(node, timeout=3.0):
 
 
 def probe_all(nodes, timeout=3.0, max_workers=16):
-    """对节点列表逐个测速（纯顺序，避免引入线程依赖；节点多时可改并发）。"""
-    for n in nodes:
-        probe_node(n, timeout)
+    """并发测速（ThreadPoolExecutor 随用随关，保持返回顺序与原列表就地更新）。
+
+    旧实现完全忽略 `max_workers` 纯串行跑，32 个超时节点按 timeout=3s 要干等 96s，
+    `proxy.test`/`proxy.pick` 在普通订阅规模下就会卡到不可用。
+    """
+    nodes = list(nodes)
+    if not nodes:
+        return nodes
+    try:
+        workers = max(1, min(int(max_workers or 1), len(nodes)))
+    except (TypeError, ValueError):
+        workers = min(16, len(nodes))
+    if workers == 1:
+        for n in nodes:
+            probe_node(n, timeout)
+        return nodes
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="proxymgr-probe") as ex:
+        list(ex.map(lambda n: probe_node(n, timeout), nodes))
     return nodes
 
 
 # ───────────────────────── 规则集 + 路由 ─────────────────────────
+
+def _clean_host(v):
+    """去掉 host 两端空白、端口或 IPv6 方括号：`[::1]:443`/`[::1]`→`::1`，`a.com:443`→`a.com`。"""
+    s = (v or "").strip()
+    if s.startswith("["):
+        end = s.find("]")
+        return s[1:end] if end > 0 else s
+    if s.count(":") == 1:
+        h, _, p = s.partition(":")
+        if p.isdigit():
+            return h
+    return s
+
 
 def _as_list(v):
     """规则字段归一成列表：sing-box rule-set 允许 `"domain_suffix": "x.com"` 单值写法。
@@ -630,9 +685,9 @@ class RuleSet:
         for rule in (data.get("rules") or []):
             if not isinstance(rule, dict):
                 continue
-            self.domains.update(x.lower() for x in _as_list(rule.get("domain")))
-            self.domain_suffix.update(x.lower() for x in _as_list(rule.get("domain_suffix")))
-            self.domain_keyword.update(x.lower() for x in _as_list(rule.get("domain_keyword")))
+            self.domains.update(x.lower() for x in _as_list(rule.get("domain")) if isinstance(x, str))
+            self.domain_suffix.update(x.lower() for x in _as_list(rule.get("domain_suffix")) if isinstance(x, str))
+            self.domain_keyword.update(x.lower() for x in _as_list(rule.get("domain_keyword")) if isinstance(x, str))
             for c in _as_list(rule.get("ip_cidr")):
                 try:
                     self.ip_cidrs.append(ipaddress.ip_network(c, strict=False))
@@ -640,8 +695,9 @@ class RuleSet:
                     pass
 
     def matches_domain(self, host):
+        # 旧写法 `.split(":")[0]` 会把 IPv6（`2001:db8::1`/`[::1]`）截成 `2001` 或 `[`。
         # rstrip(".")：FQDN 写法 `taobao.com.` 是合法的，不去掉尾点会漏匹配、被送去代理。
-        host = (host or "").strip().lower().split(":")[0].rstrip(".")
+        host = _clean_host(host).lower().rstrip(".")
         if not host:
             return False
         if host in self.domains:
@@ -657,7 +713,7 @@ class RuleSet:
 
     def matches_ip(self, ip):
         try:
-            addr = ipaddress.ip_address(ip)
+            addr = ipaddress.ip_address(_clean_host(ip))
         except ValueError:
             return False
         return any(addr in net for net in self.ip_cidrs)
@@ -684,12 +740,18 @@ class RouteTable:
         [{rule_set:["geosite:apple-cn"], outbound:"direct", name:"苹果"}]
         其中 geosite:/geoip: 前缀映射到已加载的 _index。
         """
-        for r in spec:
+        for r in spec or []:
+            if not isinstance(r, dict):
+                continue
             outbound = r.get("outbound", self.default)
             name = r.get("name")
-            for rs_tag in r.get("rule_set", []):
-                tag = rs_tag.split(":", 1)[1] if ":" in rs_tag else rs_tag
-                rs = self._index.get(tag)
+            # sing-box 允许 `"rule_set": "tag"` 单字符串写法；直接 for 字符串会逐字符拆散，
+            # `rule_set: None` 则抛 TypeError。统一走 _as_list 归一。
+            for rs_tag in _as_list(r.get("rule_set")):
+                if not isinstance(rs_tag, str) or not rs_tag:
+                    continue
+                tag = rs_tag.split(":", 1)[1] if rs_tag.startswith(("geosite:", "geoip:")) else rs_tag
+                rs = self._index.get(rs_tag) or self._index.get(tag)
                 if rs:
                     self.rules.append((rs, outbound, name))
                 # 未加载的 rule_set 跳过（不报错，规则是数据不是代码）
@@ -698,7 +760,9 @@ class RouteTable:
         for rs, outbound, name in self.rules:
             if host and rs.matches_domain(host):
                 return outbound, name
-            if ip and rs.matches_ip(ip):
+            # host 传的就是 IP 字面量（含 `[::1]` / `192.168.1.1:80`）时也按 IP 规则匹配，
+            # 原来只查显式 `ip=` 参数，导致 host 填本机/内网 IP 反被判去代理。
+            if (ip or host) and rs.matches_ip(ip or host):
                 return outbound, name
         return self.default, None
 
@@ -710,14 +774,20 @@ class RouteTable:
 # ───────────────────────── 选优 ─────────────────────────
 
 def pick_best(nodes, prefer="latency", only_ok=True):
-    """按延迟选最优节点。only_ok 时只从可达节点里选。"""
+    """按延迟选最优节点。only_ok 时只从可达节点里选；不可达节点永远排在可达之后。"""
     cand = [n for n in nodes if (not only_ok) or (n.ok is True)]
     if not cand:
-        cand = [n for n in nodes if n.latency_ms is not None and n.latency_ms >= 0]
+        cand = [n for n in nodes if n.latency_ms is not None and n.latency_ms >= 0 and n.ok is not False]
+    if not cand:
+        cand = [n for n in nodes if n.ok is not False]
     if not cand:
         return None
     if prefer == "latency":
-        cand.sort(key=lambda n: n.latency_ms if n.latency_ms is not None else 1e9)
+        # 不可达节点 latency_ms=-1，若只按数值升序排会排在 50ms 活节点前面。
+        cand.sort(key=lambda n: (
+            0 if n.ok is True else 1,
+            n.latency_ms if (n.latency_ms is not None and n.latency_ms >= 0) else 1e9,
+        ))
     return cand[0]
 
 
@@ -979,12 +1049,29 @@ proxies:
 
     # 15b) 默认路由：本机/局域网（含 IPv6）必须直连；FQDN 尾点不能漏匹配
     rt = default_routetable()
-    chk(rt.decision(ip="::1")[0] == "direct", "IPv6 回环直连（原来 ::1 被判去代理）")
-    chk(rt.decision(ip="fe80::1")[0] == "direct", "IPv6 链路本地直连")
-    chk(rt.decision(ip="192.168.1.5")[0] == "direct", "IPv4 局域网直连")
-    chk(rt.decision(host="localhost")[0] == "direct", "localhost 直连")
-    chk(rt.decision(host="taobao.com.")[0] == "direct", "FQDN 尾点仍命中国内直连")
-    chk(rt.decision(host="google.com")[0] == "proxy", "海外站点仍走代理")
+    # decision() 返回 dict（proxy.rules 设备以 **dec 展开），这里不能按 tuple 用 [0] 索引。
+    chk(rt.decision(ip="::1")["outbound"] == "direct", "IPv6 回环直连（原来 ::1 被判去代理）")
+    chk(rt.decision(ip="fe80::1")["outbound"] == "direct", "IPv6 链路本地直连")
+    chk(rt.decision(ip="192.168.1.5")["outbound"] == "direct", "IPv4 局域网直连")
+    chk(rt.decision(host="localhost")["outbound"] == "direct", "localhost 直连")
+    chk(rt.decision(host="taobao.com.")["outbound"] == "direct", "FQDN 尾点仍命中国内直连")
+    chk(rt.decision(host="google.com")["outbound"] == "proxy", "海外站点仍走代理")
+    chk(rt.decision(host="[::1]:443")["outbound"] == "direct", "host 传 IPv6+端口也直连")
+
+    # 18) 选优/解析/规则回归：死节点 -1ms 不抢跑、socks5 自动识别、IPv6 链接、字符串 rule_set
+    _live = ProxyNode("live", "socks", "127.0.0.1", 1080)
+    _live.ok, _live.latency_ms = True, 50.0
+    _dead = ProxyNode("dead", "socks", "127.0.0.1", 1081)
+    _dead.ok, _dead.latency_ms = False, -1
+    chk(pick_best([_live, _dead], only_ok=False) is _live, "only_ok=False 时死节点(-1ms)不压过活节点")
+    _s5 = parse_subscription("socks5://u:p@127.0.0.1:1080#s5")
+    chk(len(_s5) == 1 and _s5[0].proto == "socks", "parse_subscription 自动识别 socks5://")
+    _v6l = parse_v2ray_links("vless://u@[::1]:443#v6")
+    chk(len(_v6l) == 1 and _v6l[0].server == "::1", "vless IPv6 链接解析")
+    _rt_s = RouteTable()
+    _rt_s._index[rs_single.tag] = rs_single
+    _rt_s.from_spec([{"rule_set": "t", "outbound": "direct"}])
+    chk(len(_rt_s.rules) == 1, "from_spec 接受单字符串 rule_set")
 
     # 16) 多行折行的整段 base64 订阅也要能救回（base64 CLI 默认 76 列折行）
     import textwrap

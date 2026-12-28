@@ -140,38 +140,65 @@ def ci_fetch(run_id=None, timeout=300):
     if not which("gh"):
         return False, "没找到 gh（GitHub CLI）。要么装 gh，要么网页手动下 artifact"
     if not run_id:
-        rc, out, _ = _safe_run(
+        rc, out, err = _safe_run(
             ["gh", "run", "list", "--workflow=build-gitport.yml",
              "--status=success", "--limit", "1",
              "--json", "databaseId,headSha,createdAt"],
             timeout=60, cwd=_REPO_ROOT)
+        if rc != 0:
+            return False, f"查 CI 运行记录失败（rc={rc}）：{((err or '') or (out or '')).strip()[:200]}"
         try:
             rows = json.loads(out or "[]")
         except ValueError:
             return False, f"查 CI 运行记录失败（rc={rc}）：{(out or '')[:200]}"
-        if not rows:
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict) or not rows[0].get("databaseId"):
             return False, "build-gitport 还没有一次成功运行——先让它绿，再来拿"
         run_id = str(rows[0]["databaseId"])
+    # 先下到独立暂存目录，验出 exe 后再替换旧产物。
+    # 旧实现下载前就清空 dist 里的 exe/dll：一旦下载超时/失败或产物不对，
+    # 原本能跑的 gitport-github.exe 也没了。暂存目录与 dist 同盘，最后可原子替换。
+    import shutil
+    import tempfile
     os.makedirs(CI_DIST_DIR, exist_ok=True)
-    # 只清 exe/dll，不整个删目录（万一里面有人放的 sites.toml 之类）
-    for name in os.listdir(CI_DIST_DIR):
-        if name.lower().endswith((".exe", ".dll")):
+    stage = tempfile.mkdtemp(prefix=".ci-dl-", dir=CI_DIST_DIR)
+    try:
+        rc, out, err = _safe_run(
+            ["gh", "run", "download", str(run_id), "-n", "build-gitport-windows",
+             "-D", stage],
+            timeout=timeout, cwd=_REPO_ROOT)
+        if rc != 0:
+            return False, f"下载 artifact 失败（run {run_id}）：{((err or '') or (out or '')).strip()[:300]}"
+        found = []
+        for root, _dirs, files in os.walk(stage):
+            for fn in files:
+                if fn.lower() == "gitport-github.exe":
+                    found.append(os.path.join(root, fn))
+        if not found:
+            got = []
+            for root, _dirs, files in os.walk(stage):
+                got += files
+            return False, f"产物里没有 gitport-github.exe，实际解出：{got[:10]}"
+        # 有的 zip 套了一层目录：挑路径最浅的 exe 落到 dist 根目录
+        src_exe = sorted(found, key=lambda p: (p.count(os.sep), len(p)))[0]
+        exe = os.path.join(CI_DIST_DIR, "gitport-github.exe")
+        tmp_exe = os.path.join(CI_DIST_DIR, ".gitport-github.exe.new")
+        shutil.copyfile(src_exe, tmp_exe)
+        os.replace(tmp_exe, exe)
+        # 替换成功后再清其它残留 exe/dll，绝不在下载前毁旧文件
+        for name in os.listdir(CI_DIST_DIR):
+            if name.lower().endswith((".exe", ".dll")) and os.path.normpath(os.path.join(CI_DIST_DIR, name)) != os.path.normpath(exe):
+                try:
+                    os.remove(os.path.join(CI_DIST_DIR, name))
+                except OSError:
+                    pass
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        leftover_new = os.path.join(CI_DIST_DIR, ".gitport-github.exe.new")
+        if os.path.isfile(leftover_new):
             try:
-                os.remove(os.path.join(CI_DIST_DIR, name))
+                os.remove(leftover_new)
             except OSError:
                 pass
-    rc, out, err = _safe_run(
-        ["gh", "run", "download", str(run_id), "-n", "build-gitport-windows",
-         "-D", CI_DIST_DIR],
-        timeout=timeout, cwd=_REPO_ROOT)
-    if rc != 0:
-        return False, f"下载 artifact 失败（run {run_id}）：{((out or '') + (err or '')).strip()[:300]}"
-    exe = os.path.join(CI_DIST_DIR, "gitport-github.exe")
-    if not os.path.isfile(exe):
-        got = []
-        for root, _dirs, files in os.walk(CI_DIST_DIR):
-            got += files
-        return False, f"产物里没有 gitport-github.exe，实际解出：{got[:10]}"
     mb = os.path.getsize(exe) / 1048576
     return True, f"run {run_id} 已落地 {exe}（{mb:.2f} MB）"
 
@@ -195,7 +222,9 @@ def _safe_run(cmd, timeout=10, cwd=None):
         r = _fleet_text.run(cmd, timeout=timeout, cwd=cwd)
     except Exception as e:
         return -1, "", str(e)
-    return r.returncode, (r.stdout or "") + (r.stderr or ""), ""
+    # 原来把 stderr 拼进 out 且 err 恒为空：gh 往 stderr 打一行升级提示，
+    # ci_fetch 的 json.loads(stdout+stderr) 就直接解析失败。
+    return r.returncode, (r.stdout or ""), (r.stderr or "")
 
 
 
@@ -400,19 +429,38 @@ def git_proxy(on):
     """
     val = f"http://{PROXY_ADDR}" if on else None
     doms = _git_proxy_domains()
+    target_keys = {_GIT_PROXY_KEY.format(host=d).lower() for d in doms}
+    proxy_val = f"http://{PROXY_ADDR}"
     try:
         # 无论开关，都先清全局键：老版本留下的全局代理会让"按域名"形同虚设。
         for k in ("http.proxy", "https.proxy"):
             _fleet_text.run(["git", "config", "--global", "--unset", k],
                 timeout=10)  # 不存在时返回非 0，忽略
 
+        # 清理本模块管理过的作用域键（值指向 PROXY_ADDR 或域名在当前受管表里）：
+        # sites.toml 删掉某域名后再 on/off，旧实现只遍历当前 doms，残留旧域名的 git 代理永远清不掉。
+        # 只动指向本代理或当前受管域名的键，用户的其它私人 git 代理不碰。
+        r_all = _fleet_text.run(["git", "config", "--global", "--get-regexp", r"^http\..*\.proxy$"],
+                                timeout=10)
+        if r_all.returncode == 0:
+            for line in (r_all.stdout or "").splitlines():
+                parts = line.split(None, 1)
+                if not parts:
+                    continue
+                k = parts[0]
+                v = parts[1].strip() if len(parts) > 1 else ""
+                kl = k.lower()
+                managed = (v == proxy_val) or (kl in target_keys)
+                if managed and (not on or kl not in target_keys):
+                    _fleet_text.run(["git", "config", "--global", "--unset-all", k], timeout=10)
+
         if on:
             for d in doms:
-                _fleet_text.run(["git", "config", "--global",
+                _fleet_text.run(["git", "config", "--global", "--replace-all",
                     _GIT_PROXY_KEY.format(host=d), val], timeout=10, check=True)
         else:
             for d in doms:
-                _fleet_text.run(["git", "config", "--global", "--unset",
+                _fleet_text.run(["git", "config", "--global", "--unset-all",
                     _GIT_PROXY_KEY.format(host=d)], timeout=10)
         n = len(doms) if on else 0
         scope = ("仅 " + ", ".join(doms[:3]) + ("…" if len(doms) > 3 else "")) if on else ""
@@ -455,18 +503,36 @@ def sites_domains():
         if s and s not in domains:
             domains.append(s)
 
+    def _strs(v):
+        if isinstance(v, str):
+            yield v
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                if isinstance(x, str):
+                    yield x
+
     def _coerce(v):
         """把 toml 里的各种形态归一成域名串：str 直接加；dict 取 patterns/domain 键。"""
         if isinstance(v, str):
             _add(v)
         elif isinstance(v, dict):
             # 旧格式 [[sites.groups]] 每个元素是 {pool, patterns}
-            pats = v.get("patterns") or v.get("pattern") or []
-            if isinstance(pats, str):
-                _add(pats)
-            else:
-                for p in pats:
-                    _add(p)
+            for p in _strs(v.get("patterns") or v.get("pattern")):
+                _add(p)
+        elif isinstance(v, list):
+            for item in v:
+                _coerce(item)
+
+    def _add_whitelist(wl):
+        # whitelist 既可能是 {host = "154"} 表，也可能是 ["host1", ...] 列表；
+        # 旧代码无条件 .keys()，遇到列表直接 AttributeError 炸掉整个 PAC/状态查询。
+        if isinstance(wl, dict):
+            for w in wl:
+                if isinstance(w, str):
+                    _add(w)
+        else:
+            for w in _strs(wl):
+                _add(w)
 
     if parsed and isinstance(parsed.get("sites"), list):
         for blk in parsed["sites"]:
@@ -477,23 +543,28 @@ def sites_domains():
             seeds = blk.get("seeds")
             if isinstance(seeds, list) and not seeds:
                 continue
-            for d in (blk.get("domains") or []):
+            for d in _strs(blk.get("domains")):
                 _add(d)
             # groups 可能是字符串列表（新）或嵌套表数组（旧：含 patterns）
-            for g in (blk.get("groups") or []):
-                _coerce(g)
-            for p in (blk.get("patterns") or []):
+            _coerce(blk.get("groups"))
+            for p in _strs(blk.get("patterns")):
                 _add(p)
-            for w in (blk.get("whitelist") or {}).keys():
-                _add(w)
+            _add_whitelist(blk.get("whitelist"))
+        # SITES_EXAMPLE.toml 的 `[whitelist]` 是**顶层表**（tomllib 键在顶层，不在某个
+        # sites 块里），原来只查 blk["whitelist"]，这批受管域名被整个漏掉。
+        if "whitelist" in parsed:
+            _add_whitelist(parsed.get("whitelist"))
     else:
         # 正则兜底：抓 domains = [...] / groups = [...] / patterns = [...] 数组里的引号串
         for arr_key in ("domains", "groups", "patterns"):
             for m in re.finditer(rf"{arr_key}\s*=\s*\[(.*?)\]", text, re.S):
                 for s in re.findall(r"[\"']([^\"']+)[\"']", m.group(1)):
                     _add(s)
-        for m in re.finditer(r"\[whitelist\](.*?)(?:\n\[|\Z)", text, re.S):
+        for m in re.finditer(r"\[(?:[\w-]+\.)?whitelist\](.*?)(?:\n\[|\Z)", text, re.S):
             for s in re.findall(r"[\"']?([\w.\-*]+)[\"']?\s*=", m.group(1)):
+                _add(s)
+        for m in re.finditer(r"whitelist\s*=\s*\[(.*?)\]", text, re.S):
+            for s in re.findall(r"[\"']([^\"']+)[\"']", m.group(1)):
                 _add(s)
     return domains
 
@@ -512,12 +583,14 @@ def pac_script():
         if d.startswith("*."):
             base = d[2:]
             lines.append(
-                f'    if (shExpMatch(host, "{d}") || shExpMatch(host, "{base}"))'
+                f"    if (shExpMatch(host, {json.dumps(d, ensure_ascii=False)}) || "
+                f"shExpMatch(host, {json.dumps(base, ensure_ascii=False)}))"
                 f" {{ return \"PROXY {PROXY_ADDR}\"; }}"
             )
         else:
             lines.append(
-                f'    if (shExpMatch(host, "{d}")) {{ return "PROXY {PROXY_ADDR}\"; }}'
+                f"    if (shExpMatch(host, {json.dumps(d, ensure_ascii=False)})) "
+                f"{{ return \"PROXY {PROXY_ADDR}\"; }}"
             )
     lines.append('    return "DIRECT";')
     lines.append("}")
@@ -577,7 +650,9 @@ def backup_proxy_reg(path=None, key=None):
     if cur is None:
         return False
     try:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
+        parent = os.path.dirname(p)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(p, "w", encoding="utf-8") as f:
             json.dump(cur, f, ensure_ascii=False)
         return True
@@ -636,6 +711,8 @@ def _reg_proxy(on, pac_path=None, dry_run=False):
     try:
         if on and pac_path:
             has_backup = backup_proxy_reg()
+            if not has_backup:
+                return False, "系统代理原设置备份失败，已取消修改（避免关闭时无法恢复原代理）"
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _PROXY_KEY,
                                 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 1)

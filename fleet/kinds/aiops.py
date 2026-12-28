@@ -362,15 +362,31 @@ class AgentOps(BaseDevice):
 
     def _whoami(self, a):
         cp = _codex_path()
-        cfg = os.path.expanduser("~/.codex/config.toml")
+        home = os.environ.get("FLEET_CODEX_HOME") or os.environ.get("CODEX_HOME")
+        cfg = (os.path.join(os.path.abspath(os.path.expanduser(home)), "config.toml")
+               if home else os.path.expanduser("~/.codex/config.toml"))
+        # 契约：provider 键保留为 None 作占位（与 model_provider 不重复），值放 model_provider。
         out = {"codex_cli": cp, "config": cfg, "exists": os.path.exists(cfg),
-               "provider": None, "model": None}
+               "provider": None, "model_provider": None, "model": None}
         if out["exists"]:
-            txt = open(cfg, encoding="utf-8", errors="replace").read()
+            with open(cfg, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            data = None
+            try:
+                import tomllib
+                data = tomllib.loads(txt)
+            except Exception:                       # noqa: BLE001
+                data = None
             for key in ("model_provider", "model"):
-                m = re.search(r'^%s\s*=\s*"([^"]*)"' % key, txt, re.M)
-                if m:
-                    out[key] = m.group(1)
+                val = data.get(key) if isinstance(data, dict) else None
+                if not isinstance(val, str) or not val:
+                    m = re.search(r'^\s*%s\s*=\s*["\']([^"\']+)["\']' % key, txt, re.M)
+                    val = m.group(1) if m else None
+                if val:
+                    out[key] = val
+        # config.toml 不存在或未写 model_provider 时，codex 实际走内置默认 provider「openai」。
+        if not out["model_provider"]:
+            out["model_provider"] = "openai"
         return out
 
     # ------------------------------------------------------------ 干活

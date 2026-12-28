@@ -29,14 +29,146 @@ import re
 import socket
 import threading
 import time
+import urllib.error
 from . import endpoints
+from . import net
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 
 try:
     import requests
-except Exception:                      # 没装 requests 时退化成"只探端口"，不整体炸
+except Exception:                      # 没装 requests 时走 _StdlibHttp（net.urlopen 完整 HTTP 回退）
     requests = None
+
+
+class _StdlibResp:
+    """requests.Response 薄壳：status_code / headers / content / text / json / iter_lines。"""
+
+    def __init__(self, status_code, headers, body):
+        self.status_code = int(status_code or 0)
+        self.headers = dict(headers or {})
+        self.content = body or b""
+
+    @property
+    def text(self):
+        ct = ""
+        for k, v in self.headers.items():
+            if str(k).lower() == "content-type":
+                ct = str(v or "")
+                break
+        m = re.search(r"charset=([\w\-]+)", ct, re.I)
+        enc = m.group(1) if m else "utf-8"
+        try:
+            return self.content.decode(enc, "replace")
+        except LookupError:
+            return self.content.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+    def iter_lines(self, decode_unicode=False):
+        lines = self.text.splitlines() if decode_unicode else self.content.splitlines()
+        for ln in lines:
+            yield ln
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class _StdlibStreamResp(_StdlibResp):
+    """stream=True 时的响应壳：iter_lines 从连接逐行读（SSE 可用），用完须 close。"""
+
+    def __init__(self, raw, status_code, headers):
+        self._raw = raw
+        self.status_code = int(status_code or 0)
+        self.headers = dict(headers or {})
+        self.content = b""
+
+    @property
+    def text(self):
+        data = self._raw.read()
+        self.close()
+        return data.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+    def iter_lines(self, decode_unicode=False):
+        try:
+            while True:
+                ln = self._raw.readline()
+                if not ln:
+                    break
+                if decode_unicode and isinstance(ln, bytes):
+                    ln = ln.decode("utf-8", "replace")
+                yield ln.rstrip(b"\r\n" if isinstance(ln, bytes) else "\r\n")
+        finally:
+            self.close()
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+
+class _StdlibHttp:
+    """无 requests 时的完整回退：一律走 fleet.net.urlopen（遵守出向选路纪律）。"""
+
+    def get(self, url, headers=None, timeout=20, proxies=None, **kw):
+        return self._open("GET", url, None, headers, timeout, proxies, **kw)
+
+    def post(self, url, headers=None, json=None, data=None, timeout=90, proxies=None, **kw):
+        hdrs = dict(headers or {})
+        if data is None and json is not None:
+            data = globals()["json"].dumps(json, ensure_ascii=False).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        elif isinstance(data, str):
+            data = data.encode("utf-8")
+        return self._open("POST", url, data, hdrs, timeout, proxies, **kw)
+
+    def _open(self, method, url, data, headers, timeout, proxies, stream=False, **kw):
+        if isinstance(timeout, (tuple, list)):
+            timeout = timeout[-1] if len(timeout) > 1 else timeout[0]
+        timeout = float(timeout if timeout is not None else 20)
+        proxy = None                       # net.urlopen 默认：先直连，网络失败回退代理
+        if isinstance(proxies, dict):
+            alive_px = [v for v in proxies.values() if v]
+            proxy = alive_px[0] if alive_px else "direct"   # 全空 = 显式禁代理（回环）
+        try:
+            raw = net.urlopen(url, data=data, headers=headers or {}, timeout=timeout,
+                              proxy=proxy, method=method)
+        except urllib.error.HTTPError as e:
+            # requests 对 4xx/5xx 不抛异常而是返回带状态码的响应，这里对齐该契约
+            try:
+                body = e.read()
+            except Exception:
+                body = b""
+            hdrs = dict(e.headers.items()) if e.headers else {}
+            try:
+                e.close()
+            except Exception:
+                pass
+            return _StdlibResp(e.code, hdrs, body)
+        code = getattr(raw, "status", None) or raw.getcode() or 200
+        hdrs = dict(raw.headers.items()) if getattr(raw, "headers", None) else {}
+        if stream:
+            return _StdlibStreamResp(raw, code, hdrs)
+        try:
+            body = raw.read()
+        finally:
+            raw.close()
+        return _StdlibResp(code, hdrs, body)
+
+
+#: 统一 HTTP 入口：有 requests 用 requests，没有则走完整标准库回退；测试可整体替换 _HTTP 打桩。
+_HTTP = requests if requests is not None else _StdlibHttp()
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +456,9 @@ _MODELS_REFRESH_LOCK = threading.Lock()
 def _is_timeout(exc):
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(
+            exc.reason, (TimeoutError, socket.timeout)):
+        return True
     if requests is None:
         return False
     return isinstance(exc, getattr(getattr(requests, "exceptions", None),
@@ -368,8 +503,8 @@ def _refresh_models_bg(base, headers):
     def run():
         t0 = time.time()
         try:
-            r = requests.get(base.rstrip("/") + "/models", headers=headers,
-                             timeout=_SLOW_MODELS_TIMEOUT, **_proxy_kw(base))
+            r = _HTTP.get(base.rstrip("/") + "/models", headers=headers,
+                          timeout=_SLOW_MODELS_TIMEOUT, **_proxy_kw(base))
             if r.status_code == 200:
                 ids = _model_ids_of(r.json())
                 if ids:
@@ -418,13 +553,6 @@ def probe(p, timeout=1.2):
         p.checked_at = time.time()
         return p
 
-    if requests is None:
-        p.alive = True
-        p.latency_ms = int((time.time() - t0) * 1000)
-        p.note = "端口通（没装 requests，无法列模型）"
-        p.checked_at = time.time()
-        return p
-
     url = p.base.rstrip("/") + "/models"
     headers = {}
     k = p.real_key
@@ -445,7 +573,7 @@ def probe(p, timeout=1.2):
         p.checked_at = time.time()
         return p
     try:
-        r = requests.get(url, headers=headers, timeout=timeout, **_proxy_kw(p.base))
+        r = _HTTP.get(url, headers=headers, timeout=timeout, **_proxy_kw(p.base))
     except Exception as e:
         # 端口通但 /models 读超时 ≠ 网关死：zen-gate 这类大清单网关实测要 ~10s
         # （796 个模型），统一 1.2s 超时会把活网关判死、整条降级链跳过它。
@@ -456,8 +584,8 @@ def probe(p, timeout=1.2):
             p.checked_at = time.time()
             return p
         try:
-            r = requests.get(url, headers=headers, timeout=_SLOW_MODELS_TIMEOUT,
-                             **_proxy_kw(p.base))
+            r = _HTTP.get(url, headers=headers, timeout=_SLOW_MODELS_TIMEOUT,
+                          **_proxy_kw(p.base))
         except Exception as e2:
             p.alive, p.latency_ms = False, 0
             p.note = "端口通但 /models 超时（%.1fs 与 %.0fs 两次）" % (
@@ -753,7 +881,6 @@ def chat(messages, provs=None, need=None, model=None, timeout=90,
     另外 403 与 429 要分开对待（计划书 R3）：403 是风控，**整家停用不再碰**；
     429 只是这条车道没钱了，只跳过这个模型。
     """
-    import requests as _rq
     provs = provs if provs is not None else probe_all()
     tried, why = [], []
     tried_models = {}                 # provider_id -> 已失败的模型
@@ -789,8 +916,8 @@ def chat(messages, provs=None, need=None, model=None, timeout=90,
             if tool_choice:
                 body["tool_choice"] = tool_choice
         try:
-            r = _rq.post(url, headers=headers, json=body, timeout=timeout,
-                         **_proxy_kw(p.base))
+            r = _HTTP.post(url, headers=headers, json=body, timeout=timeout,
+                           **_proxy_kw(p.base))
         except Exception as e:
             why.append("%s/%s：%s" % (p.id, m, type(e).__name__))
             tried_models.setdefault(p.id, []).append(m)
@@ -1067,9 +1194,9 @@ def _selftest():
 
     # 16) tools 透传（P4 云侧）：给了 tools 就必须进请求体，没给就不许出现。
     #     形状由 toolschema 保证，这里只钉「透传没丢」。
+    #     统一替换模块级 _HTTP（不依赖 requests 是否安装，也不改全局 requests 模块属性）。
+    import types as _types
     body_probe = {}
-    import requests as _rq                 # chat() 内部也是这么拿的
-    orig_post = _rq.post
 
     class _R:
         status_code = 200
@@ -1082,8 +1209,9 @@ def _selftest():
         body_probe.update(json or {})
         return _R()
 
-    _rq.post = fake_post
+    orig_http = _HTTP
     try:
+        globals()["_HTTP"] = _types.SimpleNamespace(post=fake_post, get=orig_http.get)
         r1 = chat([{"role": "user", "content": "hi"}], provs=ch,
                   quota=Quota(os.path.join(tempfile.mkdtemp(), "q3.sqlite")))
         ck(r1.get("ok") is True, "假 HTTP 下 chat 应成功")
@@ -1098,7 +1226,7 @@ def _selftest():
         ck(body_probe.get("tool_choice") == "auto", "tool_choice 要透传")
         ck("raw" in r2, "响应必须带 raw —— 工具调用要从 raw 里读 tool_calls")
     finally:
-        _rq.post = orig_post
+        globals()["_HTTP"] = orig_http
 
     # 17) 回环请求必须绕过代理；公网地址不干预（2026-12-16）
     ck(_proxy_kw("http://127.0.0.1:8787/v1") == {"proxies": {"http": None, "https": None}},
@@ -1145,9 +1273,9 @@ def _selftest():
         calls["n"] += 1
         return _R2() if calls["n"] == 1 else _R3()
 
-    orig_post2 = _rq.post
-    _rq.post = fake_empty
+    orig_http2 = _HTTP
     try:
+        globals()["_HTTP"] = _types.SimpleNamespace(post=fake_empty, get=orig_http2.get)
         r3 = chat([{"role": "user", "content": "hi"}], provs=[multi],
                   quota=Quota(os.path.join(tempfile.mkdtemp(), "q5.sqlite")))
         ck(r3.get("ok") is True, "空回后应换模型成功")
@@ -1156,7 +1284,71 @@ def _selftest():
         ck(any("空" in str(x) for x in (r3.get("why") or [])),
            "why 里要写明空回原因")
     finally:
-        _rq.post = orig_post2
+        globals()["_HTTP"] = orig_http2
+
+    # 20) 真本地 HTTP 全链路（不打桩、只连 127.0.0.1 随机端口）：
+    #     无 requests 环境下 probe 也要列出模型；chat 遇 429 换车道、遇 401/500/坏 JSON 记原因。
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Gw(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.endswith("/models"):
+                body = json.dumps({"data": [{"id": "deepseek-x"}, {"id": "qwen-vl-1"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(n) or b"{}")
+            m = req.get("model")
+            if m == "lane-a":
+                code, obj = 429, {"error": "lane rate limited"}
+            elif m == "lane-b":
+                code, obj = 200, {"choices": [{"message": {"content": "本地真通"}}],
+                                  "usage": {"total_tokens": 6}}
+            else:
+                code, obj = 500, {"error": "boom"}
+            raw = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Gw)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = "http://127.0.0.1:%d/v1" % srv.server_address[1]
+        lp = Provider(id="local-http", label="local", kind="gateway", base=base)
+        probe(lp, timeout=2.0)
+        ck(lp.alive and lp.models == ["deepseek-x", "qwen-vl-1"],
+           "本地 HTTP 无打桩 probe 应列出模型，实得 alive=%r models=%r note=%r"
+           % (lp.alive, lp.models, lp.note))
+        lp.models = ["lane-a", "lane-b"]
+        lp.note = ""
+        _MODELS_MEM.pop(base, None)
+        q6 = Quota(os.path.join(tempfile.mkdtemp(), "q6.sqlite"))
+        try:
+            r4 = chat([{"role": "user", "content": "hi"}], provs=[lp], quota=q6)
+            ck(r4.get("ok") is True and r4.get("used_model") == "lane-b"
+               and r4.get("content") == "本地真通",
+               "本地 HTTP 无打桩 chat 应 429 换车道成功，实得 %r" % r4)
+            ck("lane-a" in q6.blocked_models(), "本地 HTTP 429 车道应记入车道记忆")
+        finally:
+            q6.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
     if fails:
         print("providers selftest: FAIL")
