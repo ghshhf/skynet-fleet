@@ -200,13 +200,15 @@ def main():
     check(search is not None and not search.side_effect,
           "card.search 是只读能力（不改任何东西）")
 
-    # 没有闸门 ⇒ 副作用被拒（不许「界面能点就算」）
-    r = reg.call("card.fetch", device="cards:store",
-                 args={"source": "aicc", "id": "1"})
-    check(r.ok is False and "闸门" in (r.err or ""),
-          "没有闸门时 card.fetch 被 fail-closed 拒绝：%s" % (r.err or ""))
+    # 审批门禁移除后（见 registry.py）：副作用能力靠准确的元数据与本地参数校验，
+    # 不在测试里真打外网下载。缺 source/id 必须在本地参数校验报错，不联网、不落盘。
+    check(fetch is not None and fetch.side_effect and not fetch.destructive,
+          "card.fetch 标为副作用且非破坏性（元数据准确）")
+    r = reg.call("card.fetch", device="cards:store", args={})
+    check(r.ok is False,
+          "缺参数 card.fetch 本地校验即时报错（不联网、err=%s）" % (r.err or ""))
     r = reg.call("card.search", device="cards:store", args={"query": "x"})
-    check(r.ok is True, "只读能力 card.search 不受闸门影响（err=%s）" % (r.err or ""))
+    check(r.ok is True, "只读能力 card.search 正常可用（err=%s）" % (r.err or ""))
 
     # ---------- ⑨ 切换：坏卡不许切 ----------
     try:

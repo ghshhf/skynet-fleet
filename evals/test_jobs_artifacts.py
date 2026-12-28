@@ -3,7 +3,7 @@
 验证四层：
   ① 作业状态机：提交 → 领活 → 掉线回收 → 换节点重跑 → 成功/失败/取消
   ② 产物仓库：内容寻址、同内容去重、丢文件如实报错、TTL 回收
-  ③ 注册表集成：job.*/artifact.* 进能力表（只读可调、副作用无闸门 fail-closed）
+  ③ 注册表集成：job.*/artifact.* 进能力表（只读可调、副作用标注与参数校验）
   ④ MCP 暴露：只读默认导出、副作用仅 --unsafe 导出
 
 为什么用真 catalog.build()：前几轮踩过「测试桩全绿、真表没接上」的坑，
@@ -142,8 +142,11 @@ r = reg.call("job.list", args={"limit": 3})
 check(r.ok, "只读 job.list 可调")
 r = reg.call("artifact.list", args={})
 check(r.ok, "只读 artifact.list 可调")
-r = reg.call("job.submit", args={"cap": "image.gen"})
-check(not r.ok and "闸门" in r.err, "副作用无闸门 → fail-closed（不许悄悄执行）")
+cap_submit = reg.capability("job.submit")
+check(cap_submit is not None and bool(cap_submit.side_effect),
+      "job.submit 元数据准确标注 side_effect=True（审批闸门已移除，靠元数据+导出边界约束）")
+r = reg.call("job.submit", args={})
+check(not r.ok, "job.submit 缺必填 cap 被本地参数校验拒绝（不真提交外部任务）")
 
 # ================================================================ ④ MCP 暴露
 print("④ MCP 暴露")

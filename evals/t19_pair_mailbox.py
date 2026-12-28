@@ -385,11 +385,28 @@ def t_http():
         st, obj = req("POST", "/api/remote/skill/promote", {}, token=tok)
         check(st == 404, "白名单外能力 404（skill.promote 摸不到）")
 
-        # ask 档 fail-closed：无闸门 → denied，且原因说清是闸门
-        st, obj = req("POST", "/api/remote/mouse", {"x": 0, "y": 0}, token=tok)
-        check(st == 200 and not obj.get("ok")
-              and "闸门" in str(obj.get("err", "")),
-              "ask 档无闸门 → denied 带原因（键鼠绝不被远程驱动）")
+        # 审批门禁移除后（见 registry.py 说明），远程键鼠的安全边界是：
+        # ① 会话令牌 + 能力白名单；② 服务端钉死 fixed 参数，远端传 action=click 也改不动。
+        # 用 mock 截住 pcctl.mouse，既不真动鼠标也不依赖 pyautogui 是否安装。
+        from fleet.core import result as _R
+        _orig_call = f.executor.call
+        _seen = []
+
+        def _spy_call(cap_name, device="", args=None, trace=None):
+            if cap_name == "pcctl.mouse":
+                _seen.append(dict(args or {}))
+                return _R.DeviceResult.success(cap_name, "mock-pc", data={"moved": True})
+            return _orig_call(cap_name, device=device, args=args, trace=trace)
+
+        f.executor.call = _spy_call
+        try:
+            st, obj = req("POST", "/api/remote/mouse",
+                          {"x": 0, "y": 0, "action": "click"}, token=tok)
+        finally:
+            f.executor.call = _orig_call
+        check(st == 200 and obj.get("ok") and len(_seen) == 1
+              and _seen[0].get("action") == "move",
+              "远程 mouse 白名单钉死 action=move（覆盖远端 click）且可控执行")
 
         # GUI 端点不泄漏：配对口上没有 X-Fleet-Token 就 401
         st, obj = req("GET", "/api/health")

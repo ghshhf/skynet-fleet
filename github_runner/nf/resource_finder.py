@@ -1597,7 +1597,10 @@ def main():
         # 这里 fsync=False 是故意的：热路径每 20 条就刷一次，真断电最多丢几秒，
         # 下一次 flush 会重写；拿确定性换吞吐不划算。
         with lock:
-            _atomic_write_json(out, collected, indent=2, fsync=False)
+            if _store is not None:
+                _store.atomic_write_json(out, collected, indent=2, fsync=False)
+            else:
+                _atomic_write_json(out, collected, indent=2, fsync=False)
             dirty['t'], dirty['n'] = time.time(), 0
 
     def maybe_flush(_n=None):

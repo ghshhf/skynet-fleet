@@ -40,17 +40,19 @@ check(set(enum) == set(names) | {"none"}, "决策 schema 的 enum 与 TOOLS 同�
 check(all(t.name in AT._TOOLS_LINE for t in AT.TOOLS),
       "每个工具都进了给模型看的描述行（漏了 = 模型永远选不到它）")
 check(all(t.render is not None for t in AT.TOOLS), "每个工具都有渲染器（没有 = 回填空白）")
-check(all(t.perm in (AT.PERM_AUTO, AT.PERM_ASK, AT.PERM_FORBID) for t in AT.TOOLS),
-      "每个工具的权限档位都合法")
+check(all(t.perm in (AT.PERM_AUTO, AT.PERM_FORBID) for t in AT.TOOLS),
+      "每个工具的权限档位都合法（现行两档 auto/forbid，审批档已移除）")
 check(all(t.cap is not None or t.name == "web_search" or t.name.startswith("fun_")
           for t in AT.TOOLS),
       "每个工具都指向真实能力（web_search 走 webtool，fun_* 走本机 fun.run，是仅有的例外）")
 
-# 有副作用的必须不是 auto——模型说要跑不代表就该跑
-risky = [t.name for t in AT.TOOLS if t.side and t.perm == AT.PERM_AUTO]
-check(not risky, f"有副作用的工具没有一个是 auto 档（实测 {risky or '全部为 ask'}）")
-check(AT.permission_for("app_launch") == AT.PERM_ASK, "app_launch 是 ask（要人点头）")
-check(AT.permission_for("input_tap") == AT.PERM_ASK, "input_tap 是 ask（会真点下去）")
+# 审批档移除后：有副作用的默认 auto，但显式配置 forbid 必须在执行层拦住
+risky = [t.name for t in AT.TOOLS if t.side and t.perm not in (AT.PERM_AUTO, AT.PERM_FORBID)]
+check(not risky, f"有副作用工具的默认档位合法（实测 {risky or '全部合法'}）")
+check(AT.permission_for("app_launch") == AT.PERM_AUTO
+      and AT.load_tiers("app_launch=forbid,wifi_survey=ask")["app_launch"] == AT.PERM_FORBID
+      and AT.load_tiers("wifi_survey=ask")["wifi_survey"] == AT.DEFAULT_TIERS["wifi_survey"],
+      "app_launch 默认 auto，显式 forbid 生效，已删除的 ask 档位被拒并保留默认值")
 
 print("② 应用名 → 包名（模型说的是人话，设备要的是包名）")
 

@@ -112,10 +112,19 @@ check((not ok) and "forbid" in text, "未登记工具即使被配成 auto 也禁
 label, text, ok = AT.execute("shell_exec", "rm -rf /", lambda c, a: None)
 check(not ok, "forbid 工具根本不进执行（caller 不会被调用）")
 
-AT.execute("notify_read", "", lambda c, a: {"ok": True, "code": "ok",
-                                                  "data": {"count": 0}})
-check(os.path.exists(AT.AUDIT_PATH),
-      "审计日志落盘（~/.fleet/tool_audit.log）")
+import tempfile
+import shutil
+_tmp_audit_dir = tempfile.mkdtemp(prefix="t24_audit_")
+_orig_audit_path = AT.AUDIT_PATH
+AT.AUDIT_PATH = os.path.join(_tmp_audit_dir, "tool_audit.log")
+try:
+    AT.execute("notify_read", "", lambda c, a: {"ok": True, "code": "ok",
+                                                      "data": {"count": 0}})
+    check(os.path.isfile(AT.AUDIT_PATH),
+          "审计日志落盘（隔离临时目录，不污染真实 ~/.fleet）")
+finally:
+    AT.AUDIT_PATH = _orig_audit_path
+    shutil.rmtree(_tmp_audit_dir, ignore_errors=True)
 
 # ---------------------------------------------------------------- ③ 多轮缰绳
 print("③ 多轮缰绳：轮次/预算/去重/失败即止")
