@@ -69,7 +69,7 @@ RULES = {
            "拍照", "拍一张", "坐标", "控件", "屏幕", "界面", "弹窗"],
     "查": ["多少电", "电量", "剩余电量", "内存", "cpu", "进程", "哪些程序",
            "窗口", "装了哪些", "哪些应用", "前台", "消息", "通知", "在线",
-           "产物", "剪贴板", "光线", "温度", "磁盘", "存储", "占用"],
+           "产物", "剪贴板", "光线", "温度", "发烫", "磁盘", "存储", "占用"],
     "探": ["wifi", "wi-fi", "信号", "蓝牙", "局域网", "机器", "扫描", "搜到",
            "周围", "附近", "端口", "ssh", "mqtt", "摄像头", "暴露面", "校准"],
     "动": ["打开", "启动", "关掉", "关闭", "开一下", "输入", "打字", "点一下",
@@ -90,11 +90,27 @@ RULES = {
 MIN_SCORE = 2
 
 
+_ASCII_WORD_RE = {}
+
+
+def _contains(low, w):
+    """关键词命中：纯 ASCII 词要求词边界，避免 ble 命中 disable/trouble。"""
+    if w.isascii():
+        pat = _ASCII_WORD_RE.get(w)
+        if pat is None:
+            pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(w) + r"(?![A-Za-z0-9_])")
+            _ASCII_WORD_RE[w] = pat
+        return bool(pat.search(low))
+    return w in low
+
+
 def _score(q):
-    low = q.lower()
+    low = str(q or "").lower()
     out = {}
     for dom, words in RULES.items():
-        hits = [w for w in words if w in low]
+        raw = [w for w in words if _contains(low, w)]
+        # 同域长短词重叠（如「弱密码」同时含「密码」）只计最长词，不重复加权
+        hits = [w for w in raw if not any(h != w and w in h for h in raw)]
         if hits:
             out[dom] = (sum(len(w) for w in hits), hits)
     return out
@@ -110,7 +126,8 @@ def guess_domain(q):
     doms, _hits, _why = candidate_domains(q)
     if len(doms) == 1:
         return doms[0], _hits.get(doms[0], [])
-    return None, _hits.get((doms or [None])[0], [])
+    all_hits = [w for d in (doms or list(_hits)) for w in _hits.get(d, [])]
+    return None, list(dict.fromkeys(all_hits))
 
 
 def candidate_domains(q):
@@ -140,8 +157,14 @@ def tools_of(domain):
 
 
 def domain_of_tool(name):
+    if not isinstance(name, str) or not name:
+        return None
     for dom, (_label, tools) in DOMAINS.items():
         if name in tools:
+            return dom
+    low = name.lower()
+    for dom, (_label, tools) in DOMAINS.items():
+        if low in [t.lower() for t in tools]:
             return dom
     return None
 

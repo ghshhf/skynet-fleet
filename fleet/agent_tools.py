@@ -25,6 +25,7 @@ from . import endpoints
 import json
 import os
 import re
+import threading
 import time
 import urllib.request
 
@@ -95,11 +96,13 @@ DECIDE_SYSTEM = ""
 
 #: 规则短路：命中的问题直接 none，不花 5 秒问模型。
 #: 刻意收窄（只挡高频且无歧义的），宁多问模型也别错杀真需求。
+_GREET = r"(?:你好|您好|嗨|hi|hello|在吗|谢谢|再见|晚安|早上好)"
 _RE_NONE = re.compile(
-    r"写.{0,12}(函数|脚本|代码|程序)|python|java\b|javascript|"
+    r"写.{0,12}(函数|脚本|代码|程序)|"
+    r"(?:python|java|javascript).{0,6}(?:函数|脚本|代码|报错|语法|怎么写)|"
     r"翻译|译成|怎么读|怎么说|"
-    r"^(你好|您好|嗨|hi|hello|在吗|谢谢|再见|晚安|早上好)"
-    r"|^\s*\d+\s*[+\-*/×÷]\s*\d+[\s=？?]*$",
+    r"^\s*" + _GREET + r"(?:[\s!！~～。.,，?？]+" + _GREET + r")*[\s!！~～。.,，?？]*$|"
+    r"^\s*\d+\s*[+\-*/×÷]\s*\d+[\s=？?]*$",
     re.I,
 )
 
@@ -119,16 +122,23 @@ def obvious_none(question):
 # 下次该重试，缓存失败会把「服务重启就能好」变成「永远坏」。
 _DECIDE_CACHE = {}
 _DECIDE_CACHE_MAX = 128
+_DECIDE_LOCK = threading.Lock()
+_TLS = threading.local()
 
 
 def _cache_get(key):
-    return _DECIDE_CACHE.get(key)
+    with _DECIDE_LOCK:
+        val = _DECIDE_CACHE.get(key)
+        return dict(val) if val is not None else None
 
 
 def _cache_put(key, val):
-    if len(_DECIDE_CACHE) >= _DECIDE_CACHE_MAX:
-        _DECIDE_CACHE.pop(next(iter(_DECIDE_CACHE)))    # FIFO，最老的先走
-    _DECIDE_CACHE[key] = dict(val)
+    if not isinstance(val, dict):
+        return
+    with _DECIDE_LOCK:
+        if key not in _DECIDE_CACHE and len(_DECIDE_CACHE) >= _DECIDE_CACHE_MAX:
+            _DECIDE_CACHE.pop(next(iter(_DECIDE_CACHE), None), None)  # FIFO
+        _DECIDE_CACHE[key] = dict(val)
 
 
 def _timeout_msg(timeout, base):
@@ -193,6 +203,8 @@ def _chat_url(base):
     而 404 会被误读成「这个厂商不支持」，所以判断收在这一处。
     """
     b = (base or "").rstrip("/")
+    if b.endswith("/chat/completions"):
+        return b
     if b.endswith("/v1"):
         return b + "/chat/completions"
     return b + "/v1/chat/completions"
@@ -268,27 +280,26 @@ def _content_of(d):
     return "", ""
 
 
-_JSON_IN_TEXT = re.compile(r"\{[^{}]{0,200}\}")
-
-
 def _salvage(txt, enum):
     """从「不是 JSON 的回答」里捞出结构化的答案。捞不到就返回 None。
 
     只在两种情况下认（**不许瞎猜**）：
-      ① 文本里有一段合法 JSON 对象，且它的 tool 值在清单里
-      ② 文本里恰好只提到一个清单里的工具名（唯一命中）
+      ① 文本里有一段合法 JSON 对象（支持嵌套/超 200 字），且 tool 值在清单里
+      ② 文本里恰好只提到一个清单里的工具名（按标识符边界匹配，re_bits 不吃 re_bits_extract）
 
     第 ② 条要求「唯一」：同时提到两三个工具名的思考过程，一律不认——
     那是在权衡，不是在回答。认错了比认不出更坏：调用方会去执行一个错的工具。
     """
-    for frag in _JSON_IN_TEXT.findall(txt):
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", txt or ""):
         try:
-            o = json.loads(frag)
+            o, _end = dec.raw_decode(txt, m.start())
         except Exception:
             continue
         if isinstance(o, dict) and _pick_name(o, enum):
             return o
-    hits = [n for n in enum if n and n != "none" and n in txt]
+    hits = [n for n in enum if n and n != "none" and re.search(
+        r"(?<![A-Za-z0-9_])" + re.escape(n) + r"(?![A-Za-z0-9_])", txt or "")]
     if len(hits) == 1:
         return {"tool": hits[0], "arg": ""}
     return None
@@ -326,6 +337,7 @@ def _ask(target, system, enum, q, timeout, max_tokens=96):
         """失败的唯一出口。顺手记「换个别家能不能救」——漏标一处就等于
         那个分支永不降级，而漏标是看不见的（表现为「偶尔不降级」）。"""
         LAST_RETRYABLE[0] = retry
+        _TLS.retryable = retry
         return None, msg
 
     try:
@@ -379,22 +391,41 @@ def _ask(target, system, enum, q, timeout, max_tokens=96):
         o = _salvage(txt, enum)
         if o is not None:
             LAST_RETRYABLE[0] = False
+            _TLS.retryable = False
             return o, None
         return _no("返回的不是 JSON（来源 %s）：%r" % (src, txt[:80]), False)
     if not isinstance(o, dict):
         return _no("返回不是对象：%r" % txt[:80], False)
     LAST_RETRYABLE[0] = False
+    _TLS.retryable = False
     return o, None
 
 
 def _pick_name(o, enum):
-    """从回答里取名字。宽容收键名，但**值必须在清单里**（幻觉名照样拒）。
+    """从回答里取名字。宽容收键名与大小写，但**值必须在清单里**（幻觉名照样拒）。
 
     2026-10-26 的教训：schema 里明明写 `tool`，免费/小模型相当比例回成
     `{"name": ...}`。只认 `tool` ⇒ 答对了也判非法 ⇒ 工具面时灵时不灵。
     """
+    if not isinstance(o, dict):
+        return None
     name = str(o.get("tool") or o.get("name") or o.get("tool_name") or "").strip()
-    return name if name in enum else None
+    if name in enum:
+        return name
+    low_map = {str(n).lower(): n for n in enum}
+    return low_map.get(name.lower())
+
+
+def _arg_of(o):
+    """模型回的 arg 不保证是字符串（可能是数字/布尔/对象），统一成安全字符串。"""
+    v = o.get("arg") if isinstance(o, dict) else ""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return str(v).strip()
 
 
 def _domain_enum():
@@ -510,8 +541,9 @@ def decide(question, url=None, timeout=DECIDE_TIMEOUT):
 
         last_err = err
         tried.append(base)
-        # 不可重试，或已经是最后一个 → 收手
-        if not LAST_RETRYABLE[0] or i == len(targets) - 1:
+        # 不可重试，或已经是最后一个 → 收手（读本线程标记，防并发覆盖）
+        retryable = getattr(_TLS, "retryable", LAST_RETRYABLE[0])
+        if not retryable or i == len(targets) - 1:
             _fail(err)
             return None
         LAST_TRACE.append("端点 %s 暂时不可用（%s），换下一个" % (base, err[:40]))
@@ -532,7 +564,7 @@ def _decide_full(q, target, timeout):
     name = _pick_name(o, enum)
     if not name:
         return None, "模型选的工具不在清单里：%r" % str(o.get("tool"))[:40]
-    return {"tool": name, "arg": (o.get("arg") or "").strip()}, None
+    return {"tool": name, "arg": _arg_of(o)}, None
 
 
 #: 合并两域之后工具数上限。超了就改为「先让模型在这两域里挑一个域」——
@@ -551,6 +583,7 @@ def _decide_scoped(q, target, timeout):
     """
     t0 = time.time()
     trace = []
+    _TLS.retryable = True
     doms, hits, why = toolselect.candidate_domains(q)
 
     if len(doms) > 1:
@@ -566,6 +599,12 @@ def _decide_scoped(q, target, timeout):
                 LAST_TRACE[:] = trace + ["② 并集太大且定域失败：%s" % err]
                 return None, "分域失败（%s）" % err
             one = _pick_name(o, doms + ["none"])
+            if one is None:
+                # 模型在「选域」提示下直接回了具体工具名：映射回所属域（仍须在并列域内）
+                tname = _pick_name(o, DECIDE_SCHEMA["properties"]["tool"]["enum"])
+                cand_dom = toolselect.domain_of_tool(tname) if tname and tname != "none" else None
+                if cand_dom in doms:
+                    one = cand_dom
             if one is None:
                 LAST_TRACE[:] = trace + ["② 模型回的类别不在并列域里"]
                 return None, "分域失败（类别不在并列域里）"
@@ -585,6 +624,13 @@ def _decide_scoped(q, target, timeout):
             LAST_TRACE[:] = trace
             return None, "分域失败（%s）" % err
         one = _pick_name(o, _domain_enum())
+        if one is None:
+            # 同上：模型回具体工具名时按工具表归域映射（tool 域与 TOOLS 域表一致）
+            tname = _pick_name(o, DECIDE_SCHEMA["properties"]["tool"]["enum"])
+            if tname and tname != "none":
+                cand_dom = toolselect.domain_of_tool(tname)
+                if cand_dom and (cand_dom in _domain_enum()):
+                    one = cand_dom
         if one is None:
             trace.append("① 模型回的类别不在清单：%r" % str(o.get("tool"))[:20])
             LAST_TRACE[:] = trace
@@ -616,23 +662,24 @@ def _decide_scoped(q, target, timeout):
     if not name:
         return None, "模型选的工具不在「%s」域清单里：%r" % (
             "+".join(doms), str(o.get("tool"))[:40])
-    return {"tool": name, "arg": (o.get("arg") or "").strip()}, None
+    return {"tool": name, "arg": _arg_of(o)}, None
 
 
 # ---------------------------------------------------------------- 执行
 
 def _clip(text, limit=MAX_RESULT_CHARS):
-    t = (text or "").strip()
+    t = ("" if text is None else str(text)).strip()
     if len(t) <= limit:
         return t
     return t[:limit] + f"…（已截断，原长 {len(t)} 字符）"
 
 
 def _d(result):
-    """DeviceResult.as_dict() → data 字段（缺省空 dict）。"""
+    """DeviceResult.as_dict() → data 字段（缺省或非 dict 返回空 dict）。"""
     if not isinstance(result, dict):
         return {}
-    return result.get("data") or {}
+    d = result.get("data")
+    return d if isinstance(d, dict) else {}
 
 
 def _render_app_launch(r, arg):
@@ -1053,23 +1100,41 @@ APP_ALIASES = {
 }
 
 #: 已装包名缓存。`pm list packages` 每次 ~1s，一轮对话里不该跑第二遍。
-_INSTALLED = {"ts": 0.0, "pkgs": []}
+#: owner 记录缓存属于哪个 caller/设备，防止多设备编队时把手机 A 的包表套到手机 B 上。
+_INSTALLED = {"ts": 0.0, "pkgs": [], "owner": None}
 _INSTALL_TTL = 300.0
+_INSTALLED_LOCK = threading.Lock()
+
+
+def _caller_key(caller):
+    if hasattr(caller, "__self__") and hasattr(caller, "__func__"):
+        return (id(caller.__self__), caller.__func__)
+    return caller
 
 
 def _installed(caller, ttl=_INSTALL_TTL):
-    """拿这台手机上装的全部包名（含系统应用），带 5 分钟缓存。"""
+    """拿这台手机上装的全部包名（含系统应用），带 5 分钟缓存（按 caller 隔离）。"""
     now = time.time()
-    if _INSTALLED["pkgs"] and now - _INSTALLED["ts"] < ttl:
-        return _INSTALLED["pkgs"]
+    owner = _caller_key(caller)
+    with _INSTALLED_LOCK:
+        if (_INSTALLED.get("owner") == owner and _INSTALLED["pkgs"]
+                and now - _INSTALLED["ts"] < ttl):
+            return _INSTALLED["pkgs"]
     try:
         r = caller("apps.list", {"third_only": False})
+        if hasattr(r, "as_dict"):
+            r = r.as_dict()
         pkgs = (_d(r).get("packages") or []) if isinstance(r, dict) else []
     except Exception:
         pkgs = []
-    if pkgs:
-        _INSTALLED["ts"], _INSTALLED["pkgs"] = now, pkgs
-    return _INSTALLED["pkgs"] or pkgs
+    with _INSTALLED_LOCK:
+        if pkgs:
+            _INSTALLED["ts"], _INSTALLED["pkgs"], _INSTALLED["owner"] = now, pkgs, owner
+            return pkgs
+        # 拉取失败时只沿用同一 owner 的旧缓存
+        if _INSTALLED.get("owner") == owner:
+            return _INSTALLED["pkgs"]
+        return []
 
 
 def resolve_app(arg, caller):
@@ -1817,7 +1882,8 @@ TOOLS = (
          "「帮我看看怎么解」选这个。回答一律标「模型回答」，可能错，"
          "关键结论要交叉验证；没额度时如实说不可用。",
          argkey="question", render=lambda r, a: (
-             (r.get("data") or {}).get("answer", r.get("err") or "")[:300])),
+             str(_d(r).get("answer") or r.get("err") or "（模型未给出回答）")[:300]
+             if isinstance(r, dict) else str(r)[:300])),
 
     # ---- 生活小工具（fun.py；纯 stdlib、不联网、不落盘）----
     # 描述刻意压到一行：全量模式的提示词预算是按 25s 超时线反推的，不是摆设。
@@ -1958,8 +2024,8 @@ def _audit(tool, arg, tier, outcome):
         os.makedirs(os.path.dirname(AUDIT_PATH), exist_ok=True)
         row = {
             "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "tool": tool, "arg": (arg or "")[:200], "tier": tier,
-            "outcome": (outcome or "")[:300],
+            "tool": str(tool or ""), "arg": str(arg or "")[:200], "tier": tier,
+            "outcome": str(outcome or "")[:300],
         }
         with open(AUDIT_PATH, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -1977,6 +2043,8 @@ def execute(tool, arg, caller, tiers=None):
     权限在**执行层**再查一次（模型输出的任何东西都不可信，
     决策层说用什么不代表就该让它用什么）。
     """
+    tool = str(tool or "")
+    arg = "" if arg is None else (arg if isinstance(arg, str) else str(arg))
     tier = permission_for(tool, tiers)
     if tier == PERM_FORBID:
         msg = f"工具 {tool} 当前被禁止执行（权限档位 forbid）。"
@@ -1984,7 +2052,7 @@ def execute(tool, arg, caller, tiers=None):
         return (tool, msg, False)
 
     if tool == "web_search":
-        q2 = (arg or "").strip()
+        q2 = arg.strip()
         if not q2:
             _audit(tool, arg, tier, "no-query")
             return ("web_search", "（没给搜索词）", False)
@@ -1992,7 +2060,7 @@ def execute(tool, arg, caller, tiers=None):
             import webtool as WEB
             res = WEB.cached_research(q2)
             _audit(tool, q2, tier, "ok")
-            return ("web_search", _render_web(res), True)
+            return ("web_search", _clip(_render_web(res)), True)
         except Exception as e:
             _audit(tool, q2, tier, f"error: {type(e).__name__}")
             return ("web_search",
@@ -2002,9 +2070,14 @@ def execute(tool, arg, caller, tiers=None):
         from . import fun
         # 哈希/密码/字典检查的输入可能是秘密，不写审计原文。
         shown = "" if tool in ("fun_hash", "fun_password", "fun_pwdict") else arg
-        r = fun.run(tool, arg)
+        try:
+            r = fun.run(tool, arg)
+            if not isinstance(r, dict):
+                r = {"ok": False, "text": f"小工具返回了非预期结果：{type(r).__name__}"}
+        except Exception as e:
+            r = {"ok": False, "text": f"小工具 {tool} 异常：{type(e).__name__}: {e}"}
         _audit(tool, shown, tier, "ok" if r.get("ok") else "failed")
-        return (tool, _clip(r.get("text") or ""), bool(r.get("ok")))
+        return (tool, _clip(r.get("text") or r.get("err") or ""), bool(r.get("ok")))
 
     spec = EXECUTORS.get(tool)
     if spec is None:
@@ -2013,12 +2086,16 @@ def execute(tool, arg, caller, tiers=None):
     cap, render = spec.cap, spec.render
     args = dict(spec.args)
     if spec.argkey:
-        if not (arg or "").strip():
+        if not arg.strip():
             _audit(tool, arg, tier, "no-arg")
             return (cap, f"（没说要{spec.desc[:4]}什么）", False)
         val, why = arg.strip(), ""
         if spec.resolve is not None:
-            val, why = spec.resolve(val, caller)
+            try:
+                val, why = spec.resolve(val, caller)
+            except Exception as e:
+                _audit(tool, arg, tier, f"resolve-error: {type(e).__name__}")
+                return (cap, f"参数解析异常：{type(e).__name__}: {e}", False)
         if val is None:
             _audit(tool, arg, tier, "unresolved")
             return (cap, why, False)
@@ -2033,10 +2110,24 @@ def execute(tool, arg, caller, tiers=None):
     except Exception as e:
         _audit(tool, arg, tier, f"exception: {type(e).__name__}")
         return (cap, f"调用 {cap} 异常：{type(e).__name__}: {e}", False)
-    text = _clip(render(r, arg) if render.__code__.co_argcount > 1 else render(r))
     ok = bool(r.get("ok")) if isinstance(r, dict) else False
+    try:
+        code = getattr(render, "__code__", None)
+        raw_text = render(r, arg) if (code is None or code.co_argcount > 1) else render(r)
+        text = _clip(raw_text)
+        if not text:
+            text = _clip(json.dumps(_d(r), ensure_ascii=False, default=str)) if _d(r) else "（工具返回空内容）"
+    except Exception as e:
+        # 渲染器遇到畸形字段不许拖垮对话：退而把 data 原样 JSON 摘要回填
+        raw = _d(r) if isinstance(r, dict) and _d(r) else r
+        try:
+            fallback = json.dumps(raw, ensure_ascii=False, default=str)
+        except Exception:
+            fallback = str(raw)
+        text = _clip(f"（结果渲染降级：{type(e).__name__}）" + fallback)
     # ask 档已移除：工具执行失败只可能是设备侧失败，文案如实回传。
-    _audit(tool, arg, tier, "ok" if ok else f"denied/failed: {r.get('code')}")
+    code_str = r.get("code") if isinstance(r, dict) else type(r).__name__
+    _audit(tool, arg, tier, "ok" if ok else f"denied/failed: {code_str}")
     return (cap, text, ok)
 
 
@@ -2132,8 +2223,10 @@ def run_tools(question, caller, url=None, max_rounds=MAX_ROUNDS,
         if time.time() - t0 >= budget_s:     # >= 不是 >：0 预算必须一轮都不跑
             fire("budget", {"round": rnd})
             break
-        d = (decide(question, url=url) if rnd == 1
-             else decide_followup(question, url=url))
+        rem = budget_s - (time.time() - t0)
+        dt = max(0.5, min(DECIDE_TIMEOUT, rem))
+        d = (decide(question, url=url, timeout=dt) if rnd == 1
+             else decide_followup(question, url=url, timeout=dt))
         if not d:
             # 决策层不可用（连不上/超时/输出非法）：如实告知，不静默。
             # 否则「决策模型消失」在界面上表现为「什么都没发生」，极难排查。
@@ -2142,9 +2235,11 @@ def run_tools(question, caller, url=None, max_rounds=MAX_ROUNDS,
             fire("warn", {"msg": "工具面决策不成功，本次未调用手机工具",
                                  "reason": LAST_FAIL[0] or "未知（decide 返回空）"})
             break
-        if d.get("tool") == "none":
+        if not isinstance(d, dict) or d.get("tool") == "none":
             break
-        tool = d["tool"]
+        tool = d.get("tool")
+        if not isinstance(tool, str) or not tool:
+            break
         if tool in used:                       # 模型没听话 → 直接收手
             break
         used.add(tool)
@@ -2248,14 +2343,19 @@ def _selftest():
         return _Resp(json.dumps({"choices": [{"message": {"content": json.dumps(
             {"tool": "device_status", "arg": ""})}}]}).encode())
 
+    _DECIDE_CACHE.clear()
     _ur.urlopen = fake_open
+    A_KEY = "手机烫不烫"
     try:
-        a = decide("手机烫不烫", url="http://fake:1")
-        b = decide("手机烫不烫", url="http://fake:1")
+        a = decide(A_KEY, url="http://fake:1")
+        n_first = len(calls)
+        b = decide(A_KEY, url="http://fake:1")
+        n_second = len(calls) - n_first
     finally:
         _ur.urlopen = orig_open
     check("决策缓存命中", bool(a) and a == b and a.get("tool") == "device_status")
-    check("同句只打一次模型", len(calls) == 1)
+    # 两级制未命中规则时首问打「定域+域内」两次模型属正常；缓存要保证第二次 0 次请求
+    check("同句第二次命中缓存不再打模型", n_first >= 1 and n_second == 0)
 
     # 5. 资料块
     blk = render_tool_block("notify.read", "共 1 条通知：…")
