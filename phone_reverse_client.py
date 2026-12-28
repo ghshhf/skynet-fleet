@@ -53,10 +53,8 @@ def _make_executor():
     from fleet.catalog import build
     reg = build(with_nodes=False)
     # 配对的手机=自己的设备，经 device_auth 已鉴权；副作用能力在本机执行。
-    # 闸门默认放行（远程控制的前提），但每次 CALL 会在家里 relay 侧留痕。
-    def gate(cap, dev, args, level):
-        return True, "phone-side auto-approve (paired device)"
-    return lambda cap, args: reg.call(cap, args or {}, gate=gate)
+    # 审批闸门已移除，每次 CALL 会在家里 relay 侧留痕。
+    return lambda cap, args: reg.call(cap, args=args or {})
 
 
 def main():

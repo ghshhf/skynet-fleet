@@ -9,7 +9,7 @@
 所以 token 不要明文进群 / 进截图；要收回就换 token（--token 或删 ~/.fleet/lan_token）。
 
 能力来源：fleet.catalog.build(with_nodes=False)。它返回 Registry，cap_names() 是能力清单，
-call(cap, args, gate=...) 回 DeviceResult（as_dict() 里有 ok/code/data/err/ms 等）。
+call(cap, args=args) 回 DeviceResult（as_dict() 里有 ok/code/data/err/ms 等）。
 手机侧 self.* 工具名是 phone 内部映射；电脑侧直接用 catalog 的 domain.verb 原名，
 两者不是一套名字——手机端远程控制台会原样列出本服务暴露的能力名。
 
@@ -82,20 +82,20 @@ class LanMcpServer:
         self._reg = build(with_nodes=False)
         self._caps = self._reg.cap_names()
 
-    def _gate(self, cap, dev, args, level):
-        # token 即授权：默认放行一切（含副作用）。--readonly 时只放行非副作用能力。
-        if self.readonly:
-            cap_obj = self._reg.capability(cap)
-            if cap_obj is not None and getattr(cap_obj, "side_effect", False):
-                return False, "readonly 模式不放行写操作"
-        return True, "lan-auto-approve"
-
     def _call_cap(self, cap: str, args: dict) -> dict:
         self._ensure_reg()
         if cap not in self._caps:
             return {"ok": False, "code": "unsupported", "err": f"本机没有能力：{cap}"}
+        # token 即授权：默认放行一切（含副作用）。--readonly 时只放行非副作用能力
+        # （审批闸门移除后，readonly 底线在本层直接判定，不依赖 gate 回调）。
+        if self.readonly:
+            cap_obj = self._reg.capability(cap)
+            if cap_obj is not None and (
+                getattr(cap_obj, "side_effect", False) or getattr(cap_obj, "destructive", False)
+            ):
+                return {"ok": False, "code": "denied", "err": "readonly 模式不放行写操作"}
         try:
-            res = self._reg.call(cap, args or {}, gate=self._gate)
+            res = self._reg.call(cap, args=args or {})
         except Exception as e:  # 能力内部炸了，不能让连接断
             return {"ok": False, "code": "error", "err": f"{e.__class__.__name__}: {e}"}
         return res.as_dict()
