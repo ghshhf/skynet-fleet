@@ -37,8 +37,8 @@ PORT = 18889
 VAR_DIR = os.path.join(ROOT, "var")
 STATE_PATH = os.path.join(VAR_DIR, "shorts_server.json")
 LOG = os.path.join(VAR_DIR, "shorts_server.log")
-LEGACY_URL_FILE = r"E:\Temp\skynet_shorts_url.txt"
-LEGACY_PID_FILE = r"E:\Temp\skynet_shorts_server.pid"
+LEGACY_URL_FILE = os.path.join(os.path.splitdrive(ROOT)[0] + os.sep, "Temp", "skynet_shorts_url.txt")
+LEGACY_PID_FILE = os.path.join(os.path.splitdrive(ROOT)[0] + os.sep, "Temp", "skynet_shorts_server.pid")
 TASK_NAME = "TianWang-shorts-server"
 
 _DETACHED = 0x00000008 | 0x00000200 | subprocess.CREATE_NEW_PROCESS_GROUP  # DETACHED | NO_WINDOW

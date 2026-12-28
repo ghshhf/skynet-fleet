@@ -35,6 +35,8 @@ PROXY_UA = (
 )
 
 _PAGE_URL = "https://www.kuaishou.com/new-reco"
+_TEMP_ROOT = os.path.join(
+    os.path.splitdrive(os.path.dirname(os.path.abspath(__file__)))[0] + os.sep, "Temp")
 _FEED_PATH = "/rest/v/feed/hot"
 _SEARCH_PATH = "/rest/v/search/feed"
 _EDGE_PATHS = (
@@ -100,7 +102,7 @@ class _EdgeWorker:
         self._start()
 
     def _start(self):
-        base_dir = os.path.join("E:\\", "Temp", "ks_feed_profile")
+        base_dir = os.path.join(_TEMP_ROOT, "ks_feed_profile")
         try:
             os.makedirs(base_dir, exist_ok=True)
             self.profile = tempfile.mkdtemp(prefix="inst_", dir=base_dir)
@@ -449,7 +451,7 @@ def _cleanup():
             _WORKER.close()
             _WORKER = None
     try:
-        base = os.path.join("E:\\", "Temp", "ks_feed_profile")
+        base = os.path.join(_TEMP_ROOT, "ks_feed_profile")
         if os.path.isdir(base) and not os.listdir(base):
             os.rmdir(base)
     except Exception:

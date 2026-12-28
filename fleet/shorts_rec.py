@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 
-_DEFAULT_DB = r"E:\skynet-fleet\shorts_rec.db"
+_DEFAULT_DB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "shorts_rec.db")
 _DEFAULT_PLAT_WEIGHTS = {"douyin": 1.15, "kuaishou": 1.0, "bilibili": 1.0, "tiktok": 1.0}
 
 _MAX_EVENTS = 50000          # events 流水表最多保留行数
