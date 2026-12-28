@@ -248,11 +248,22 @@ def _walk(root, max_depth=None, ignore=None, budget=DEFAULT_BUDGET,
     # 这种单目录几万项的地方，2 秒预算全花在里面，根目录反而一个都没扫完。
     # 搜索时「超时了」至少要把浅层覆盖掉，那才是人真正要找的地方。
     stack = deque([(root, 0)])
+    visited = set()   # follow_links=True 时记录已访问目录 (dev, ino)，防符号链接/junction 环
     while stack:
         cur, depth = stack.popleft()
         if time.time() - t0 > budget:
             timed_out = True
             break
+        if follow_links:
+            try:
+                _ds = os.stat(cur)
+                _key = (_ds.st_dev, _ds.st_ino)
+            except OSError:
+                st["denied"] += 1
+                continue
+            if _key in visited:
+                continue
+            visited.add(_key)
         try:
             entries = list(os.scandir(cur))
         except PermissionError:
@@ -287,6 +298,7 @@ def _walk(root, max_depth=None, ignore=None, budget=DEFAULT_BUDGET,
                     st["bytes"] += sz
                     if on_file is not None and on_file(e.path, sz) is False:
                         # 回调说「够了」——提前收工
+                        st["elapsed"] = round(time.time() - t0, 2)
                         return st, timed_out, True
             except OSError:
                 st["denied"] += 1
@@ -381,7 +393,7 @@ class FileOps(BaseDevice):
         🔴 注意这里必须用 `is not None` 判错：`DeviceResult.__bool__` 返回 ok，
         失败信封在 `if err:` 里是 **False**，判断会静默失效。
         """
-        raw = (args.get("root") or args.get("dir") or args.get("path") or "").strip()
+        raw = str(args.get("root") or args.get("dir") or args.get("path") or "").strip()
         raw = raw.strip('"').strip("'")
         if not raw:
             return None, R.error(cap, "缺 root（要从哪个目录开始）",
@@ -452,18 +464,31 @@ class FileOps(BaseDevice):
                 needle_gbk = str(needle).encode("gbk")
             except UnicodeEncodeError:
                 needle_gbk = None
+        # Windows 记事本默认存的 UTF-16（带 BOM）中文是双字节编码，也要能按内容搜到
+        needle_u16 = []
+        if needle not in (None, "") and not str(needle).isascii():
+            for _uenc in ("utf-16-le", "utf-16-be"):
+                try:
+                    needle_u16.append(str(needle).encode(_uenc))
+                except UnicodeEncodeError:
+                    pass
 
         hits = []
         state = {"full": False}
 
+        has_glob = any(ch in pattern for ch in "*?[")
+
         def on_file(path, size):
             name = os.path.basename(path)
             if pattern and pattern != "*":
-                if not fnmatch.fnmatch(name.lower() if icase else name, pat):
+                nm = name.lower() if icase else name
+                if has_glob:
+                    if not fnmatch.fnmatch(nm, pat):
+                        return None
+                elif pat not in nm:
+                    # 不带通配符的纯词（如 `abc` / `报告`）按子串匹配：
+                    # 否则传 `abc` 连 `abc.txt` 都搜不到。
                     return None
-                if not pat.startswith("*") and not pat.endswith("*"):
-                    # 纯 `*.jpg` 之类没问题；但 `abc` 这种要子串匹配才符合直觉
-                    pass
             if rx is not None and not rx.search(name):
                 return None
             if min_b is not None and size < min_b:
@@ -486,7 +511,9 @@ class FileOps(BaseDevice):
                         blob = f.read()
                 except OSError:
                     return None
-                if needle_b not in blob and (needle_gbk is None or needle_gbk not in blob):
+                if (needle_b not in blob
+                        and (needle_gbk is None or needle_gbk not in blob)
+                        and not any(nb in blob for nb in needle_u16)):
                     return None
             hits.append({"path": path, "name": name, "size": size,
                          "mtime": int(st.st_mtime),
@@ -504,33 +531,67 @@ class FileOps(BaseDevice):
 
         # 目录单独收集（要 include_dirs 才做，且不参与上面的回调）
         dir_hits = []
+        follow = bool(args.get("follow_links") or False)
         if want_dirs:
-            budget2 = max(1.0, budget - st.get("elapsed", 0))
+            elapsed1 = st.get("elapsed") or 0.0
+            budget2 = max(0.0, budget - elapsed1)
             t0 = time.time()
-            skip = set(NOISE_DIRS)
+            skip = set(NOISE_DIRS) | {x for x in (args.get("ignore") or []) if x}
             stack = [(root, 0)]
-            while stack and time.time() - t0 < budget2 and len(dir_hits) < limit:
+            seen_dirs = set()
+            dir_full = False
+            while stack and time.time() - t0 < budget2 and not dir_full:
                 cur, depth = stack.pop()
+                if follow:
+                    try:
+                        _ds = os.stat(cur)
+                        _key = (_ds.st_dev, _ds.st_ino)
+                    except OSError:
+                        continue
+                    if _key in seen_dirs:
+                        continue
+                    seen_dirs.add(_key)
                 try:
                     entries = list(os.scandir(cur))
                 except OSError:
                     continue
                 for e in entries:
+                    if time.time() - t0 > budget2:
+                        timed_out = True
+                        break
                     try:
                         if not e.is_dir(follow_symlinks=False) or e.name in skip:
                             continue
                     except OSError:
                         continue
                     nm = e.name.lower() if icase else e.name
-                    if pattern and pattern != "*" and not fnmatch.fnmatch(nm, pat):
-                        continue
+                    if pattern and pattern != "*":
+                        if has_glob:
+                            if not fnmatch.fnmatch(nm, pat):
+                                continue
+                        elif pat not in nm:
+                            continue
                     if rx is not None and not rx.search(e.name):
                         continue
+                    if max_depth is not None and depth >= max_depth:
+                        # 与 _walk 一致：depth >= max_depth 时不再往下展开；
+                        # 这一层的目录本身也不计入（max_depth=0 只看根目录直属文件）
+                        continue
+                    try:
+                        _mtime = int(e.stat(follow_symlinks=False).st_mtime)
+                    except OSError:
+                        continue
                     dir_hits.append({"path": e.path, "name": e.name, "size": 0,
-                                     "mtime": int(e.stat(follow_symlinks=False).st_mtime),
-                                     "kind": "dir"})
-                    if max_depth is None or depth < max_depth:
-                        stack.append((e.path, depth + 1))
+                                     "mtime": _mtime, "kind": "dir"})
+                    if len(hits) + len(dir_hits) >= limit:
+                        dir_full = True
+                        break
+                    # junction / 符号链接目录默认不跟，防止指回父目录死循环
+                    if not follow and (e.is_symlink() or _is_junction(e.path)):
+                        continue
+                    stack.append((e.path, depth + 1))
+            if dir_full:
+                state["full"] = True
 
         allhits = hits + dir_hits
         if sort_by == "size":
@@ -596,12 +657,13 @@ class FileOps(BaseDevice):
             try:
                 entries = list(os.scandir(cur))
             except OSError:
-                continue
+                entries = []   # 根目录读不了也要留下根节点，不能让 dirs 报成 -1
             sub_dirs, f_bytes, f_count = [], 0, 0
             for e in entries:
                 try:
                     if e.is_dir(follow_symlinks=False):
-                        if e.name in skip:
+                        if e.name in skip or e.is_symlink() or _is_junction(e.path):
+                            # junction 指回父目录会重复计入体积、撑爆统计
                             continue
                         sub_dirs.append(e.path)
                     elif e.is_file(follow_symlinks=False):
@@ -685,6 +747,7 @@ class FileOps(BaseDevice):
         # ---- 第一级：按大小分组 ----
         by_size = {}
         t0 = time.time()
+        budget_hit = {"flag": False}
 
         def on_file(path, size):
             if size < min_b:
@@ -693,11 +756,14 @@ class FileOps(BaseDevice):
                 return None
             by_size.setdefault(size, []).append(path)
             if time.time() - t0 > budget:
+                budget_hit["flag"] = True
                 return False
             return None
 
         st, timed_out, _stopped = _walk(root, ignore=args.get("ignore") or [],
                                        budget=budget, on_file=on_file)
+        if budget_hit["flag"]:
+            timed_out = True
         cand_sizes = {s: ps for s, ps in by_size.items() if len(ps) > 1}
         after_l1 = sum(len(v) for v in cand_sizes.values())
 
@@ -799,7 +865,8 @@ class FileOps(BaseDevice):
             except OSError as e:
                 return R.error(cap, "读不了目录：%s" % e, device=self.name, via=self.via)
             for e in entries:
-                if not e.is_dir(follow_symlinks=False) or e.name in skip:
+                if (not e.is_dir(follow_symlinks=False) or e.name in skip
+                        or e.is_symlink() or _is_junction(e.path)):
                     continue
                 sz = _subtree_size(e.path, budget=max(0.5, budget))
                 rows.append({"path": e.path, "name": e.name, "size": sz})
@@ -896,6 +963,9 @@ class FileOps(BaseDevice):
             return err
 
         mode = (args.get("mode") or "regex").strip().lower()
+        if mode not in ("regex", "seq", "affix"):
+            return R.error(cap, "不认识的改名模式：%r（认 regex / seq / affix）" % mode,
+                           device=self.name, via=self.via)
         pattern = (args.get("pattern") or "*").strip()
         # 🔴 默认预演。这个默认值不是保守，是必要：
         # 批量改名一次错就是几百个文件全错，而且没有回收站之外的反悔手段。
@@ -905,7 +975,9 @@ class FileOps(BaseDevice):
 
         # 先列出候选（只本层，不递归——改名跨目录会破坏相对结构）
         try:
-            names = [e for e in os.scandir(root) if e.is_file(follow_symlinks=False)]
+            names = [e for e in os.scandir(root)
+                     if e.is_file(follow_symlinks=False)
+                     and not e.name.startswith(".skynet_tmp_")]
         except OSError as e:
             return R.error(cap, "读不了目录：%s" % e, device=self.name, via=self.via)
 
@@ -919,7 +991,8 @@ class FileOps(BaseDevice):
         if len(cands) > 5000:
             cands = cands[:5000]
 
-        start = int(args.get("start") or 1)
+        start = (int(args["start"])
+                 if args.get("start") not in (None, "") else 1)
         step = int(args.get("step") or 1)
         template = (args.get("template") or "{name}_{n:03d}")
         find = args.get("find") or ""
@@ -938,11 +1011,16 @@ class FileOps(BaseDevice):
                 return R.error(cap, "正则写错了：%s" % e, device=self.name, via=self.via)
 
         plan, skipped, taken = [], [], set()
+        root_norm = os.path.normcase(os.path.abspath(root))
         n = start
         for e in cands:
             stem, ext = os.path.splitext(e.name)
             if mode == "regex":
-                new_stem = rx.sub(repl, stem)
+                try:
+                    new_stem = rx.sub(repl, stem)
+                except re.error as ex:
+                    return R.error(cap, "replace 反向引用写错了：%s" % ex,
+                                   device=self.name, via=self.via)
                 if new_stem == stem:
                     # 匹配不上就跳过。不跳的话「把所有 jpg 加前缀」会把其他文件也改名。
                     continue
@@ -954,19 +1032,27 @@ class FileOps(BaseDevice):
                 except (KeyError, IndexError, ValueError) as ex:
                     return R.error(cap, "template 里的占位符不认识：%s（可用 {name} {n} {ext} {kind}）" % ex,
                                    device=self.name, via=self.via)
-                new_name = new_stem + ext
+                # 模板里已经显式用了 {ext} 时不再拼一次扩展名，避免 foo_1.txt.txt
+                new_name = new_stem if "{ext}" in template else new_stem + ext
                 n += step
             else:  # affix
                 new_name = prefix + stem + suffix + ext
 
             if new_name == e.name:
                 continue
+            bad_why = _rename_name_error(new_name)
             dest = os.path.join(root, new_name)
+            if bad_why is None:
+                if os.path.normcase(os.path.dirname(os.path.abspath(dest))) != root_norm:
+                    bad_why = "目标路径不在指定目录内（拒绝跨目录改名）"
+            if bad_why:
+                skipped.append({"src": e.name, "want": new_name, "why": bad_why})
+                continue
             if new_name.lower() in taken:
                 skipped.append({"src": e.name, "want": new_name,
                                 "why": "同批次内目标重名"})
                 continue
-            if os.path.exists(dest) and not _same_file(dest, e.path):
+            if os.path.lexists(dest) and not _same_file(dest, e.path):
                 skipped.append({"src": e.name, "want": new_name,
                                 "why": "目标已存在（不覆盖）"})
                 continue
@@ -977,10 +1063,15 @@ class FileOps(BaseDevice):
         if not dry:
             # 两段式：先全改名到临时名，再改到目标名。
             # 直接循环改会遇到 `a→b, b→c` 这种链式覆盖，顺序稍差就丢文件。
-            stamp = ".skynet_tmp_%d_" % int(time.time())
+            stamp = ".skynet_tmp_%d_%d_" % (int(time.time()), os.getpid())
             tmps = []
             for i, item in enumerate(plan):
                 tmp = os.path.join(root, stamp + str(i) + os.path.splitext(item["src"])[1])
+                k = 0
+                while os.path.lexists(tmp):
+                    k += 1
+                    tmp = os.path.join(root, stamp + "%d_%d" % (i, k)
+                                       + os.path.splitext(item["src"])[1])
                 try:
                     os.rename(item["path"], tmp)
                     tmps.append((tmp, item))
@@ -1135,6 +1226,34 @@ def _kind_matches(real, kind, ext=None):
     return real_kind == kind
 
 
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+_ILLEGAL_NAME_CHARS = set('<>:"/\\|?*') | {chr(i) for i in range(32)}
+
+
+def _rename_name_error(name):
+    """校验改名目标是否为安全的普通文件名。合法返回 None，非法返回原因字符串。
+
+    重点挡三类 Windows 真事故：
+      - `..\\x` / 绝对路径 / `E:foo`：os.path.join 会把文件改到 root 之外；
+      - `a:stream`：NTFS 冒号是交替数据流（ADS），会把文件内容藏进数据流里；
+      - `CON` / `NUL` / `COM1` / 结尾空格或句点：Windows 设备名或静默改名。
+    """
+    if not name or name in (".", ".."):
+        return "目标名为空或不是有效文件名"
+    if (os.path.basename(name) != name or os.path.splitdrive(name)[0]
+            or any(ch in _ILLEGAL_NAME_CHARS for ch in name)):
+        return "目标名含路径分隔符、盘符或 Windows 非法字符（禁止跨目录或 ADS）"
+    if name.endswith(" ") or name.endswith("."):
+        return "目标名以空格或句点结尾（Windows 会静默去掉导致重名）"
+    if name.split(".", 1)[0].upper() in _WIN_RESERVED_NAMES:
+        return "目标名是 Windows 保留设备名（CON/NUL/COM1 等）"
+    return None
+
+
 def _subtree_stat(path, budget=10.0):
     """算一棵子树的 (总字节, 文件数)。带预算——不能为了报个数字把调用挂死。"""
     t0 = time.time()
@@ -1150,7 +1269,8 @@ def _subtree_stat(path, budget=10.0):
             for e in os.scandir(cur):
                 try:
                     if e.is_dir(follow_symlinks=False):
-                        if e.name in skip:
+                        if e.name in skip or e.is_symlink() or _is_junction(e.path):
+                            # junction 不跟随：否则指回父目录会重复累计甚至空转烧满预算
                             continue
                         stack.append(e.path)
                     elif e.is_file(follow_symlinks=False):

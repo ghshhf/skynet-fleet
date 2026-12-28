@@ -38,6 +38,8 @@ import io
 import json
 import os
 import re
+import sys
+import tempfile
 import time
 
 from ..core import BaseDevice, DeviceResult as R
@@ -172,8 +174,16 @@ def detect_encoding(raw):
     try:
         raw.decode("utf-8")
         return "utf-8", 0.95, [{"enc": "utf-8", "score": 0.95, "by": "strict"}]
-    except UnicodeDecodeError:
-        pass
+    except UnicodeDecodeError as ue:
+        # 采样窗口末尾刚好把一个多字节 UTF-8 字符切了一半（只剩末字节不完整）：
+        # 剥掉这半截字符重试，否则大 UTF-8 中文文件会被误判成 UTF-16 / GBK。
+        if (ue.reason == "unexpected end of data"
+                and 0 < ue.start and len(raw) - ue.start <= 4):
+            try:
+                raw[:ue.start].decode("utf-8")
+                return "utf-8", 0.95, [{"enc": "utf-8", "score": 0.95, "by": "strict"}]
+            except UnicodeDecodeError:
+                pass
 
     cands = []
     # utf-16 也进候选：中文 UTF-16 文件没有 BOM 时（工具生成、协议传输）只能靠打分。
@@ -220,10 +230,96 @@ def _norm_enc(name):
     if s in alias:
         return alias[s]
     try:
-        codecs.lookup(s)
-        return s
+        return codecs.lookup(s).name
     except LookupError:
         return None
+
+
+_BOM_BY_ENC = {
+    "utf-8": codecs.BOM_UTF8,
+    "utf-8-sig": codecs.BOM_UTF8,
+    "utf-16-le": codecs.BOM_UTF16_LE,
+    "utf-16-be": codecs.BOM_UTF16_BE,
+    "utf-32-le": codecs.BOM_UTF32_LE,
+    "utf-32-be": codecs.BOM_UTF32_BE,
+}
+
+
+def _user_enc(value):
+    """解析用户显式传入的编码名。返回 (编码, 错误)。
+
+    传了不认识的编码名必须报错——不能静默退回自动探测（用户以为指定生效了，
+    结果按别的编码转码/写出，静默毁数据）。
+    """
+    if value is None or str(value).strip() == "":
+        return None, None
+    enc = _norm_enc(value)
+    if enc is None:
+        return None, "不认识的编码：%r" % value
+    return enc, None
+
+
+def _has_bom_for(raw, enc):
+    if not raw:
+        return False
+    if enc in ("utf-16", "utf_16"):
+        return raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    if enc in ("utf-32", "utf_32"):
+        return raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE))
+    bom = _BOM_BY_ENC.get(enc)
+    return bool(bom and raw.startswith(bom))
+
+
+def _strip_decoded_bom(text, raw, enc):
+    """剥掉显式端序编码（utf-16-le/be、utf-32-le/be）解码后残留的 BOM 字符 \ufeff。"""
+    if text.startswith("\ufeff") and _has_bom_for(raw, enc):
+        return text[1:]
+    return text
+
+
+def _default_bom(enc):
+    return enc in ("utf-8-sig", "utf-16", "utf-32")
+
+
+def _encode_text(text, enc, bom=None):
+    """按目标编码编码文本，统一加/去 BOM。
+
+    `bom=None`（默认按目标编码决定）：utf-8-sig / utf-16 / utf-32 带 BOM，
+    其它（含 utf-8、utf-16-le、gbk）不带；非 UTF 编码一律不加 BOM。
+    """
+    enc = _norm_enc(enc) or "utf-8"
+    if enc in ("utf-16", "utf-32"):
+        if enc == "utf-16":
+            sub = "utf-16-le" if sys.byteorder == "little" else "utf-16-be"
+        else:
+            sub = "utf-32-le" if sys.byteorder == "little" else "utf-32-be"
+        payload = text.encode(sub, errors="replace")
+        want = _default_bom(enc) if bom is None else bool(bom)
+        return (_BOM_BY_ENC[sub] + payload) if want else payload
+    if enc == "utf-8-sig":
+        payload = text.encode("utf-8", errors="replace")
+        want = True if bom is None else bool(bom)
+        return (codecs.BOM_UTF8 + payload) if want else payload
+    payload = text.encode(enc, errors="replace")
+    if enc in _BOM_BY_ENC and bom:
+        return _BOM_BY_ENC[enc] + payload
+    return payload
+
+
+def _write_atomic(path, data):
+    """在目标目录写唯一临时文件再 os.replace，防固定临时名撞车与写半截毁原文件。"""
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".skynet_tmp_", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _read_text(path, encoding=None, limit=MAX_TEXT_BYTES):
@@ -271,10 +367,17 @@ def _read_text(path, encoding=None, limit=MAX_TEXT_BYTES):
         text = raw.decode(enc, errors="replace" if conf < 0.9 else "strict")
     except (UnicodeDecodeError, LookupError) as e:
         return None, enc, conf, None, has_bom, "按 %s 解不开：%s" % (enc, e)
+    text = _strip_decoded_bom(text, raw, enc)
 
     crlf = text.count("\r\n")
+    cr_only = text.count("\r") - crlf
     lf = text.count("\n") - crlf
-    nl = "crlf" if crlf > lf else "lf"
+    if crlf > 0 and crlf >= lf and crlf >= cr_only:
+        nl = "crlf"
+    elif cr_only > 0 and cr_only >= lf:
+        nl = "cr"
+    else:
+        nl = "lf"
     return text, enc, conf, nl, has_bom, None
 
 
@@ -340,7 +443,7 @@ class TextOps(BaseDevice):
     # ---------------- 公共 ----------------
 
     def _path(self, args, cap, key="path"):
-        raw = (args.get(key) or "").strip().strip('"').strip("'")
+        raw = str(args.get(key) or "").strip().strip('"').strip("'")
         if not raw:
             return None, R.error(cap, "缺 %s" % key, device=self.name, via=self.via)
         p = os.path.abspath(os.path.expanduser(raw))
@@ -370,14 +473,27 @@ class TextOps(BaseDevice):
         # 拿探测到的编码真的解一遍头部，看解出来长什么样——
         # 比只报一个编码名有用得多：人一眼就能判断「这像不像正常中文」
         preview = None
+        nl = "lf"
         try:
-            preview = head[:400].decode(enc, errors="replace")
+            dec = head.decode(enc, errors="replace")
+            dec = _strip_decoded_bom(dec, head, enc)
+            preview = dec[:400]
+            if size > len(head) and preview.endswith("\ufffd"):
+                preview = preview[:-1]
+            # 换行统计基于正确解码：UTF-16 的 \r\n 字节序列是 0d 00 0a 00，直接数原始字节会误判成 lf
+            crlf = dec.count("\r\n")
+            cr_only = dec.count("\r") - crlf
+            lf = dec.count("\n") - crlf
+            if crlf > 0 and crlf >= lf and crlf >= cr_only:
+                nl = "crlf"
+            elif cr_only > 0 and cr_only >= lf:
+                nl = "cr"
+            else:
+                nl = "lf"
         except (UnicodeDecodeError, LookupError):
-            pass
-
-        # 换行统计也要基于正确解码，否则二进制里数 \n 没意义
-        crlf = head.count(b"\r\n")
-        lf = head.count(b"\n") - crlf
+            crlf = head.count(b"\r\n")
+            lf = head.count(b"\n") - crlf
+            nl = "crlf" if crlf > lf else "lf"
 
         return R.success(cap, self.name, via=self.via, data={
             "path": p, "bytes": size, "human": _human(size),
@@ -385,7 +501,7 @@ class TextOps(BaseDevice):
             "by": (cands[0].get("by") if cands else "trial"),
             "candidates": cands,
             "has_bom": has_bom, "bom": bom_name,
-            "newline": "crlf" if crlf > lf else "lf",
+            "newline": nl,
             "preview": preview,
             "confident": conf >= 0.9,
             "note": "" if conf >= 0.9 else
@@ -397,24 +513,47 @@ class TextOps(BaseDevice):
     # ---------------- 转码 ----------------
 
     def _convert(self, cap, args):
-        """转编码。默认另存，要原地转必须显式 inplace=true。"""
+        """转编码。默认另存，要原地转必须显式 inplace=true（out 指回源文件同样走原地确认）。"""
         p, err = self._path(args, cap)
         if err is not None:
             return err
 
-        to = _norm_enc(args.get("to") or args.get("encoding"))
-        if to is None:
-            return R.error(cap, "不认识的编码：%r（认 utf-8 / utf-8-sig / gbk / "
-                                "gb18030 / big5 / shift_jis / utf-16）”" % (args.get("to"),),
+        to, to_err = _user_enc(args.get("to") or args.get("encoding"))
+        if to_err is not None or to is None:
+            return R.error(cap, to_err or ("不认识的编码：%r（认 utf-8 / utf-8-sig / gbk / "
+                                           "gb18030 / big5 / shift_jis / utf-16）" % args.get("to")),
                            device=self.name, via=self.via)
 
-        src_enc = _norm_enc(args.get("from") or args.get("src_encoding"))
+        src_enc, src_err = _user_enc(args.get("from") or args.get("src_encoding"))
+        if src_err is not None:
+            return R.error(cap, src_err, device=self.name, via=self.via)
         text, used, conf, nl, has_bom, rerr = _read_text(p, src_enc)
         if rerr is not None:
             return R.error(cap, rerr, device=self.name, via=self.via)
+        src_size = os.path.getsize(p)   # 必须在写之前取：原地转会覆盖掉原大小
+
+        # 换行：转码时不擅自改行尾。指定 newline 时先把 CRLF / 孤立 CR 都归一成 LF 再生成目标行尾，
+        # 避免对 \\r\\r\\n 简单 replace 后残留多余 CR。
+        target_nl = str(args.get("newline") or "").strip().lower()
+        if target_nl not in ("", "lf", "crlf"):
+            return R.error(cap, "不认识的 newline：%r（认 lf / crlf）" % args.get("newline"),
+                           device=self.name, via=self.via)
+        if target_nl:
+            norm_lf = text.replace("\r\n", "\n").replace("\r", "\n")
+            text = norm_lf if target_nl == "lf" else norm_lf.replace("\n", "\r\n")
+
+        add_bom = args.get("bom")
+        bom_eff = _default_bom(to) if add_bom is None else bool(add_bom)
+        is_utf = to in ("utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be",
+                        "utf-32", "utf-32-le", "utf-32-be") or to.startswith("utf_")
+        if bom_eff and not is_utf:
+            # 给 GBK 等编码前拼 EF BB BF 会得到乱码「锘」，明确拒绝而不是写坏文件
+            return R.error(cap, "BOM 只适用于 UTF 系列编码；%s 加 BOM 会产生乱码" % to,
+                           device=self.name, via=self.via)
+        data = _encode_text(text, to, bom=bom_eff)
 
         inplace = bool(args.get("inplace") or False)
-        raw_out = (args.get("out") or "").strip().strip('"')
+        raw_out = str(args.get("out") or "").strip().strip('"')
         if not inplace and not raw_out:
             stem, ext = os.path.splitext(p)
             out = stem + "." + to.replace("-", "") + ext
@@ -424,56 +563,30 @@ class TextOps(BaseDevice):
             out = os.path.abspath(os.path.expanduser(raw_out))
             if os.path.isdir(out):
                 out = os.path.join(out, os.path.basename(p))
-
-        # 换行：转码时不擅自改行尾。Windows 程序要 CRLF 的话有专门的参数。
-        target_nl = (args.get("newline") or "").strip().lower()
-        if target_nl in ("lf", "crlf"):
-            text = text.replace("\r\n", "\n")
-            if target_nl == "crlf":
-                text = text.replace("\n", "\r\n")
-
-        add_bom = args.get("bom")
-        if add_bom is None:
-            # 默认行为：转成 utf-8 时按 to 名决定（utf-8-sig 自带 BOM）；
-            # 转别的编码时保持原来的 BOM 状态——不擅自加也不擅自去
-            add_bom = (to == "utf-8-sig")
-        try:
-            data = text.encode(to.replace("-sig", ""), errors="replace")
-            if add_bom and not to.startswith("utf-16") and not to.startswith("utf-32"):
-                data = codecs.BOM_UTF8 + data
-        except (UnicodeEncodeError, LookupError) as e:
-            return R.error(cap, "按 %s 编不回去：%s（有字符不在这个字符集里，"
-                                "比如 emoji 存不进 GBK）" % (to, e),
-                           device=self.name, via=self.via)
+        # out 显式指回源文件（含符号链接 / 大小写别名）：视同原地转，不许绕过二次确认
+        if (not inplace
+                and os.path.normcase(os.path.realpath(out)) == os.path.normcase(os.path.realpath(p))):
+            inplace = True
 
         if inplace and not args.get("_confirmed"):
             return R.success(cap, self.name, via=self.via, data={
-                "src": p, "out": out, "dry_run": True,
+                "src": p, "out": out, "dry_run": True, "inplace": True,
                 "from": used, "to": to,
-                "src_bytes": os.path.getsize(p), "will_bytes": len(data),
+                "src_bytes": src_size, "will_bytes": len(data),
                 "note": "原地转会覆盖源文件。确认无误后传 _confirmed=true 再跑一次；"
                         "不想覆盖就传 out=另一个路径",
             })
 
-        tmp = out + ".skynet_tmp"
         try:
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, out)
+            _write_atomic(out, data)
         except OSError as e:
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except OSError:
-                pass
             return R.error(cap, "写不出去：%s" % e, device=self.name, via=self.via)
 
-        src_size = os.path.getsize(p) if os.path.exists(p) else 0
         return R.success(cap, self.name, via=self.via, data={
             "src": p, "out": out, "from": used, "to": to,
             "detect_confidence": round(conf, 3),
             "src_bytes": src_size, "bytes": len(data),
-            "bom": bool(add_bom), "newline": target_nl or nl,
+            "bom": bom_eff, "newline": target_nl or nl,
             "inplace": inplace,
             "note": "" if used == src_enc or src_enc else
                     ("源编码是自动探测的（%s，置信度 %.2f）" % (used, conf)),
@@ -487,7 +600,9 @@ class TextOps(BaseDevice):
         if err is not None:
             return err
 
-        enc = _norm_enc(args.get("encoding"))
+        enc, eerr = _user_enc(args.get("encoding"))
+        if eerr is not None:
+            return R.error(cap, eerr, device=self.name, via=self.via)
         text, used, conf, nl, has_bom, rerr = _read_text(p, enc)
         if rerr is not None:
             return R.error(cap, rerr, device=self.name, via=self.via)
@@ -496,20 +611,21 @@ class TextOps(BaseDevice):
         total_lines = len(lines)
         offset = max(0, int(args.get("offset") or 0))
         limit = args.get("limit")
-        limit = int(limit) if limit not in (None, "") else 0
+        limit = max(0, int(limit)) if limit not in (None, "") else 0
         picked = lines[offset:offset + limit] if limit else lines[offset:]
         body = "\n".join(picked)
-        max_chars = int(args.get("max_chars") or 0)
+        max_chars = max(0, int(args.get("max_chars") or 0))
         truncated = False
         if max_chars and len(body) > max_chars:
             body = body[:max_chars]
             truncated = True
+        lines_ret = (body.count("\n") + 1) if picked else 0
 
         return R.success(cap, self.name, via=self.via, data={
             "path": p, "encoding": used, "confidence": round(conf, 3),
             "bytes": os.path.getsize(p),
             "lines_total": total_lines,
-            "lines_returned": len(picked),
+            "lines_returned": lines_ret,
             "offset": offset,
             "text": body,
             "truncated": truncated,
@@ -531,6 +647,11 @@ class TextOps(BaseDevice):
         if not pattern:
             return R.error(cap, "缺 pattern", device=self.name, via=self.via)
 
+        action = (args.get("action") or "find").strip().lower()
+        if action not in ("find", "count", "replace"):
+            return R.error(cap, "不认识的 action：%r（认 find / replace / count）" % action,
+                           device=self.name, via=self.via)
+
         flags = 0
         if args.get("ignore_case", True):
             flags |= re.I
@@ -543,25 +664,31 @@ class TextOps(BaseDevice):
         except re.error as e:
             return R.error(cap, "正则写错了：%s" % e, device=self.name, via=self.via)
 
-        action = (args.get("action") or "find").strip().lower()
         p = None
         used_enc = None
+        has_bom = False
         if src_text is None:
             p, err = self._path(args, cap)
             if err is not None:
                 return err
-            text, used_enc, _conf, _nl, _bom, rerr = _read_text(
-                p, _norm_enc(args.get("encoding")))
+            enc, eerr = _user_enc(args.get("encoding"))
+            if eerr is not None:
+                return R.error(cap, eerr, device=self.name, via=self.via)
+            text, used_enc, _conf, _nl, has_bom, rerr = _read_text(p, enc)
             if rerr is not None:
                 return R.error(cap, rerr, device=self.name, via=self.via)
         else:
             text = str(src_text)
 
         if action == "count":
-            hits = list(rx.finditer(text))
+            # 不 list(finditer)：大文件上千万次匹配时把 Match 对象全堆进内存会撑爆
+            hits = 0
+            uniq = set()
+            for m in rx.finditer(text):
+                hits += 1
+                uniq.add(m.group(0))
             return R.success(cap, self.name, via=self.via, data={
-                "pattern": pattern, "count": len(hits),
-                "unique": len({m.group(0) for m in hits}),
+                "pattern": pattern, "count": hits, "unique": len(uniq),
                 "source": p or "text",
             })
 
@@ -585,18 +712,23 @@ class TextOps(BaseDevice):
                     "preview": new_text[:800],
                     "note": "预演，没写文件；真要写得传 dry_run=false",
                 })
-            out = (args.get("out") or "").strip()
+            out = str(args.get("out") or "").strip()
             dest = (os.path.abspath(os.path.expanduser(out)) if out
                     else os.path.splitext(p)[0] + ".replaced" + os.path.splitext(p)[1])
-            enc_out = _norm_enc(args.get("to")) or used_enc or "utf-8"
+            if os.path.isdir(dest):
+                dest = os.path.join(dest, os.path.basename(p))
+            to_raw = args.get("to")
+            if to_raw not in (None, ""):
+                enc_out, eo_err = _user_enc(to_raw)
+                if eo_err is not None:
+                    return R.error(cap, eo_err, device=self.name, via=self.via)
+                bom_flag = args.get("bom")
+            else:
+                enc_out = used_enc or "utf-8"
+                bom_flag = args.get("bom") if args.get("bom") is not None else has_bom
+            data = _encode_text(new_text, enc_out, bom=bom_flag)
             try:
-                data = new_text.encode(
-                    enc_out.replace("-sig", ""),
-                    errors="replace")
-                if enc_out == "utf-8-sig":
-                    data = codecs.BOM_UTF8 + data
-                with open(dest, "wb") as f:
-                    f.write(data)
+                _write_atomic(dest, data)
             except OSError as e:
                 return R.error(cap, "写不出去：%s" % e, device=self.name, via=self.via)
             return R.success(cap, self.name, via=self.via, data={
@@ -604,10 +736,14 @@ class TextOps(BaseDevice):
                 "bytes": len(data), "encoding": enc_out, "dry_run": False,
             })
 
-        # find
+        # find：多取一条用于精确判断是否还有剩余（刚好等于 limit 时不谎报 truncated）
         limit = max(1, min(int(args.get("limit") or 100), 5000))
         hits = []
+        truncated = False
         for m in rx.finditer(text):
+            if len(hits) >= limit:
+                truncated = True
+                break
             start = m.start()
             line = text.count("\n", 0, start) + 1
             col = start - (text.rfind("\n", 0, start) + 1) + 1
@@ -618,11 +754,9 @@ class TextOps(BaseDevice):
             if m.groupdict():
                 item["named"] = m.groupdict()
             hits.append(item)
-            if len(hits) >= limit:
-                break
         return R.success(cap, self.name, via=self.via, data={
             "pattern": pattern, "count": len(hits),
-            "truncated": len(hits) >= limit,
+            "truncated": truncated,
             "hits": hits, "source": p or "text",
         })
 
@@ -635,6 +769,10 @@ class TextOps(BaseDevice):
         a_text = args.get("a_text")
         b_text = args.get("b_text")
 
+        enc, enc_err = _user_enc(args.get("encoding"))
+        if enc_err is not None:
+            return R.error(cap, enc_err, device=self.name, via=self.via)
+
         def load(p, t, label):
             if t is not None:
                 return str(t).splitlines(), label
@@ -643,7 +781,7 @@ class TextOps(BaseDevice):
             ap = os.path.abspath(os.path.expanduser(p))
             if not os.path.isfile(ap):
                 return None, "文件不存在：%s" % ap
-            txt, _enc, _c, _nl, _bom, e = _read_text(ap, _norm_enc(args.get("encoding")))
+            txt, _enc, _c, _nl, _bom, e = _read_text(ap, enc)
             if e is not None:
                 return None, "%s：%s" % (label, e)
             return txt.splitlines(), ap
@@ -668,8 +806,11 @@ class TextOps(BaseDevice):
         A = [norm(x) for x in la]
         B = [norm(x) for x in lb]
 
-        ctx = max(0, min(int(args.get("context") or 3), 50))
-        diff = list(difflib.unified_diff(la, lb, fromfile=na, tofile=nb, n=ctx, lineterm=""))
+        raw_ctx = args.get("context")
+        ctx = 3 if raw_ctx in (None, "") else max(0, min(int(raw_ctx), 50))
+        # diff 正文与 hunks / identical 用同一套归一化标准（A/B），
+        # 否则 ignore_ws=True 时正文里会冒出号称已忽略的空白改动。
+        diff = list(difflib.unified_diff(A, B, fromfile=na, tofile=nb, n=ctx, lineterm=""))
         sm = difflib.SequenceMatcher(None, A, B, autojunk=False)
         same = 0
         added = removed = changed = 0
@@ -717,12 +858,15 @@ class TextOps(BaseDevice):
         src_text = args.get("text")
         p = None
         used_enc = None
+        has_bom = False
         if src_text is None:
             p, err = self._path(args, cap)
             if err is not None:
                 return err
-            text, used_enc, _c, _nl, _bom, rerr = _read_text(
-                p, _norm_enc(args.get("encoding")))
+            enc, eerr = _user_enc(args.get("encoding"))
+            if eerr is not None:
+                return R.error(cap, eerr, device=self.name, via=self.via)
+            text, used_enc, _c, _nl, has_bom, rerr = _read_text(p, enc)
             if rerr is not None:
                 return R.error(cap, rerr, device=self.name, via=self.via)
         else:
@@ -756,30 +900,37 @@ class TextOps(BaseDevice):
             if not isinstance(spec, dict):
                 return R.error(cap, "ops 里每项要是对象，如 {'op':'sort'}",
                                device=self.name, via=self.via)
-            op = (spec.get("op") or "").lower()
+            op = str(spec.get("op") or "").lower()
             n0 = len(lines)
             if op == "strip":
                 lines = [x.strip() for x in lines]
             elif op == "dedupe":
-                keep = (spec.get("keep") or "first").lower()
+                keep = str(spec.get("keep") or "first").lower()
+                icase = bool(spec.get("ignore_case"))
+                keyf = (lambda s: s.lower()) if icase else (lambda s: s)
                 if keep == "last":
                     seen = {}
                     for i, x in enumerate(lines):
-                        seen[x] = i
+                        seen[keyf(x)] = i
                     order = sorted(seen.values())
                     lines = [lines[i] for i in order]
                 else:
                     seen = set()
                     out = []
                     for x in lines:
-                        if x not in seen:
-                            seen.add(x)
+                        k = keyf(x)
+                        if k not in seen:
+                            seen.add(k)
                             out.append(x)
                     lines = out
             elif op == "sort":
-                lines = sorted(lines, reverse=bool(spec.get("reverse")))
+                keyf = (lambda s: s.lower()) if spec.get("ignore_case") else None
+                lines = sorted(lines, key=keyf, reverse=bool(spec.get("reverse")))
             elif op == "grep":
-                pat = spec.get("pattern") or ""
+                pat = spec.get("pattern")
+                if not pat:
+                    return R.error(cap, "grep 操作要给非空 pattern",
+                                   device=self.name, via=self.via)
                 try:
                     rx = re.compile(pat, re.I if spec.get("ignore_case", True) else 0)
                 except re.error as e:
@@ -791,14 +942,19 @@ class TextOps(BaseDevice):
                 lines = [x for x in lines if x.strip()]
             elif op == "prefix":
                 pre = spec.get("text") or ""
-                lines = [pre + x for x in lines]
+                lines = [str(pre) + x for x in lines]
             elif op == "suffix":
                 suf = spec.get("text") or ""
-                lines = [x + suf for x in lines]
+                lines = [x + str(suf) for x in lines]
             elif op == "number":
                 fmt = spec.get("format") or "{n}. "
-                start = int(spec.get("start") or 1)
-                lines = [fmt.format(n=start + i) + x for i, x in enumerate(lines)]
+                start = (int(spec["start"])
+                         if spec.get("start") not in (None, "") else 1)
+                try:
+                    lines = [fmt.format(n=start + i) + x for i, x in enumerate(lines)]
+                except (KeyError, IndexError, ValueError) as ex:
+                    return R.error(cap, "number 的 format 写错了：%s（可用 {n}）" % ex,
+                                   device=self.name, via=self.via)
             elif op == "cut":
                 a = int(spec.get("start") or 0)
                 b = spec.get("end")
@@ -814,7 +970,7 @@ class TextOps(BaseDevice):
                                device=self.name, via=self.via)
             applied.append({"op": op, "before": n0, "after": len(lines)})
 
-        limit = int(args.get("limit") or 0)
+        limit = max(0, int(args.get("limit") or 0))
         truncated = False
         if limit and len(lines) > limit:
             lines = lines[:limit]
@@ -822,22 +978,29 @@ class TextOps(BaseDevice):
 
         body = "\n".join(lines)
 
-        out = (args.get("out") or "").strip()
+        out = str(args.get("out") or "").strip()
         wrote = None
-        if out and p is not None:
+        if out:
             dest = os.path.abspath(os.path.expanduser(out))
             if os.path.isdir(dest):
-                dest = os.path.join(dest, os.path.basename(p))
-            enc_out = _norm_enc(args.get("to")) or used_enc or "utf-8"
+                fname = os.path.basename(p) if p is not None else "lines.txt"
+                dest = os.path.join(dest, fname)
+            to_raw = args.get("to")
+            if to_raw not in (None, ""):
+                enc_out, eo_err = _user_enc(to_raw)
+                if eo_err is not None:
+                    return R.error(cap, eo_err, device=self.name, via=self.via)
+                bom_flag = args.get("bom")
+            else:
+                enc_out = used_enc or "utf-8"
+                bom_flag = args.get("bom") if args.get("bom") is not None else (
+                    has_bom if p is not None else None)
+            data = _encode_text(body, enc_out, bom=bom_flag)
             try:
-                data = body.encode(enc_out.replace("-sig", ""), errors="replace")
-                if enc_out == "utf-8-sig":
-                    data = codecs.BOM_UTF8 + data
-                with open(dest, "wb") as f:
-                    f.write(data)
-                wrote = {"out": dest, "bytes": len(data), "encoding": enc_out}
+                _write_atomic(dest, data)
             except OSError as e:
                 return R.error(cap, "写不出去：%s" % e, device=self.name, via=self.via)
+            wrote = {"out": dest, "bytes": len(data), "encoding": enc_out}
 
         return R.success(cap, self.name, via=self.via, data={
             "source": p or "text",
@@ -858,8 +1021,10 @@ class TextOps(BaseDevice):
             p, err = self._path(args, cap)
             if err is not None:
                 return err
-            text, used_enc, conf, _nl, _bom, rerr = _read_text(
-                p, _norm_enc(args.get("encoding")))
+            enc, eerr = _user_enc(args.get("encoding"))
+            if eerr is not None:
+                return R.error(cap, eerr, device=self.name, via=self.via)
+            text, used_enc, conf, _nl, _bom, rerr = _read_text(p, enc)
             if rerr is not None:
                 return R.error(cap, rerr, device=self.name, via=self.via)
         else:
@@ -917,23 +1082,28 @@ class TextOps(BaseDevice):
         if err is not None:
             return err
 
-        text, used_enc, conf, _nl, has_bom, rerr = _read_text(
-            p, _norm_enc(args.get("encoding")))
+        enc, enc_err = _user_enc(args.get("encoding"))
+        if enc_err is not None:
+            return R.error(cap, enc_err, device=self.name, via=self.via)
+        text, used_enc, conf, _nl, has_bom, rerr = _read_text(p, enc)
         if rerr is not None:
             return R.error(cap, rerr, device=self.name, via=self.via)
 
-        # 分隔符：给了就用，没给就看第一行哪个候选出现得最多
+        # 分隔符：给了就用，没给就看前几行**引号外**哪个候选出现得最一致
         sep = args.get("delimiter") or args.get("sep")
         sep_auto = False
-        if not sep:
-            head = "\n".join(text.splitlines()[:5])
-            cands = {",": head.count(","), ";": head.count(";"),
-                     "\t": head.count("\t"), "|": head.count("|")}
-            sep = max(cands, key=cands.get) if max(cands.values()) > 0 else ","
+        if sep:
+            sep = str(sep)
+        else:
+            sep = _guess_delimiter(text)
             sep_auto = True
+        if len(sep) != 1:
+            return R.error(cap, "delimiter 必须是单个字符：%r" % sep,
+                           device=self.name, via=self.via)
 
         try:
-            rows = list(_csv.reader(io.StringIO(text), delimiter=sep))
+            # newline="" 让 csv 模块自己处理 CRLF / CR 与引号内换行（官方推荐姿势）
+            rows = list(_csv.reader(io.StringIO(text, newline=""), delimiter=sep))
         except _csv.Error as e:
             return R.error(cap, "CSV 解析失败：%s" % e, device=self.name, via=self.via)
         rows = [r for r in rows if any(c.strip() for c in r)]
@@ -957,55 +1127,99 @@ class TextOps(BaseDevice):
                     # 列数不齐时补空，不要报错——真实 CSV 经常有尾随空列
                     r = list(r) + [""] * (len(header) - len(r))
                     objs.append({header[i]: r[i] for i in range(len(header))})
-                payload = objs
             else:
-                payload = [list(r) for r in body[:limit]]
-            return R.success(cap, self.name, via=self.via, data={
+                objs = [list(r) for r in body[:limit]]
+            if to == "jsonl":
+                # JSON Lines 是每行一个 JSON 对象的文本，不是 JSON 数组
+                jlines = "\n".join(json.dumps(o, ensure_ascii=False) for o in objs)
+                payload = jlines
+                extra = {"jsonl": jlines, "items": objs, "returned": len(objs)}
+            else:
+                payload = objs
+                extra = {}
+            return R.success(cap, self.name, via=self.via, data=dict({
                 "path": p, "encoding": used_enc, "delimiter": sep,
                 "delimiter_auto": sep_auto,
                 "header": header, "rows": len(body), "cols": width,
                 "ragged_rows": ragged,
                 "data": payload, "truncated": len(body) > limit,
-                "note": "分隔符是探测出来的（%r）；不对就显式传 delimiter"
-                        % sep if sep_auto else "",
-            })
+                "note": ("分隔符是探测出来的（%r）；不对就显式传 delimiter"
+                         % sep if sep_auto else ""),
+            }, **extra))
 
         if to in ("tsv", "csv"):
             target_sep = "\t" if to == "tsv" else (args.get("out_sep") or ",")
-            out = (args.get("out") or "").strip()
+            target_sep = str(target_sep)
+            if len(target_sep) != 1:
+                return R.error(cap, "out_sep 必须是单个字符：%r" % target_sep,
+                               device=self.name, via=self.via)
+            out = str(args.get("out") or "").strip()
             buf = io.StringIO()
             w = _csv.writer(buf, delimiter=target_sep, lineterminator="\r\n")
             for r in rows:
                 w.writerow(r)
             body_out = buf.getvalue()
             dest = None
+            to_enc_raw = args.get("to_encoding")
+            if to_enc_raw not in (None, ""):
+                enc_out, to_enc_err = _user_enc(to_enc_raw)
+                if to_enc_err is not None:
+                    return R.error(cap, to_enc_err, device=self.name, via=self.via)
+            else:
+                enc_out = used_enc or "utf-8"
+            bom_out = args.get("bom") if args.get("bom") is not None else (
+                None if to_enc_raw not in (None, "") else has_bom)
+            data_out = _encode_text(body_out, enc_out, bom=bom_out)
             if out:
                 dest = os.path.abspath(os.path.expanduser(out))
                 if os.path.isdir(dest):
                     dest = os.path.join(dest, os.path.splitext(os.path.basename(p))[0]
                                         + "." + to)
-                enc_out = _norm_enc(args.get("to_encoding")) or used_enc or "utf-8"
-                data = body_out.encode(enc_out.replace("-sig", ""), errors="replace")
-                # 给 Excel 看就必须带 BOM，不带就是乱码——
-                # 但只对 utf-8 有意义，GBK 加 BOM 反而会显示成「锘」
-                if enc_out == "utf-8-sig":
-                    data = codecs.BOM_UTF8 + data
                 try:
-                    with open(dest, "wb") as f:
-                        f.write(data)
+                    _write_atomic(dest, data_out)
                 except OSError as e:
                     return R.error(cap, "写不出去：%s" % e,
                                    device=self.name, via=self.via)
             return R.success(cap, self.name, via=self.via, data={
                 "path": p, "out": dest, "to": to,
-                "encoding": _norm_enc(args.get("to_encoding")) or used_enc,
+                "encoding": enc_out,
                 "delimiter": target_sep, "rows": len(rows),
-                "bytes": len(body_out.encode("utf-8", "replace")),
+                "bytes": len(data_out),
                 "preview": body_out[:500],
             })
 
         return R.error(cap, "不认识的目标格式：%r（认 json / jsonl / tsv / csv）" % to,
                        device=self.name, via=self.via)
+
+
+def _guess_delimiter(text):
+    """猜测 CSV 分隔符：只数引号外的分隔符，优先选每行计数一致的候选，避免字段内逗号干扰。"""
+    cands = (",", ";", "\t", "|")
+    per_line = {c: [] for c in cands}
+    for line in text.splitlines()[:10]:
+        if not line.strip():
+            continue
+        cnt = dict.fromkeys(cands, 0)
+        in_q = False
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if ch == '"':
+                if in_q and i + 1 < len(line) and line[i + 1] == '"':
+                    i += 2
+                    continue
+                in_q = not in_q
+            elif not in_q and ch in cnt:
+                cnt[ch] += 1
+            i += 1
+        for c in cands:
+            per_line[c].append(cnt[c])
+    consistent = [c for c in cands
+                  if per_line[c] and min(per_line[c]) == max(per_line[c]) and per_line[c][0] > 0]
+    if consistent:
+        return max(consistent, key=lambda c: per_line[c][0])
+    totals = {c: sum(per_line[c]) for c in cands}
+    return max(cands, key=lambda c: totals[c]) if max(totals.values()) > 0 else ","
 
 
 # ============================================================ 自测
