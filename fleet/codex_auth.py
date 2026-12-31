@@ -47,8 +47,9 @@ PENDING_PATH = os.path.join(os.path.expanduser("~"), ".fleet", "codex_pending.js
 # auth.openai.com 会按出口 IP 判地区，大陆 IP 直接 403
 # unsupported_country_region_territory。所以这里必须能走代理：
 #   显式 LLMW_CODEX_PROXY > 标准 HTTPS_PROXY/HTTP_PROXY > 本机常见代理端口（探活）
+#   7891 排第一：天网自有 sing-box（proxycore.MIXED_PORT），Karing 关了它也能出海。
 _PROXY_CACHE = {"addr": "?", "ts": 0.0}
-_PROXY_PROBE = (3067, 7890, 7897, 10809, 1080, 10808, 2080)
+_PROXY_PROBE = (7891, 7890, 7897, 10809, 1080, 3067, 10808, 2080)
 
 
 def _alive(port, timeout=0.15):

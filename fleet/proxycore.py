@@ -977,12 +977,12 @@ def _free_tcp_port():
         return s.getsockname()[1]
 
 
-def _prepare_outbound_core(port, run_dir):
-    """从 Karing 缓存配置筛出 TCP 可达节点，生成本地独立 sing-box 配置。返回 (core_path, svc_path, n_nodes)。"""
+_NODE_CACHE = os.path.normpath(os.path.join(_OUTBOUND_DIR, "..", "..", "var", "last_outbound_core.json"))
+
+
+def _nodes_from_karing_cache(src_core_p):
+    """从 Karing 缓存筛 TCP 可达节点（预解析节点 IP，剥掉 domain_resolver 防循环 DNS）。"""
     import concurrent.futures
-    src_core_p, src_svc_p = _karing_files()
-    if not os.path.isfile(src_core_p):
-        raise RuntimeError("找不到 Karing 缓存配置 %s" % src_core_p)
     with open(src_core_p, encoding="utf-8-sig") as f:
         src = json.load(f)
     raw_nodes = [o for o in (src.get("outbounds") or [])
@@ -1022,8 +1022,30 @@ def _prepare_outbound_core(port, run_dir):
         used_tags.add(tag)
         tags.append(tag)
         nodes.append(c)
+    return nodes, tags, len(raw_nodes)
+
+
+def _prepare_outbound_core(port, run_dir):
+    """筛出可用节点生成本地独立 sing-box 配置；Karing 缓存丢了/全不可达时用上次好配置兜底。"""
+    src_core_p, src_svc_p = _karing_files()
+    nodes = []
+    if os.path.isfile(src_core_p):
+        try:
+            nodes, tags, n_raw = _nodes_from_karing_cache(src_core_p)
+        except Exception:
+            nodes, tags, n_raw = [], [], 0
+    if not nodes and os.path.isfile(_NODE_CACHE):
+        # Karing 卸载/缓存清空/节点暂时全断时，复用上次验证过能出海的节点配置。
+        try:
+            with open(_NODE_CACHE, encoding="utf-8-sig") as f:
+                cached = json.load(f)
+            nodes = [o for o in (cached.get("outbounds") or [])
+                     if isinstance(o, dict) and o.get("type") in _NODE_TYPES and o.get("tag")]
+            tags = [o["tag"] for o in nodes]
+        except Exception:
+            nodes, tags = [], []
     if not nodes:
-        raise RuntimeError("缓存里 %d 个节点 TCP 全部不可达" % len(raw_nodes))
+        raise RuntimeError("找不到可用出海节点（Karing 缓存=%s，兜底=%s）" % (src_core_p, _NODE_CACHE))
 
     core = {
         "log": {"level": "warn", "output": os.path.join(run_dir, "core.log")},
@@ -1045,6 +1067,15 @@ def _prepare_outbound_core(port, run_dir):
     core_p = os.path.join(run_dir, "core.json")
     with open(core_p, "w", encoding="utf-8") as f:
         json.dump(core, f, ensure_ascii=False, indent=2)
+    try:
+        os.makedirs(os.path.dirname(_NODE_CACHE), exist_ok=True)
+        tmp_p = _NODE_CACHE + ".%d.tmp" % os.getpid()
+        # 只存选中的节点（不存 run_dir 绝对路径，防仓库内残留本机盘符被门禁扫到）
+        with open(tmp_p, "w", encoding="utf-8") as f:
+            json.dump({"outbounds": nodes}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_p, _NODE_CACHE)
+    except OSError:
+        pass  # 兜底缓存写失败不影响本次拉起
 
     svc = {}
     if os.path.isfile(src_svc_p):

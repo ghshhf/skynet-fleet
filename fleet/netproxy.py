@@ -21,7 +21,7 @@ import urllib.parse
 _ENV_KEYS = ("FLEET_AI_PROXY", "HTTPS_PROXY", "https_proxy",
              "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy")
 
-_PROBE_PORTS = (7890, 7897, 10809, 1080, 3067)
+_PROBE_PORTS = (7891, 7890, 7897, 10809, 1080, 3067)
 _PROBE_TTL = 30.0
 _probe_cache = {"ts": 0.0, "url": ""}
 
