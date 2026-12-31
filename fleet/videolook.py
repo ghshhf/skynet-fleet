@@ -799,16 +799,21 @@ def _storyboard_bili(bvid, cells, budget, with_subtitle):
     scale = min(1.0, tw / float(max(1, max(c["w"] for c in lay["cells"]))))
     if scale < 1.0:
         for c in lay["cells"]:
+            # x/y 必须同比例缩，否则格子缩了、位置还留在原坐标，画布上全是空洞。
+            c["x"] = int(c["x"] * scale)
+            c["y"] = int(c["y"] * scale)
             c["w"] = max(2, int(c["w"] * scale))
             c["h"] = max(2, int(c["h"] * scale))
         W = max(c["x"] + c["w"] for c in lay["cells"])
         H = max(c["y"] + c["h"] for c in lay["cells"])
         lay.update({"W": W, "H": H, "tokens": image_tokens(W, H)})
 
-    cols = max(1, (max(1, lay["W"]) // max(1, tw)))
-    sheets = [_fetch_bytes(u) for u in sb["sheets"]]
-    per_sheet = max(1, cols * max(1, (max(1, lay["H"]) // max(1, th))))
+    try:
+        sheets = [_fetch_bytes(u) for u in sb["sheets"]]
+    except Exception as e:
+        return {"ok": False, "err": "平台故事板拼图拉不下来（%s: %s）" % (type(e).__name__, e)}
     cap0 = None
+    sheet_cols = None
     frames, got = [], []
     for j in picked:
         try:
@@ -817,9 +822,12 @@ def _storyboard_bili(bvid, cells, budget, with_subtitle):
                 import io
                 from PIL import Image
                 im = Image.open(io.BytesIO(first))
+                sheet_cols = max(1, im.width // tw)
                 cap0 = max(1, (im.width // tw) * (im.height // th))
             sn, pos = j // cap0, j % cap0
-            px, e = _decode_tile(sheets[min(sn, len(sheets) - 1)], tw, th, cap0, pos)
+            # _decode_tile 的 cols 是「每行块数」而非「整张总块数」，
+            # 误传 cap0 会让 pos>=每行块数 时块坐标越界（zoom 里已修过同一处）。
+            px, e = _decode_tile(sheets[min(sn, len(sheets) - 1)], tw, th, sheet_cols, pos)
             if px is None:
                 frames.append(None)
                 got.append({"want_t": tiles[j], "got_t": tiles[j], "err": e})
@@ -904,7 +912,8 @@ def _local_subtitle(path):
         if not os.path.isfile(p):
             continue
         try:
-            raw = open(p, encoding="utf-8-sig", errors="replace").read()
+            with open(p, encoding="utf-8-sig", errors="replace") as handle:
+                raw = handle.read()
         except Exception:
             continue
         if ext == ".ass":

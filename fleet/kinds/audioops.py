@@ -329,10 +329,14 @@ class AudioOps(BaseDevice):
         if suffix not in CODEC_BY_SUFFIX:
             raise ValueError("不支持的输出格式 %s（可用：%s）"
                              % (suffix, ", ".join(sorted(CODEC_BY_SUFFIX))))
+        # 默认取样自源流；5.1/7.1 等超过 2 声道时先默认降到立体声，
+        # 否则「不传 channels 直接转码」会被默认值的范围校验拒掉。
+        src_rate = int(self._stream(info).get("sample_rate") or 44100)
+        src_channels = int(self._stream(info).get("channels") or 1)
         rate = _num(a.get("rate", a.get("sample_rate")), "rate", 8000, 192000,
-                    self._stream(info).get("sample_rate") or 44100, integer=True)
+                    max(8000, min(192000, src_rate)), integer=True)
         channels = _num(a.get("channels"), "channels", 1, 2,
-                        self._stream(info).get("channels") or 1, integer=True)
+                        min(2, src_channels), integer=True)
         arguments = ["-i", str(src), "-vn", "-map", "0:a:0",
                      "-c:a", CODEC_BY_SUFFIX[suffix], "-ar", str(rate), "-ac", str(channels)]
         if suffix not in LOSSLESS:

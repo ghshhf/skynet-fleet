@@ -250,7 +250,7 @@ class ImageOps(BaseDevice):
 
     def _info(self, args):
         p, err = self._path(args, "image.info")
-        if err:
+        if err is not None:
             return err
         try:
             meta = self._probe_meta(p)
@@ -266,7 +266,7 @@ class ImageOps(BaseDevice):
 
     def _resize(self, args):
         p, err = self._path(args, "image.resize")
-        if err:
+        if err is not None:
             return err
         max_w = max(16, min(int(args.get("max_w") or 720), 8192))
         max_h = max(16, min(int(args.get("max_h") or 1600), 8192))
@@ -313,10 +313,10 @@ class ImageOps(BaseDevice):
 
     def _convert(self, args):
         p, err = self._path(args, "image.convert")
-        if err:
+        if err is not None:
             return err
         err = self._need_pil("image.convert")
-        if err:
+        if err is not None:
             return err
         fmt = _fmt_of(args.get("fmt") or args.get("format") or "jpg")
         if not fmt:
@@ -346,10 +346,10 @@ class ImageOps(BaseDevice):
         用户要的是「压到 200KB 以内」，不是「quality=60」——所以按体积反解质量。
         """
         p, err = self._path(args, "image.compress")
-        if err:
+        if err is not None:
             return err
         err = self._need_pil("image.compress")
-        if err:
+        if err is not None:
             return err
         target = max(8, int(args.get("target_kb") or 200)) * 1024
         src_bytes = os.path.getsize(p)
@@ -419,10 +419,10 @@ class ImageOps(BaseDevice):
 
     def _crop(self, args):
         p, err = self._path(args, "image.crop")
-        if err:
+        if err is not None:
             return err
         err = self._need_pil("image.crop")
-        if err:
+        if err is not None:
             return err
         fmt = _fmt_of(args.get("fmt") or "png") or "PNG"
         out = self._out_path(p, args.get("out"), fmt, "_crop")
@@ -462,10 +462,10 @@ class ImageOps(BaseDevice):
         判断「这是哪张」的，变形比丢边更糟。
         """
         p, err = self._path(args, "image.thumb")
-        if err:
+        if err is not None:
             return err
         err = self._need_pil("image.thumb")
-        if err:
+        if err is not None:
             return err
         size = max(16, min(int(args.get("size") or 256), 2048))
         anchor = (args.get("anchor") or "mc").strip().lower()
@@ -496,10 +496,10 @@ class ImageOps(BaseDevice):
     def _watermark(self, args):
         """文字水印：九宫格定位，字号不给就按图宽自动定（图宽/28），带半透明。"""
         p, err = self._path(args, "image.watermark")
-        if err:
+        if err is not None:
             return err
         err = self._need_pil("image.watermark")
-        if err:
+        if err is not None:
             return err
         text = (args.get("text") or "").strip()
         if not text:
@@ -550,7 +550,7 @@ class ImageOps(BaseDevice):
         paste 会按第一张的画布裁掉后面那张的一半，而且**不报错**。
         """
         err = self._need_pil("image.stitch")
-        if err:
+        if err is not None:
             return err
         raw = args.get("paths") or args.get("sources") or []
         if isinstance(raw, str):
@@ -637,7 +637,7 @@ class ImageOps(BaseDevice):
     def _batch(self, args):
         """目录批处理。**永不覆盖源文件**：输出默认落 `out_dir` 或 `<目录>/_<op>/`。"""
         err = self._need_pil("image.batch")
-        if err:
+        if err is not None:
             return err
         raw_dir = (args.get("dir") or args.get("path") or "").strip().strip('"')
         if not raw_dir:
@@ -685,6 +685,10 @@ class ImageOps(BaseDevice):
         for f in found:
             stem = os.path.splitext(os.path.basename(f))[0]
             dest = os.path.join(out_dir, stem + _EXT.get(fmt, ".jpg"))
+            # out_dir 指回源目录且格式未变时，dest 会等于源文件；改名让到 _out，
+            # 不能让批处理的「永不覆盖源文件」只剩一句注释。
+            if os.path.normcase(dest) == os.path.normcase(f):
+                dest = os.path.join(out_dir, stem + "_out" + _EXT.get(fmt, ".jpg"))
             plan.append({"src": f, "out": dest})
             if dry_run:
                 continue

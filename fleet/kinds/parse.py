@@ -424,14 +424,15 @@ def detect_platform(share_text):
 
 def extract_url(share_text):
     """从分享口令/短链/文本中抽取真实 URL。"""
-    # 1. 标准 http(s) URL
+    # 1. 标准 http(s) URL（中文分享常见「（https://...）」包裹，收尾括号/引号不能带进请求）
+    trailing = "，。、)）]】>\"'"
     m = re.search(r"https?://[^\s，。、\n]+", share_text or "")
     if m:
-        return m.group(0).rstrip("，。、")
+        return m.group(0).rstrip(trailing)
     # 2. 裸短链 v.douyin.com/xxxx
     m = re.search(r"v\.douyin\.com/[^\s，。、\n]+", share_text or "")
     if m:
-        return "https://" + m.group(0).rstrip("，。、")
+        return "https://" + m.group(0).rstrip(trailing)
     return None
 
 
@@ -995,7 +996,7 @@ class Parse(BaseDevice):
 
     def invoke(self, cap, args=None):
         args = args or {}
-        op = cap.split(".", 1)[1]
+        op = cap.split(".", 1)[1] if "." in cap else ""
         try:
             if op == "douyin":
                 m = self._douyin(args)

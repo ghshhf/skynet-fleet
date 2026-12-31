@@ -172,10 +172,17 @@ class MediaOps(BaseDevice):
 
     def _run(self, command, label):
         """communicate 排空两条管道；超时也回收进程，防止僵进程或死锁。"""
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        startup = None
+        if os.name == "nt":
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = 0
         try:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, shell=False)
+                                       stderr=subprocess.PIPE, shell=False,
+                                       creationflags=flags, startupinfo=startup)
         except OSError as exc:
             raise _MediaError("无法启动 %s：%s" % (label, exc)) from exc
         try:

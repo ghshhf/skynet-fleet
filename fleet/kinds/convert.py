@@ -82,6 +82,25 @@ _ALIAS = {"jpeg": "jpg", "tif": "tiff", "mpeg": "mpg", "m4v": "m4v",
 
 #: 目标格式在 A/V 之间跨类时的意图：视频转 mp3 就是「把音轨抽出来」
 _AUDIO_LIKE = frozenset(AUDIO_FMT)
+#: paletteuse 的 dither 取值白名单：它直接拼进滤镜图，带冒号会注入额外滤镜参数
+_DITHERS = frozenset(("bayer", "heckbert", "floyd_steinberg", "sierra2", "sierra2_4a", "none"))
+
+
+def _filter_rate(value, label):
+    """ffmpeg 滤镜数值只许数字或分数，任意字符串会拼出额外滤镜（注入）。"""
+    s = str(value).strip()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(?:/(\d+(?:\.\d+)?))?", s)
+    if not m or float(m.group(1)) <= 0 or (m.group(2) is not None and float(m.group(2)) <= 0):
+        raise ValueError("%s 必须是正数或正数比，收到 %r" % (label, value))
+    return s
+
+
+def _filter_time(value, label):
+    """trim=start= 只吃非负秒数或 HH:MM:SS，逗号/分号会截断滤镜图。"""
+    s = str(value).strip()
+    if not re.fullmatch(r"\d+(?:\.\d+)?|(?:\d+:)+\d+(?:\.\d+)?", s):
+        raise ValueError("%s 必须是非负秒数或 HH:MM:SS，收到 %r" % (label, value))
+    return s
 
 
 # ---------------------------------------------------------------- 工具定位
@@ -781,7 +800,7 @@ class ConvertDevice(BaseDevice):
                                    device=self.name, via=self.via)
             fps = args.get("fps")
             if fps:
-                vf.append("fps=%s" % fps)
+                vf.append("fps=%s" % _filter_rate(fps, "fps"))
             if vf:
                 cmd += ["-vf", ",".join(vf)]
             if args.get("no_audio"):
@@ -831,6 +850,10 @@ class ConvertDevice(BaseDevice):
         width = int(args.get("width") or 480)
         width = max(64, min(width, 1280))
         dither = (args.get("dither") or "sierra2_4a").strip()
+        if dither not in _DITHERS:
+            return R.error(cap, "dither 只认 %s，收到 %r"
+                           % (" / ".join(sorted(_DITHERS)), dither),
+                           device=self.name, via=self.via)
         vf = ("fps=%d,scale=%d:-1:flags=lanczos,split[s0][s1];"
               "[s0]palettegen=max_colors=256:stats_mode=diff[p];"
               "[s1][p]paletteuse=dither=%s:diff_mode=rectangle" % (fps, width, dither))
@@ -885,10 +908,19 @@ class ConvertDevice(BaseDevice):
         else:
             out_dir = os.path.splitext(p)[0] + "_frames"
         os.makedirs(out_dir, exist_ok=True)
+        # 复用 out_dir 时先清掉旧帧文件（ffmpeg -y 本来就会覆盖前 count 个），
+        # 否则上一次多抽的 f004..f006 会混进本次 count/files 谎报帧数。
+        stale = re.compile(r"^f\d{3}\.%s$" % re.escape(fmt), re.I)
+        for n in os.listdir(out_dir):
+            if stale.match(n):
+                try:
+                    os.remove(os.path.join(out_dir, n))
+                except OSError:
+                    pass
 
         vf = []
         if args.get("start"):
-            vf.append("trim=start=%s" % args["start"])
+            vf.append("trim=start=%s" % _filter_time(args["start"], "start"))
         if dur > 0:
             vf.append("fps=%f" % (count / dur))
         vf.append("scale=-2:%d" % int(args.get("height") or 720))
@@ -900,8 +932,9 @@ class ConvertDevice(BaseDevice):
         rc, _o, e = _run(cmd, timeout=int(args.get("timeout") or 900))
         if rc != 0:
             return R.error(cap, "抽帧失败：%s" % _tail(e), device=self.name, via=self.via)
-        files = sorted(os.path.join(out_dir, n) for n in os.listdir(out_dir)
-                       if n.startswith("f") and n.lower().endswith("." + fmt))
+        files = [os.path.join(out_dir, "f%03d.%s" % (i, fmt))
+                 for i in range(1, count + 1)]
+        files = [f for f in files if os.path.isfile(f)]
         if not files:
             return R.error(cap, "ffmpeg 说成功但一帧都没产出（时长解析成 0？）",
                            device=self.name, via=self.via)
