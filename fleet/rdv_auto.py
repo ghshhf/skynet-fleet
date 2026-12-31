@@ -325,7 +325,6 @@ class AutoLink:
         if status != prev:
             events.append({"ts": round(now, 1), "kind": "status",
                            "from": prev, "to": status, "why": note})
-        st["status"] = status
         return self._finish(now, ok=True, status=status, events=events,
                             published=published, verify=verify, note=note,
                             pinhole=pinhole)
@@ -413,7 +412,12 @@ class AutoLink:
     def _finish(self, now, ok, status, err="", events=None, published=None,
                 verify=None, note="", err_kind="", pinhole=None):
         st = self._st
+        prev = st.get("status")
         st["status"] = status
+        # status_at 记的是**状态迁移时刻**：原来 `or now` 只在首次写入，
+        # 之后 linked→blind→down 一路都用第一次的时间戳，健康面板看不出何时变的。
+        if prev != status or not st.get("status_at"):
+            st["status_at"] = now
         if not ok:
             st["fails"] = int(st.get("fails") or 0) + 1
             # 指数退避：1×, 2×, 4×… 封顶 5 分钟。**退避不是放弃**，

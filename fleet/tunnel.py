@@ -912,10 +912,18 @@ def make_offer(mine_profile, candidates, session_id, nonce=None,
         raise ValueError("session_id 不能为空")
     cands = []
     for c in (candidates or [])[:MAX_CANDIDATES]:
-        ip, port = c.get("ip"), c.get("port")
-        if not ip or not port:
+        if not isinstance(c, dict):
             continue
-        cands.append({"ip": str(ip)[:64], "port": int(port),
+        ip, port = c.get("ip"), c.get("port")
+        if not ip:
+            continue
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= port <= 65535):
+            continue
+        cands.append({"ip": str(ip)[:64], "port": port,
                       "kind": str(c.get("kind") or "host")[:16]})
     return {
         "sid": str(session_id),
@@ -955,7 +963,7 @@ def validate_offer(msg):
 
     try:
         pa = float(clean.get("punch_at"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False, None, "punch_at 不是数字"
     if not math.isfinite(pa) or pa <= 0 or pa > 4102444800:  # 2100-01-01
         return False, None, "punch_at 超出合理范围"
@@ -990,7 +998,7 @@ def validate_offer(msg):
     try:
         st = float(clean.get("stability") or 1.0)
         clean["stability"] = max(0.1, min(1.0, st)) if math.isfinite(st) else 1.0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         clean["stability"] = 1.0
     return True, clean, ""
 
@@ -1042,6 +1050,7 @@ class Tunnel:
         self.peer = None
         self.history = []                # [(ts, from, to, 原因)]
         self._lock = threading.Lock()
+        self._upgrade_lock = threading.RLock()   # upgrade 与 close 互斥，防 _stop.clear 复活已关闭的隧道
         self._stop = threading.Event()
         self._thread = None
         self._relay_factory = relay_factory
@@ -1053,7 +1062,7 @@ class Tunnel:
         with self._lock:
             old = self.state
             if old == S_CLOSED and new != S_CLOSED:
-                return False                # 已关闭的状态不能被后台升级复活
+                return False                # 已关闭的状态不能被后台升级复活（也不通知回调）
             self.state = new
             if old != new:
                 self.history.append((round(time.time(), 3), old, new, why))
@@ -1095,50 +1104,54 @@ class Tunnel:
     # ---- 第二步：后台升级
     def upgrade(self, peer_candidates=None, seconds=6.0):
         """后台打洞。**任何失败都不影响当前可用性**，这是本方法的契约。"""
-        if self.state in (S_CLOSED, S_DIRECT):
-            return {"ok": False, "err": f"当前状态 {self.state} 不需要升级"}
-        if not direct_worth_trying(self.steps):
-            return {"ok": False, "err": "阶梯上没有比中继更划算的路（不折腾）",
-                    "state": self.state}
-        if self._punch_factory is None:
-            return {"ok": False, "err": "没有配置打洞工厂"}
-        if self._thread is not None and self._thread.is_alive():
-            return {"ok": False, "err": "已经在升了"}
+        with self._upgrade_lock:
+            if self.state in (S_CLOSED, S_DIRECT):
+                return {"ok": False, "err": f"当前状态 {self.state} 不需要升级"}
+            if not direct_worth_trying(self.steps):
+                return {"ok": False, "err": "阶梯上没有比中继更划算的路（不折腾）",
+                        "state": self.state}
+            if self._punch_factory is None:
+                return {"ok": False, "err": "没有配置打洞工厂"}
+            if self._thread is not None and self._thread.is_alive():
+                return {"ok": False, "err": "已经在升了"}
 
-        self._set(S_PUNCHING, "后台试直连，中继不受影响")
-        self._stop.clear()
+            # 先清停标志再起线程，且整段与 close() 互斥：否则 close() 夹在
+            # _set(S_PUNCHING) 与 _stop.clear() 之间时，升级会把已关闭的隧道
+            # 重新装上 socket、把 path 改回 direct（socket 泄漏 + 状态失真）。
+            self._stop.clear()
+            self._set(S_PUNCHING, "后台试直连，中继不受影响")
 
-        def _run():
-            try:
-                got = self._punch_factory(self.sid, peer_candidates or [], seconds)
-            except Exception as e:
-                got = {"ok": False, "err": f"{type(e).__name__}: {e}"}
-            ok = bool(got and got.get("ok"))
-            sock = got.get("sock") if isinstance(got, dict) else None
-            with self._lock:
-                stopped = self._stop.is_set()
-                if not stopped and ok:
-                    self.sock = sock
-                    self.peer = got.get("peer")
-                    self.path = "direct"
-            if stopped:
-                # close() 已经收摊：别复活状态，也别泄漏刚打出来的 socket
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except Exception:
-                        pass
-                return
-            if ok:
-                self._set(S_DIRECT, "直连打通，主路已切换；中继保留为兜底")
-            else:
-                # 关键：退回 relayed，而不是退回 idle。
-                # 打洞失败不代表隧道坏了 —— 业务一直在中继上跑着。
-                self._set(S_RELAYED, "打洞未成功，继续走中继")
+            def _run():
+                try:
+                    got = self._punch_factory(self.sid, peer_candidates or [], seconds)
+                except Exception as e:
+                    got = {"ok": False, "err": f"{type(e).__name__}: {e}"}
+                sock = got.get("sock") if isinstance(got, dict) else None
+                ok = bool(got and got.get("ok") and sock is not None)
+                with self._lock:
+                    stopped = self._stop.is_set() or self.state == S_CLOSED
+                    if not stopped and ok:
+                        self.sock = sock
+                        self.peer = got.get("peer")
+                        self.path = "direct"
+                if stopped:
+                    # close() 已经收摊：别复活状态，也别泄漏刚打出来的 socket
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                    return
+                if ok:
+                    self._set(S_DIRECT, "直连打通，主路已切换；中继保留为兜底")
+                else:
+                    # 关键：退回 relayed，而不是退回 idle。
+                    # 打洞失败不代表隧道坏了 —— 业务一直在中继上跑着。
+                    self._set(S_RELAYED, "打洞未成功，继续走中继")
 
-        self._thread = threading.Thread(target=_run, daemon=True)
-        self._thread.start()
-        return {"ok": True, "state": self.state, "async": True}
+            self._thread = threading.Thread(target=_run, daemon=True)
+            self._thread.start()
+            return {"ok": True, "state": self.state, "async": True}
 
     def wait_upgrade(self, timeout=10.0):
         """等后台升级结束（测试与 CLI 用；业务代码不该等这个）。"""
@@ -1181,8 +1194,9 @@ class Tunnel:
     # ---- 收摊
     def close(self):
         """按次序收：先停后台线程，再关直连 socket，最后拆中继。"""
-        self._stop.set()
-        t = self._thread
+        with self._upgrade_lock:
+            self._stop.set()
+            t = self._thread
         if t is not None and t.is_alive():
             t.join(2.0)
         if self.sock is not None:

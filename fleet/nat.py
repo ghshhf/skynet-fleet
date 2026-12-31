@@ -664,15 +664,23 @@ class Puncher:
             return {"ok": False, "err": "还没 prepare"}
         targets = []
         for c in peer_candidates:
+            if not isinstance(c, dict):
+                continue
             ip = c.get("ip")
             try:
                 port = int(c.get("port") or 0)
             except (TypeError, ValueError):
                 continue
-            if not ip or not port:
+            if not isinstance(ip, str) or not ip or not (1 <= port <= 65535):
                 continue
             targets.append((ip, port))
         for ip, port in extra_ports:
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(ip, str) or not ip or not (1 <= port <= 65535):
+                continue
             if (ip, port) not in targets:
                 targets.append((ip, port))
         if not targets:

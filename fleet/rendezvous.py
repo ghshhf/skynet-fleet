@@ -69,7 +69,7 @@ DEFAULT_TTL = 60.0
 STATE_PATH = os.path.join(os.path.expanduser("~"), ".skynet", "rendezvous.json")
 
 _LOCK = threading.Lock()
-_SELF = {"id": None}
+_SELF = {"ids": {}}          # state_path -> self_id（无机器特征时按状态文件分别记）
 
 
 # ---------------------------------------------------------------- 身份
@@ -113,8 +113,10 @@ def self_id(state_path=STATE_PATH):
 
     这就是「另类的固态」里那个**不变的标识**：地址是它的属性，不是它本身。
     """
-    if _SELF["id"]:
-        return _SELF["id"]
+    key = os.path.abspath(state_path)
+    cached = _SELF["ids"].get(key)
+    if cached:
+        return cached
 
     seed = _machine_seed()
     if seed:
@@ -122,12 +124,14 @@ def self_id(state_path=STATE_PATH):
     else:
         # 拿不到机器特征：用随机值 + 落盘。**不能每次现生成**，
         # 否则每次重启都变成「一台新设备」，对端存的地址全失效。
+        # 缓存必须按 state_path 分开：否则第二个状态文件会沿用一个文件的
+        # 随机指纹，且永远读不回自己的那一份。
         st = _load(state_path)
         sid = st.get("self_id") or ("sf-" + os.urandom(8).hex())
         st["self_id"] = sid
         _save(st, state_path)
 
-    _SELF["id"] = sid
+    _SELF["ids"][key] = sid
     return sid
 
 
@@ -188,15 +192,26 @@ def detect(deep=False, timeout=4.0):
 
     # 出口映射：只有 deep 才做。STUN 要花几秒，不能每次 refresh 都跑
     if deep:
+        s = None
         try:
-            r = nat_mod.stun_once(timeout=timeout)
-            if r.get("ok") and r.get("mapped_ip"):
-                cands.append({"ip": r["mapped_ip"],
-                              "port": int(r.get("mapped_port") or 0),
-                              "family": 4, "kind": "mapped4",
-                              "temporary": False, "source": "stun"})
+            s = nat_mod._new_sock()
+            if s is not None:
+                for host, port in nat_mod.DEFAULT_SERVERS:
+                    d = nat_mod.stun_resolve(host, port)
+                    if not d:
+                        continue
+                    r = nat_mod.stun_once(s, d, timeout=timeout)
+                    if r and r.get("mapped"):
+                        ip, mapped_port = r["mapped"]
+                        cands.append({"ip": ip, "port": int(mapped_port),
+                                      "family": 4, "kind": "mapped4",
+                                      "temporary": False, "source": "stun"})
+                        break
         except Exception:
             pass
+        finally:
+            if s is not None:
+                s.close()
 
     # 排序：稳定 v6 > 临时 v6 > v4 > 映射。
     # 排前面不是为了「好看」，是因为 `current()` 直接取第一个可用的。
