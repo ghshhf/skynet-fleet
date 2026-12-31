@@ -158,13 +158,16 @@ def load_config(path=None):
     p = config_path(path)
     try:
         with open(p, encoding="utf-8-sig") as f:
-            return json.load(f)
+            obj = json.load(f)
     except FileNotFoundError:
         raise GateError("config", "找不到 zen-gate 配置：%s" % p,
                         detail="Lamp Guide 没装或没跑过？本工具只读配置，不重启它")
     except ValueError as e:
         raise GateError("config", "zen-gate 配置不是合法 JSON：%s" % p,
                         detail=redact(str(e)))
+    if not isinstance(obj, dict):
+        raise GateError("config", "zen-gate 配置根必须是 JSON 对象：%s" % p)
+    return obj
 
 
 def load_key(path=None):
@@ -964,8 +967,10 @@ def probe(models=None, only=None, concurrency=4, rounds=1, prompt="只回复两�
     if out is not False:
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(man, f, ensure_ascii=False, indent=2)
+            # 原子写：直接 open(path,"w") 在写一半失败/并发 probe 时会把上一份
+            # 好清单截断成坏 JSON，pick_model/fallback_order 随即全废。
+            from . import store as _store
+            _store.atomic_write_json(path, man, indent=2)
             man["manifest"] = path
         except OSError as e:
             man["manifest_error"] = redact(str(e))
@@ -1080,8 +1085,16 @@ def main(argv=None):
 
     cmd = args.cmd or "ask"
 
+    def _emit_gate_error(e):
+        code = EXIT.get(e.kind, 1)
+        _emit({"ok": False, "error": e.as_dict(), "exit_code": code}, args.pretty)
+        return code
+
     if cmd == "models":
-        rows = list_models(base=base, key=key, refresh=getattr(args, "refresh", False))
+        try:
+            rows = list_models(base=base, key=key, refresh=getattr(args, "refresh", False))
+        except GateError as e:
+            return _emit_gate_error(e)
         man = load_manifest(args.manifest)
         if args.json:
             lat = _latency_map(man)
@@ -1096,10 +1109,13 @@ def main(argv=None):
 
     if cmd == "probe":
         models = [x.strip() for x in (args.models or "").split(",") if x.strip()]
-        man = probe(models=models or None, only=args.only, concurrency=args.concurrency,
-                    rounds=args.rounds, prompt=args.prompt, base=base, key=key,
-                    timeout=args.timeout, out=False if args.no_write else (args.out or args.manifest),
-                    quiet=quiet, refresh=True)
+        try:
+            man = probe(models=models or None, only=args.only, concurrency=args.concurrency,
+                        rounds=args.rounds, prompt=args.prompt, base=base, key=key,
+                        timeout=args.timeout, out=False if args.no_write else (args.out or args.manifest),
+                        quiet=quiet, refresh=True)
+        except GateError as e:
+            return _emit_gate_error(e)
         _emit(man, args.pretty)
         return man.get("exit_code", 0)
 

@@ -192,7 +192,12 @@ def _history_messages(journal, hours=24, limit=20, max_chars=600):
     if journal is None:
         return []
     try:
-        rows = journal.recent(hours=hours, kinds=("user", "her"), limit=limit)
+        # journal.recent 是 ORDER BY ts ASC LIMIT ?；直接传 limit 会拿到窗口内
+        # **最早**的 limit 条（对话一多，「昨天」就被挤掉，只剩开头那几句）。
+        # 先把窗口内的人机流水全取出来，再截最后 limit 条。
+        rows = journal.recent(hours=hours, kinds=("user", "her"), limit=100000)
+        if limit and limit > 0:
+            rows = rows[-limit:]
     except Exception:
         return []          # 记忆坏了不许拖垮对话——退化成无记忆，不是报错
     out = []
@@ -284,8 +289,11 @@ def _run_loop(question, executor, caps=None, tools=None, index=None,
     for rnd in range(1, max_rounds + 1):
         if time.time() - t0 >= budget_s:
             fire("budget", {"round": rnd})
-            return {"ok": True, "answer": "", "steps": [s.as_dict() for s in steps],
-                    "rounds": rnd - 1, "err": "预算用尽（%ds）先收手" % budget_s,
+            why = "预算用尽（%ds）先收手" % budget_s
+            # 预算砍在工具跑完之后时，不许把已经真做过的事回成空白（见 _summarize_steps）
+            ans = _summarize_steps(steps, why) if steps else ""
+            return {"ok": True, "answer": ans, "steps": [s.as_dict() for s in steps],
+                    "rounds": rnd - 1, "err": why,
                     "budget": True, **last}
 
         fire("thinking", {"round": rnd})
@@ -404,11 +412,31 @@ def _persist(journal, question, res):
         pass
 
 
+def _normalize_history(history, limit=20, max_chars=600):
+    """校验并截断调用方显式传入的 messages 历史，防止脏形状打崩上游协议。"""
+    out = []
+    for m in (history or []):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = m.get("content")
+        if role not in ("system", "user", "assistant") or not isinstance(content, str):
+            continue
+        content = content.strip()
+        if not content:
+            continue
+        if len(content) > max_chars:
+            content = content[:max_chars] + "…"
+        out.append({"role": role, "content": content})
+    return out[-limit:] if limit and limit > 0 else out
+
+
 def run(question, executor, caps=None, tools=None, index=None,
         provs=None, need=None, model=None, account="", quota=None,
         max_rounds=MAX_ROUNDS, budget_s=BUDGET_S, system=SYSTEM,
         flavor=TS.FLAVOR_OPENAI, on_event=None,
-        journal=None, history_hours=24, history_limit=20, tool_limit=None):
+        journal=None, history_hours=24, history_limit=20, tool_limit=None,
+        history=None):
     """跑完一圈（带记忆）。参数见 `_run_loop`；额外两个：
 
       `journal`     给了就接记忆：开跑前从它捞最近的人机对话塞进上下文，
@@ -416,9 +444,12 @@ def run(question, executor, caps=None, tools=None, index=None,
                     （老调用方行为完全不变）。
                     传 `journal.Journal(...)` 实例；**上层必须复用同一个实例**，
                     每次 new 一个等于每次失忆。
+      `history`     调用方直接给的 messages 历史（优先于 journal）；
+                    形如 [{"role": "user"|"assistant", "content": "..."}]。
       `history_hours` / `history_limit`  回看多久、带多少条（默认 24h / 20 条）。
     """
-    history = _history_messages(journal, history_hours, history_limit)
+    history = (_normalize_history(history, history_limit) if history is not None
+               else _history_messages(journal, history_hours, history_limit))
     res = _run_loop(question, executor, caps=caps, tools=tools, index=index,
                     provs=provs, need=need, model=model, account=account,
                     quota=quota, max_rounds=max_rounds, budget_s=budget_s,

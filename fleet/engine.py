@@ -343,18 +343,24 @@ def _tail_path(log_path, n=8):
 
 
 def endpoint(host=None, port=None):
-    """从 FLEET_LOCAL_DREAM_ENGINE 解析 (host, port)。"""
-    if host and port:
-        return host, int(port)
+    """从 FLEET_LOCAL_DREAM_ENGINE 解析 (host, port)。显式 host/port 优先。
+
+    只给 host、不给 port（如 `start(..., host=host, port=None)`）时也必须认
+    这个 host，端口才回落环境变量/8082；原先 `if host and port` 会把显式 host
+    整个丢掉，错连到环境变量里的旧手机 IP。
+    """
     raw = (os.environ.get("FLEET_LOCAL_DREAM_ENGINE") or "").strip()
-    if not raw:
+    env_h, env_p = "", 8082
+    if raw:
+        if raw.startswith("http://") or raw.startswith("https://"):
+            raw = raw.split("://", 1)[1]
+        raw = raw.rstrip("/")
+        env_h, _, p = raw.partition(":")
+        env_p = int(p) if p.isdigit() else 8082
+    if not (host or env_h):
         raise RuntimeError(
             "引擎直驱未配置：设 FLEET_LOCAL_DREAM_ENGINE=<手机IP>:<端口>（默认 8082）")
-    if raw.startswith("http://") or raw.startswith("https://"):
-        raw = raw.split("://", 1)[1]
-    raw = raw.rstrip("/")
-    h, _, p = raw.partition(":")
-    return h, int(p) if p.isdigit() else 8082
+    return (host or env_h), (int(port) if port else env_p)
 
 
 def enabled():

@@ -259,12 +259,19 @@ class FleetAgentServer:
         return out
 
     # --- 鉴权：401（没带）/ 403（带了不对）必须分得开 --------------------------------
+    def _same_token(self, got):
+        """UTF-8 字节比较：HTTP 头/query 里塞非 ASCII 字符时，
+        `secrets.compare_digest(str, str)` 会抛 TypeError 把 handler 打崩，
+        客户端只看到连接被重置而不是 401。"""
+        return secrets.compare_digest(str(got).encode("utf-8"),
+                                      self.token.encode("utf-8"))
+
     def _authorized(self, headers):
         got = headers.get(TOKEN_HEADER) or headers.get("Authorization") or ""
         if got.startswith("Bearer "):
             got = got[7:].strip()
         if got:
-            if secrets.compare_digest(got, self.token):
+            if self._same_token(got):
                 return True, 200, ""
             # 🔴 2026-10-28：这里原来回 403。语义是错的——403 的意思是
             # 「身份我认了，但你没这个权限」，而这个服务只有一个令牌、没有权限分级，
@@ -427,7 +434,7 @@ class FleetAgentServer:
             try:
                 res = agentloop.run(question, self.executor, caps=fast_caps,
                                     tools=tools, system=system, on_event=fire,
-                                    journal=self.journal())
+                                    journal=self.journal(), history=history)
                 q.put(("__answer__", res))
             except Exception as e:
                 q.put(("__error__", "%s: %s" % (type(e).__name__, e)))
@@ -617,7 +624,7 @@ class FleetAgentServer:
                 if ok:
                     return True
                 tok = (q.get("t") or [""])[0].strip()
-                if tok and secrets.compare_digest(tok, server.token):
+                if tok and server._same_token(tok):
                     return True
                 self._send(401, {"ok": False, "err": "缺少或错误的 token"})
                 return False
@@ -884,6 +891,15 @@ class FleetAgentServer:
                     return
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
+                except ValueError as e:
+                    self._send(400, {"ok": False, "err": "Content-Length 不是整数: %s" % e})
+                    return
+                # 负的 Content-Length 会让 rfile.read(-1) 一直读到对端关闭，
+                # 客户端却等着响应 ⇒ 连接挂死；顺手挡住超大请求体。
+                if n < 0 or n > 32 * 1024 * 1024:
+                    self._send(400, {"ok": False, "err": "Content-Length 不合法"})
+                    return
+                try:
                     raw = self.rfile.read(n) if n else b"{}"
                     body = json.loads(raw or b"{}")
                 except Exception as e:

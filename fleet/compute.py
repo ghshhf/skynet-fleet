@@ -59,6 +59,17 @@ import urllib.request
 from . import ai_backends as AB          # 复用失败分类（auth/rate/transient 已经有判据）
 from . import store as _store              # 统一落盘层（唯一临时名 + fsync）
 
+# 回环端点必须绕过全局代理 opener：fleet/__init__ 会把默认出向装成「自有 7891 →
+# 系统代理」，代理活着时连 127.0.0.1 的本机 llama/ollama/zen-gate 都会被送进代理、
+# 报 10061，probe/ask 于是把活着的本地算力误判成死的。
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen(req, timeout, ep):
+    if _is_loopback(ep.base_url):
+        return _DIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
 # ---------------------------------------------------------------------------
 # 存哪
 # ---------------------------------------------------------------------------
@@ -417,7 +428,9 @@ def probe(eid, timeout=25):
 
     # 用一句必须靠「读输入」才能答对的话：数字藏在 system 里。
     # 这样模型若没收到 system 就会答错 —— 跟 t46 同一条判据思路。
-    secret = str(int(time.time()) % 1000)
+    # 必须补足三位：sysmsg 说的是「三位数」，%1000 < 100 时 str() 只有 1~2 位，
+    # 模型照实回「42」却判成没读到 system，probe 会随机把好端点判 shallow。
+    secret = "%03d" % (int(time.time()) % 1000)
     sysmsg = ("下面这段话里有一个三位数，只把它原样回给我，不要解释："
               "编号 %s。另外用一句话说明你收到了这条指令。" % secret)
     payload = {
@@ -437,7 +450,7 @@ def probe(eid, timeout=25):
             data=json.dumps(payload, ensure_ascii=False).encode(),
             method="POST",
             headers=_headers(ep))
-        raw = urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace")
+        raw = _urlopen(req, timeout, ep).read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         body = ""
         try:
@@ -720,7 +733,7 @@ def ask(prompt, purpose="chat", endpoint_id="", max_tokens=256, timeout=60):
             data=json.dumps(payload, ensure_ascii=False).encode(),
             method="POST",
             headers=_headers(ep))
-        raw = urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace")
+        raw = _urlopen(req, timeout, ep).read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         body = ""
         try:
