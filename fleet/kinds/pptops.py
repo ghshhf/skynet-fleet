@@ -54,7 +54,7 @@ def _norm_path(p, field="path"):
     m = re.match(r"^/([a-zA-Z])/", p)
     if m:
         p = m.group(1).upper() + ":/" + p[3:]
-    return p
+    return os.path.abspath(os.path.expanduser(p))
 
 
 def _require_file(p, field="path"):
@@ -676,6 +676,7 @@ class PptOps(BaseDevice):
                              "（能 title/bullets/section/table/image/blank）")
         s = prs.slides.add_slide(prs.slide_layouts[layout_map[kind]])
         # 插到指定位置（默认追加到末尾）
+        inserted_at = len(prs.slides) - 1
         at = a.get("at")
         if at is not None:
             idx = int(at)
@@ -683,7 +684,8 @@ class PptOps(BaseDevice):
             items = list(lst)
             el = items[-1]
             lst.remove(el)
-            lst.insert(max(0, min(idx, len(items) - 1)), el)
+            inserted_at = max(0, min(idx, len(items) - 1))
+            lst.insert(inserted_at, el)
 
         if a.get("title"):
             try:
@@ -746,7 +748,7 @@ class PptOps(BaseDevice):
         prs.save(out)
         return {"path": out, "inplace": inplace, "written": True,
                 "slides": len(prs.slides), "kind": kind,
-                "index": len(prs.slides) - 1}
+                "index": inserted_at}
 
     # ------------------------------------------------ ppt.table
 
@@ -840,11 +842,15 @@ class PptOps(BaseDevice):
             kw["height"] = Cm(float(a["height_cm"]))
         left = Cm(float(a.get("left_cm") or 2))
         top = Cm(float(a.get("top_cm") or 4))
+        max_w = prs.slide_width - left - Cm(0.5)
+        max_h = prs.slide_height - top - Cm(0.5)
+        if left < 0 or top < 0 or max_w <= 0 or max_h <= 0:
+            raise ValueError(
+                f"图片位置超出页面范围（left_cm={_emu_cm(left)}, top_cm={_emu_cm(top)}；"
+                f"页面 {_emu_cm(prs.slide_width)}×{_emu_cm(prs.slide_height)}cm）")
         pic = slide.shapes.add_picture(ip, left, top, **kw)
 
         # 超出边界就等比缩回页内（宁可小，不要看不见）
-        max_w = prs.slide_width - left - Cm(0.5)
-        max_h = prs.slide_height - top - Cm(0.5)
         shrunk = False
         if pic.width > max_w or pic.height > max_h:
             k = min(max_w / pic.width, max_h / pic.height)

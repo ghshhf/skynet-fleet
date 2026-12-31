@@ -67,7 +67,7 @@ def _norm_path(p, field="path"):
     m = re.match(r"^/([a-zA-Z])/", p)
     if m:
         p = m.group(1).upper() + ":/" + p[3:]
-    return p
+    return os.path.abspath(os.path.expanduser(p))
 
 
 def _require_file(p, field="path"):
@@ -455,6 +455,7 @@ class WordOps(BaseDevice):
                 raise ValueError(f"data 不是合法 JSON: {e}")
         if not isinstance(ctx, dict):
             raise ValueError("data 必须是对象（{变量名: 值}）")
+        ctx = dict(ctx)  # 别把 InlineImage 写回调用方传进来的 data
 
         from docxtpl import DocxTemplate, InlineImage
         from docx.shared import Mm, Cm, Inches
@@ -629,8 +630,9 @@ class WordOps(BaseDevice):
                                 t.cell(i, j).text = "" if val is None else str(val)
                 elif kind == "image":
                     ip = _norm_path(b.get("path"), "blocks.image.path")
-                    if os.path.isfile(ip):
-                        d.add_picture(ip, width=Cm(float(b.get("width_cm") or 12)))
+                    if not os.path.isfile(ip):
+                        raise ValueError(f"图片不存在: {ip}")
+                    d.add_picture(ip, width=Cm(float(b.get("width_cm") or 12)))
                 elif kind == "pagebreak":
                     d.add_page_break()
                 else:
@@ -952,6 +954,8 @@ class WordOps(BaseDevice):
         d = Document(src)
         core = d.core_properties
         action = str(a.get("action") or "get").lower()
+        if action not in ("get", "set"):
+            raise ValueError(f"不认这个 action：{action}（能 get/set）")
 
         if action == "get":
             return {"path": src, "title": core.title, "author": core.author,

@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import shutil
+import zlib
 
 from ..core import BaseDevice, DeviceResult as R
 
@@ -86,6 +87,8 @@ def parse_pages(spec, total):
     out = []
     spec_s = str(spec).strip().lower()
     if spec_s == "last":
+        if total < 1:
+            return None, "这个 PDF 没有页"
         return [total - 1], None
     for chunk in str(spec).replace("，", ",").split(","):
         chunk = chunk.strip()
@@ -139,16 +142,20 @@ def _human(n):
 
 def _out_path(src, out, suffix=".pdf"):
     """算输出路径。不给 out 就在源旁边加后缀，绝不覆盖源。"""
+    if not suffix.lower().endswith(".pdf"):
+        suffix += ".pdf"
     if out:
         p = os.path.abspath(os.path.expanduser(str(out).strip().strip('"')))
         if os.path.isdir(p):
             base = os.path.splitext(os.path.basename(src))[0]
-            return os.path.join(p, base + suffix)
-        if not os.path.splitext(p)[1]:
+            p = os.path.join(p, base + suffix)
+        elif not os.path.splitext(p)[1]:
             p += suffix
+        if os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(src)):
+            raise ValueError("不能把结果写回源文件；请另给 out 路径")
         return p
-    stem, ext = os.path.splitext(src)
-    return stem + suffix + (ext if ext.lower() == ".pdf" else ".pdf")
+    stem, _ext = os.path.splitext(src)
+    return stem + suffix
 
 
 def _open(path, password=None):
@@ -378,6 +385,10 @@ class PdfOps(BaseDevice):
                            device=self.name, via=self.via)
 
         dest = _out_path(paths[0], args.get("out"), "_merged")
+        if any(os.path.normcase(os.path.abspath(dest)) == os.path.normcase(q)
+               for q in paths):
+            return R.error(cap, "不能把结果写到源 PDF 上；请另给 out 路径",
+                           device=self.name, via=self.via)
         try:
             with open(dest, "wb") as f:
                 w.write(f)
@@ -583,7 +594,7 @@ class PdfOps(BaseDevice):
         import pdfplumber
         total = 0
         try:
-            with pdfplumber.open(p) as pdf:
+            with pdfplumber.open(p, password=args.get("password")) as pdf:
                 total = len(pdf.pages)
                 spec = args.get("pages") or "all"
                 idx, perr = parse_pages(spec, total)
@@ -703,8 +714,7 @@ class PdfOps(BaseDevice):
         import io as _io
 
         from PIL import Image, ImageDraw, ImageFont
-        from pypdf import PdfReader as _R
-        from pypdf import PdfWriter
+        from pypdf import PdfReader, PdfWriter
 
         opacity = max(0.05, min(float(args.get("opacity") or 0.18), 1.0))
         angle = int(args.get("angle") or 35)
@@ -726,8 +736,7 @@ class PdfOps(BaseDevice):
             wm = self._wm_page(pw, ph, text, opacity, angle, color, tile,
                                Image, ImageDraw, ImageFont, _io)
             try:
-                from pypdf import PdfReader as _R2
-                wm_page = _R2(wm).pages[0]
+                wm_page = PdfReader(wm).pages[0]
                 page.merge_page(wm_page)
                 made += 1
             except Exception as e:
@@ -752,10 +761,14 @@ class PdfOps(BaseDevice):
     @staticmethod
     def _wm_page(pw, ph, text, opacity, angle, color, tile,
                  Image, ImageDraw, ImageFont, _io):
-        """造一页水印 PDF，返回 BytesIO。"""
+        """造一页带透明通道（/SMask）的水印 PDF，返回 BytesIO。"""
+        from pypdf import PdfWriter
+        from pypdf.generic import (ContentStream, DictionaryObject,
+                                   EncodedStreamObject, NameObject, NumberObject)
+
         # 2 倍分辨率再缩：PDF 里的矢量字在 1:1 时会糊
         scale = 2
-        W, H = int(pw * scale), int(ph * scale)
+        W, H = max(1, int(pw * scale)), max(1, int(ph * scale))
         layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         dr = ImageDraw.Draw(layer)
 
@@ -783,20 +796,36 @@ class PdfOps(BaseDevice):
             canvas = canvas.rotate(angle, expand=True, resample=Image.BICUBIC)
             layer.alpha_composite(canvas, ((W - canvas.width) // 2,
                                           (H - canvas.height) // 2))
-        layer = layer.resize((int(pw), int(ph)), Image.LANCZOS)
+        layer = layer.resize((max(1, int(pw)), max(1, int(ph))), Image.LANCZOS)
 
+        # PIL 存 PDF 不支持 alpha，会把 RGBA 拍成不透明白底，盖住整页原内容；
+        # 这里直接造带 /SMask 的图片 XObject，水印才真能叠在原文上。
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=float(layer.width),
+                                     height=float(layer.height))
+
+        def _xobject(colorspace, raw):
+            st = EncodedStreamObject()
+            st[NameObject("/Type")] = NameObject("/XObject")
+            st[NameObject("/Subtype")] = NameObject("/Image")
+            st[NameObject("/Width")] = NumberObject(layer.width)
+            st[NameObject("/Height")] = NumberObject(layer.height)
+            st[NameObject("/ColorSpace")] = NameObject(colorspace)
+            st[NameObject("/Filter")] = NameObject("/FlateDecode")
+            st._data = zlib.compress(raw)
+            return st
+
+        img = _xobject("/DeviceRGB", layer.convert("RGB").tobytes())
+        mask = _xobject("/DeviceGray", layer.getchannel("A").tobytes())
+        img[NameObject("/SMask")] = writer._add_object(mask)
+        page[NameObject("/Resources")][NameObject("/XObject")] = DictionaryObject(
+            {NameObject("/ImWm"): writer._add_object(img)})
+        cs = ContentStream(None, writer)
+        cs.operations.append(([], ("q %d 0 0 %d 0 0 cm /ImWm Do Q"
+                                   % (layer.width, layer.height)).encode("ascii")))
+        page.replace_contents(cs)
         buf = _io.BytesIO()
-        # 白底转 RGB 会丢透明——必须存成 RGB 但用白色背景再叠？
-        # 不行：merge_page 是叠加，白底会把原内容全盖住。
-        # 正确做法：PIL 存 PDF 时不支持 alpha，所以把水印图画成
-        # 「白色底 + 深色字」再靠 opacity 变淡，仍然是叠加而不是覆盖——
-        # pypdf 的 merge_page 会把页面内容画在上面。
-        flat = Image.new("RGB", layer.size, (255, 255, 255))
-        # 用 alpha 通道当蒙版，把水印色混到白底上
-        r, g, b, al = layer.split()
-        wm_rgb = Image.merge("RGB", (r, g, b))
-        flat.paste(wm_rgb, (0, 0), al)
-        flat.save(buf, format="PDF", resolution=72.0)
+        writer.write(buf)
         buf.seek(0)
         return buf
 

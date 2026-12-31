@@ -294,7 +294,8 @@ def _to_matrix(data):
 
 def _rows_from_csv(path, encoding=None, delimiter=None):
     from .textops import _text_score  # 复用已有的编码打分，别写第二套
-    raw = open(path, "rb").read()
+    with open(path, "rb") as f:
+        raw = f.read()
     enc = encoding
     if not enc:
         best, best_score = "utf-8", -1.0
@@ -427,7 +428,8 @@ class SheetOps(BaseDevice):
             r2 = min(ws.max_row, r1 + int(a.get("limit") or MAX_ROWS_RETURN) - 1)
             c2 = ws.max_column
         limit = int(a.get("limit") or MAX_ROWS_RETURN)
-        if r2 - r1 + 1 > limit:
+        want_rows = r2 - r1 + 1
+        if want_rows > limit:
             r2 = r1 + limit - 1
 
         header_row = a.get("header_row")
@@ -456,7 +458,8 @@ class SheetOps(BaseDevice):
         return {"path": p, "sheet": ws.title, "range": f"{_col_letter(c1)}{r1}:"
                                                        f"{_col_letter(c2)}{r2}",
                 "headers": headers, "rows": rows, "returned": n,
-                "truncated": bool(trunc), "columns": cols,
+                "truncated": bool(trunc) or r2 - r1 + 1 < want_rows,
+                "columns": cols,
                 "mode": "formula" if use_formula else "value",
                 "note": ("" if use_formula else
                          "没被 Excel 保存过的文件，公式格的缓存值是空的")}
@@ -476,6 +479,19 @@ class SheetOps(BaseDevice):
             if not a.get("_confirmed"):
                 raise ValueError("inplace=true 会覆盖源文件；第一次只预演。"
                                  "确认真要覆盖就再加 _confirmed=true")
+            # 先写同目录临时文件再原子替换，避免保存中途失败把源文件截坏
+            import tempfile
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(src) or ".",
+                                           prefix=".sheetops_", suffix=".xlsx")
+                os.close(fd)
+                wb.save(tmp)
+                os.replace(tmp, src)
+                tmp = None
+            finally:
+                if tmp and os.path.exists(tmp):
+                    os.remove(tmp)
             return src, False
         out = a.get("out")
         if not out:
@@ -484,9 +500,10 @@ class SheetOps(BaseDevice):
         out = _norm_path(out, "out")
         ext = os.path.splitext(out)[1].lower()
         if ext not in WRITE_EXTS:
-            if ext in (".xlsm", ".xltm") and not a.get("allow_macro_loss"):
-                raise ValueError("另存成 xlsm 会丢宏；确认可以丢就加 allow_macro_loss=true")
-            if ext != ".xlsx":
+            if ext in (".xlsm", ".xltm"):
+                if not a.get("allow_macro_loss"):
+                    raise ValueError("另存成 xlsm 会丢宏；确认可以丢就加 allow_macro_loss=true")
+            else:
                 raise ValueError(f"只能写成 .xlsx（给的是 {ext or '无扩展名'}）")
         if os.path.exists(out) and not a.get("overwrite"):
             stem, e = os.path.splitext(out)
@@ -507,7 +524,8 @@ class SheetOps(BaseDevice):
             rows = _rows_from_csv(_norm_path(a["csv"], "csv"), a.get("encoding"),
                                   a.get("delimiter"))
         if rows is None and a.get("json"):
-            raw = open(_norm_path(a["json"], "json"), "rb").read().decode("utf-8-sig")
+            with open(_norm_path(a["json"], "json"), "rb") as f:
+                raw = f.read().decode("utf-8-sig")
             obj = json.loads(raw)
             rows = _to_matrix(obj)
         if rows is None:
@@ -780,14 +798,15 @@ class SheetOps(BaseDevice):
             ws = _sheet_of(wb, a.get("sheet"))
             r, c = _parse_cell(target)
             letter = _col_letter(c)
-            pat = re.compile(rf"(?<![A-Z]){re.escape(target.lstrip('$'))}"
+            # 公式里的 $A$1 / A$1 和调用方给的 A1 / $A$1 都要能互相匹配
+            pat = re.compile(rf"(?<![A-Za-z0-9_$]){re.escape(target.replace('$', ''))}"
                              rf"(?!\d)", re.I)
             users = []
             for row in ws.iter_rows(max_row=min(ws.max_row, 20_000),
                                     max_col=min(ws.max_column, 100)):
                 for cell in row:
                     v = cell.value
-                    if isinstance(v, str) and v.startswith("=") and pat.search(v):
+                    if isinstance(v, str) and v.startswith("=") and pat.search(v.replace("$", "")):
                         users.append({"cell": cell.coordinate, "formula": v[1:]})
             return {"path": p, "sheet": ws.title, "target": target.upper(),
                     "referenced_by": users, "count": len(users),
@@ -1238,6 +1257,8 @@ def _selftest():
         r = dev.invoke("sheet.edit", {"path": src, "cell": "A2", "set": "改",
                                       "inplace": True, "_confirmed": True})
         ck(r.ok and r.data["path"] == src, "edit：确认后原地改")
+        rin = dev.invoke("sheet.read", {"path": src, "range": "A2:A2"})
+        ck(rin.ok and rin.data["rows"] == [["改"]], "edit：原地改真的写进了源文件")
 
         # ---- sheet.append ----
         r = dev.invoke("sheet.append", {"path": src, "rows": [["孙七", 1005, "研发", 15000]],
@@ -1382,7 +1403,7 @@ def _selftest():
         ck(r.ok, "export：json")
         with open(r.data["files"][0]["path"], encoding="utf-8") as f:
             obj = json.load(f)
-        ck(isinstance(obj, list) and obj[0]["姓名"] == "张三", "export：json 按表头成了字典")
+        ck(isinstance(obj, list) and obj[0]["姓名"] == "改", "export：json 按表头成了字典")
 
         # ---- CSV 进来 ----
         csvp = os.path.join(td, "带分号.csv")
