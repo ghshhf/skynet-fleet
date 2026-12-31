@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 
 import journal as J
 from . import skills as SK
@@ -227,6 +228,12 @@ def _skill_record(name, desc, ev_from, caps, guard, body):
 
 # ------------------------------------------------------------------ 四闸
 
+def _audit_tmp():
+    """每次审计独立的临时目录：并发调用不互删，也不在仓里留 tmp/_evolve_audit。"""
+    parent = tempfile.mkdtemp(prefix="evolve_audit_")
+    return parent, os.path.join(parent, "_evolve_audit")
+
+
 def verify(candidate, db=None, reg=None, roots=None):
     """跑四道闸。返回 (ok, gates)；gates 是 [{gate, ok, detail}]。
 
@@ -315,12 +322,9 @@ def verify(candidate, db=None, reg=None, roots=None):
     add("闸4 文本干净·无密钥", ok4a,
         "redact 后无密钥赋值" if ok4a else "redact 后仍有：%s" % secret_words[:3])
 
-    # 闸4 的另一半：目录审计（用临时的候选目录审）
-    tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "..", "tmp", "_evolve_audit")
+    # 闸4 的另一半：目录审计（每次独立的临时候选目录，避免并发互删）
+    parent, tmp = _audit_tmp()
     try:
-        if os.path.isdir(tmp):
-            shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp, exist_ok=True)
         with open(os.path.join(tmp, "SKILL.md"), "w", encoding="utf-8") as f:
             f.write(candidate.get("text") or "")
@@ -330,7 +334,7 @@ def verify(candidate, db=None, reg=None, roots=None):
             "审计结论 clean" if ok4b
             else "审计结论 %s：%s" % (rep["verdict"], "；".join(rep["findings"][:3])))
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(parent, ignore_errors=True)
 
     ok = all(g["ok"] for g in gates)
     return ok, gates
@@ -488,15 +492,14 @@ def promote(candidate, db=None, reg=None, allow_overwrite=False):
         f.write(candidate.get("text") or "")
 
     # 随附审计（与 skills/ 同样的做法，方便以后一眼查来源）
-    tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "..", "tmp", "_evolve_audit")
+    parent, tmp = _audit_tmp()
     try:
         os.makedirs(tmp, exist_ok=True)
         with open(os.path.join(tmp, "SKILL.md"), "w", encoding="utf-8") as f:
             f.write(candidate.get("text") or "")
         rep = SA.audit_skill(tmp)
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(parent, ignore_errors=True)
     with open(os.path.join(dest, "_audit.json"), "w", encoding="utf-8") as f:
         json.dump(rep, f, ensure_ascii=False, indent=2)
 
@@ -661,7 +664,10 @@ def rollback(name, to_sha=None, db=None, reg=None):
             cur_audit = f.read()
 
     try:
-        _git(["checkout", target, "--", rel], repo)
+        # 只改工作区文件，不动 git 索引：自验失败时不会留下 staged 的半成品。
+        target_text = _git(["show", "%s:%s" % (target, rel)], repo)
+        with open(skmd, "w", encoding="utf-8", newline="") as f:
+            f.write(target_text)
         # 自验① 能加载（frontmatter 坏了这里就抛）
         cand = _candidate_from_disk(skmd)
         # 自验② 重新过目录审计——当年 clean 不代表现在还 clean，规则会变
@@ -701,7 +707,7 @@ def evolved_summary():
     """
     ledger = {}
     for rec in _ledger_read():
-        ledger.setdefault(rec.get("name"), rec)   # 只留最后一条
+        ledger[rec.get("name")] = rec              # 只留最后一条
     out = []
     for rec in list_evolved():
         r = dict(rec)

@@ -737,12 +737,16 @@ class ResourceCenter:
         q = (q or "").strip()
         if not q:
             return {"ok": True, "items": []}
+        try:
+            limit = max(1, min(50, int(limit)))
+        except (TypeError, ValueError):
+            limit = 20
         like = "%" + q + "%"
         with self._conn() as c:
             rows = c.execute(
                 "SELECT DISTINCT r.* FROM resources r LEFT JOIN tags t ON t.resource_id=r.id "
                 "WHERE r.title LIKE ? OR r.summary LIKE ? OR t.tag LIKE ? "
-                "ORDER BY r.created_at DESC LIMIT ?", (like, like, like, int(limit))).fetchall()
+                "ORDER BY r.created_at DESC LIMIT ?", (like, like, like, limit)).fetchall()
         return {"ok": True, "items": [{
             "id": r["id"], "title": r["title"], "summary": (r["summary"] or "")[:200],
             "url": r["canonical_url"], "domain": r["domain"], "kind": r["kind"],
@@ -787,8 +791,8 @@ class ResourceCenter:
                 "SELECT tag FROM focus ORDER BY created_at DESC").fetchall()]
 
     def act(self, resource_id, action, text=""):
-        action = (action or "").strip().lower()
-        text = (text or "").strip()[:500]
+        action = str(action or "").strip().lower()
+        text = str(text or "").strip()[:500]
         if action == "focus":
             tag = text[:24]
             if not tag:

@@ -349,6 +349,14 @@ def index_caps(caps):
 
 # ---------------------------------------------------------------- 回信（读回来）
 
+class _ArgsWithNote(dict):
+    """validate_args 带「忽略多余参数」说明时的返回壳。
+
+    不能直接用普通 dict：能力自身可能申报名为 `args` / `note` 的参数
+    （如 pcctl.app.launch 的 args），_finish 会分不清「参数」和「包装」。
+    """
+
+
 def validate_args(cap, args):
     """按 Param 表校验模型给的参数。返回 (ok, 清洗后的 dict 或 错误文本)。
 
@@ -422,7 +430,8 @@ def validate_args(cap, args):
     if dropped:
         # 这不是失败：参数能用，只是多了几个不认识的键。
         # 记进 error 让调用方有机会回给模型，避免它以为自己传成功了。
-        return True, {"args": cleaned, "note": f"已忽略多余参数：{'、'.join(dropped)}"}
+        return True, _ArgsWithNote({"args": cleaned,
+                                    "note": f"已忽略多余参数：{'、'.join(dropped)}"})
     return True, cleaned
 
 
@@ -441,7 +450,7 @@ def _finish(call, index, validate=True):
         call.error = res
         call.args = {}
         return call
-    if isinstance(res, dict) and "args" in res:      # 带「忽略多余参数」说明
+    if isinstance(res, _ArgsWithNote):               # 带「忽略多余参数」说明
         call.args = res["args"]
         call.note = res.get("note", "")
     else:
@@ -472,8 +481,15 @@ def extract_calls(resp, flavor=FLAVOR_OPENAI, index=None, validate=True):
             msg = resp["choices"][0]["message"]
         except (KeyError, IndexError, TypeError):
             return []
-        for tc in (msg.get("tool_calls") or []):
+        tool_calls = msg.get("tool_calls") or []
+        if not isinstance(tool_calls, list):
+            return []
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
             fn = tc.get("function") or {}
+            if not isinstance(fn, dict):
+                continue
             raw = fn.get("arguments", "")
             if isinstance(raw, str):
                 try:
@@ -503,7 +519,10 @@ def extract_calls(resp, flavor=FLAVOR_OPENAI, index=None, validate=True):
                 try:
                     args = json.loads(args)
                 except ValueError:
-                    args = {}
+                    c = ToolCall(cid=b.get("id", ""), tool=b.get("name", ""))
+                    c.error = f"参数不是合法 JSON：{args[:80]}"
+                    calls.append(c)
+                    continue
             if not isinstance(args, dict):
                 args = {}
             calls.append(_finish(ToolCall(
@@ -565,21 +584,23 @@ def tool_result_messages(calls, results, flavor=FLAVOR_OPENAI):
         elif c.tool in results:
             by_id[c.id or c.tool] = results[c.tool]
 
+    def _text(c):
+        r = by_id.get(c.id or c.tool)
+        if r is None:
+            return "执行层没有返回结果"
+        return r if isinstance(r, str) else json.dumps(r, ensure_ascii=False)
+
     if flavor == FLAVOR_OPENAI:
         out = []
         for c in calls:
-            r = results.get(c.id) or results.get(c.tool) or "执行层没有返回结果"
             out.append({"role": "tool", "tool_call_id": c.id,
-                        "content": clip_result(r if isinstance(r, str) else json.dumps(
-                            r, ensure_ascii=False))})
+                        "content": clip_result(_text(c))})
         return out
     if flavor == FLAVOR_ANTHROPIC:
         blocks = []
         for c in calls:
-            r = results.get(c.id) or results.get(c.tool) or "执行层没有返回结果"
             blocks.append({"type": "tool_result", "tool_use_id": c.id,
-                           "content": clip_result(r if isinstance(r, str) else json.dumps(
-                               r, ensure_ascii=False))})
+                           "content": clip_result(_text(c))})
         return [{"role": "user", "content": blocks}]
     raise ValueError(f"未知 flavor：{flavor!r}")
 

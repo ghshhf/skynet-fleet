@@ -436,7 +436,7 @@ function applyFilter(f){
 async function doAct(id, action, btn){
   const j = await post("/api/resources/act", {id:id, action:action});
   if (!j.ok) { toast(j.err || "没记上"); return; }
-  if (j.duplicate) toast("已经记过了");
+  if (j.duplicate) { toast("已经记过了"); return; }
   if (btn) {
     btn.classList.add("on");
     const span = btn.querySelector("span");
@@ -547,6 +547,11 @@ $("feed").addEventListener("click", e => {
 $("chips").addEventListener("click", e => {
   const b = e.target.closest("[data-act]");
   if (!b) return;
+  // 「我的关注」里点主题只在关注流内切换，不跳回「为你推荐」。
+  if (S.stream === "focus") {
+    S.topic = b.dataset.act === "clear" ? (S.focus[0] || "") : b.dataset.value;
+    renderChips(); load(true); return;
+  }
   if (b.dataset.act === "clear") { applyFilter({}); return; }
   applyFilter({topic:b.dataset.value});
 });
