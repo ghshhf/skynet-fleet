@@ -112,7 +112,10 @@ _MOUSEEVENTF_WHEEL = 0x0800
 
 def _subprocess_run(argv, timeout=20):
     """真跑一条命令。返回 (rc, stdout, stderr)。"""
-    p = subprocess.run(argv, capture_output=True, timeout=timeout)
+    # 后台弹黑框会打断桌面上的事，Windows 下一律 CREATE_NO_WINDOW
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    p = subprocess.run(argv, capture_output=True, timeout=timeout,
+                       creationflags=flags)
     return (p.returncode,
             p.stdout.decode("utf-8", "replace"),
             p.stderr.decode("utf-8", "replace"))
@@ -128,15 +131,34 @@ def _is_windows():
     return os.name == "nt"
 
 
+def _as_bool(v):
+    """GUI/JSON 直传可能给字符串 "false"；bool("false") 是 True，得显式判定。"""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "y", "on")
+    return bool(v)
+
+
+def _xy_pair(v):
+    """drag 的 from/to：catalog 声明为 str，兼容 '[x,y]'、JSON 与 [x,y]。"""
+    if isinstance(v, str):
+        v = json.loads(v)
+    return int(v[0]), int(v[1])
+
+
 # ================================================================ 语义级出口
 # 每个语义出口都只调上面两个最低层出口（外加纯计算），所以门禁把最低层换掉
 # 就等于把所有真动作掐死。
 
 
 def _ps(script, timeout=30):
-    """跑一段 PowerShell。返回 (rc, stdout, stderr)。"""
+    """跑一段 PowerShell。返回 (rc, stdout, stderr)。
+
+    中文 Windows 的 PowerShell 默认按 OEM 代码页（GBK）写 stdout，直接按
+    UTF-8 解会把窗口标题、屏幕信息全解成乱码；先统一切 UTF-8 输出。
+    """
+    wrapped = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" + script
     return _subprocess_run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", wrapped],
         timeout=timeout)
 
 
@@ -148,6 +170,11 @@ def _screen_capture(path):
     """
     import base64
     b = base64.b64encode(str(path).encode("utf-8")).decode("ascii")
+    parent = os.path.dirname(os.path.abspath(str(path)))
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as e:
+        return False, "截图目录不可用（%s）：%s" % (parent, e)
     script = (
         "$p=[System.Text.Encoding]::UTF8.GetString("
         "[System.Convert]::FromBase64String('%s'));"
@@ -332,13 +359,16 @@ def _key_combo(spec):
                                "或单个字母数字）" % p), []
         keys.append((p, vk))
     acts = []
+    pressed = []
     try:
         for name, vk in keys:
-            _win_inputs([_INPUT(type=_INPUT_KEYBOARD,
-                                ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0,
-                                               dwExtraInfo=None))])
+            if _win_inputs([_INPUT(type=_INPUT_KEYBOARD,
+                                   ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0,
+                                                  time=0, dwExtraInfo=None))]) != 1:
+                raise OSError("SendInput 被系统拒绝（按键没送进去）")
+            pressed.append((name, vk))
             acts.append("down %s" % name)
-        for name, vk in reversed(keys):
+        for name, vk in reversed(pressed):
             _win_inputs([_INPUT(type=_INPUT_KEYBOARD,
                                 ki=_KEYBDINPUT(wVk=vk, wScan=0,
                                                dwFlags=_KEYEVENTF_KEYUP, time=0,
@@ -346,6 +376,16 @@ def _key_combo(spec):
             acts.append("up %s" % name)
         return True, "", acts
     except Exception as e:
+        # 组合键按到一半失败必须把已按下的键全抬起来，否则 ctrl/alt 会卡住
+        for name, vk in reversed(pressed):
+            try:
+                _win_inputs([_INPUT(type=_INPUT_KEYBOARD,
+                                    ki=_KEYBDINPUT(wVk=vk, wScan=0,
+                                                   dwFlags=_KEYEVENTF_KEYUP,
+                                                   time=0, dwExtraInfo=None))])
+                acts.append("up %s" % name)
+            except Exception:
+                pass
         return False, "按键失败：%s" % e, acts
 
 
@@ -360,16 +400,22 @@ def _type_text(text):
     acts = []
     try:
         for ch in text:
-            _win_inputs([
-                _INPUT(type=_INPUT_KEYBOARD,
-                       ki=_KEYBDINPUT(wVk=0, wScan=ord(ch),
-                                      dwFlags=_KEYEVENTF_UNICODE, time=0,
-                                      dwExtraInfo=None)),
-                _INPUT(type=_INPUT_KEYBOARD,
-                       ki=_KEYBDINPUT(wVk=0, wScan=ord(ch),
-                                      dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP,
-                                      time=0, dwExtraInfo=None)),
-            ])
+            # KEYEVENTF_UNICODE 收的是 UTF-16 码元：emoji 等 BMP 外字符是
+            # 代理对，直接 ord(ch) 会被截成 WORD 发错字。
+            units = ch.encode("utf-16-le")
+            for i in range(0, len(units), 2):
+                unit = int.from_bytes(units[i:i + 2], "little")
+                if _win_inputs([
+                    _INPUT(type=_INPUT_KEYBOARD,
+                           ki=_KEYBDINPUT(wVk=0, wScan=unit,
+                                          dwFlags=_KEYEVENTF_UNICODE, time=0,
+                                          dwExtraInfo=None)),
+                    _INPUT(type=_INPUT_KEYBOARD,
+                           ki=_KEYBDINPUT(wVk=0, wScan=unit,
+                                          dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP,
+                                          time=0, dwExtraInfo=None)),
+                ]) != 2:
+                    raise OSError("SendInput 被系统拒绝（文本没送进去）")
             acts.append("type %r" % ch)
         return True, "", acts
     except Exception as e:
@@ -672,8 +718,11 @@ def _sysinfo():
 def _shot_path():
     """截图落盘路径（可用 FLEET_SHOT_DIR 改）。"""
     d = os.environ.get("FLEET_SHOT_DIR") or tempfile.gettempdir()
+    # 微秒 + PID：同秒连截两张不会互相覆盖（Windows 的 time.strftime 不支持 %f）
+    from datetime import datetime
     return os.path.join(
-        d, "fleet_pcctl_%s.png" % time.strftime("%Y%m%d-%H%M%S"))
+        d, "fleet_pcctl_%s_%d.png" % (datetime.now().strftime("%Y%m%d-%H%M%S-%f"),
+                                      os.getpid()))
 
 
 # ================================================================ 设备本体
@@ -891,11 +940,18 @@ class PcControl(BaseDevice):
             delta = args.get("delta")
             if delta is None:
                 delta = args.get("clicks")
-            ok, reason, acts = _mouse_scroll(x, y, int(delta or -3))
+            if delta is None:
+                delta = -3
+            try:
+                delta = int(delta)
+            except (TypeError, ValueError):
+                return R.error("pcctl.mouse", "delta 不是整数：%r" % (delta,),
+                               device=self.name, via=self.via)
+            ok, reason, acts = _mouse_scroll(x, y, delta)
             if not ok:
                 return R.error("pcctl.mouse", reason, device=self.name, via=self.via)
             return R.success("pcctl.mouse", self.name, via=self.via, side_effect=True,
-                             data={"action": "scroll", "delta": int(delta or -3),
+                             data={"action": "scroll", "delta": delta,
                                    "actions": acts, "risk": RISK_LOW, "reversible": True})
 
         # 拖拽：起点 from=[x1,y1]，终点 to=[x2,y2]；也接受 x1/y1/x2/y2
@@ -903,8 +959,8 @@ class PcControl(BaseDevice):
             frm = args.get("from") or [x, y]
             to = args.get("to") or [args.get("x2"), args.get("y2")]
             try:
-                x1, y1 = int(frm[0]), int(frm[1])
-                x2, y2 = int(to[0]), int(to[1])
+                x1, y1 = _xy_pair(frm)
+                x2, y2 = _xy_pair(to)
             except Exception:
                 return R.error("pcctl.mouse",
                                "drag 需要 from=[x1,y1] 与 to=[x2,y2]",
@@ -988,7 +1044,7 @@ class PcControl(BaseDevice):
             return R.error("pcctl.gesture", "一次最多 50 步（现在 %d）" % len(steps),
                            device=self.name, via=self.via)
 
-        stop_on_error = args.get("stop_on_error", True)
+        stop_on_error = _as_bool(args.get("stop_on_error", True))
         receipts, failed = [], 0
         for idx, st in enumerate(steps):
             if not isinstance(st, dict):
@@ -1013,9 +1069,10 @@ class PcControl(BaseDevice):
                     ok, reason = _mouse_move(st.get("x"), st.get("y"))
                     acts = ["move"]
                 elif op == "drag":
-                    frm, to = st.get("from") or [], st.get("to") or []
+                    x1, y1 = _xy_pair(st.get("from") or [])
+                    x2, y2 = _xy_pair(st.get("to") or [])
                     ok, reason, acts = _mouse_drag(
-                        int(frm[0]), int(frm[1]), int(to[0]), int(to[1]),
+                        x1, y1, x2, y2,
                         button=st.get("button") or "left",
                         steps=int(st.get("steps") or 12),
                         duration_ms=int(st.get("duration_ms") or 300))

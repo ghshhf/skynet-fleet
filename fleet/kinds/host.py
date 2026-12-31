@@ -83,8 +83,12 @@ class Host(BaseDevice):
         n1 = psutil.net_io_counters()
         time.sleep(0.5)
         n2 = psutil.net_io_counters()
-        up = (n2.bytes_sent - n1.bytes_sent) / 0.5 / 1024
-        down = (n2.bytes_recv - n1.bytes_recv) / 0.5 / 1024
+        # 无网卡/权限受限时 net_io_counters() 可能返回 None，不能当成没装 psutil
+        if n1 is not None and n2 is not None:
+            up = (n2.bytes_sent - n1.bytes_sent) / 0.5 / 1024
+            down = (n2.bytes_recv - n1.bytes_recv) / 0.5 / 1024
+        else:
+            up = down = 0.0
         # 🔴 进程 CPU 必须**采样两次**才有真值（2026-10-21 实测）：
         # psutil 的 process_iter(cpu_percent=...) 第一次调用恒返回 0.0
         # （它需要两次采样之间的间隔来算差值）。只采一次 ⇒ 进程表整列是 0
@@ -127,24 +131,49 @@ class Host(BaseDevice):
     def _apps_list(self):
         try:
             import psutil
-            return [{"pid": p.pid, "name": p.name()}
-                    for p in psutil.process_iter(["pid", "name"])][:40]
+            apps = []
+            for p in psutil.process_iter(["pid", "name"]):
+                try:
+                    apps.append({"pid": p.info["pid"],
+                                 "name": p.info.get("name") or p.name()})
+                except Exception:
+                    # 单个受保护进程读不到不能拖垮整张表
+                    continue
+                if len(apps) >= 40:
+                    break
+            if apps:
+                return apps
         except Exception:
-            try:
-                import subprocess
-                out = _fleet_text.run(["tasklist", "/fo", "csv", "/nh"],
-                                     timeout=10).stdout
-                return [{"pid": r.split(",")[1].strip('"'),
-                         "name": r.split(",")[0].strip('"')}
-                        for r in out.strip().splitlines()[:40]]
-            except Exception:
-                return []
+            pass
+        try:
+            import subprocess
+            out = _fleet_text.run(["tasklist", "/fo", "csv", "/nh"],
+                                  timeout=10).stdout
+            apps = []
+            for r in out.strip().splitlines()[:40]:
+                parts = [x.strip('"') for x in r.split('","')]
+                if len(parts) < 2:
+                    continue
+                try:
+                    pid = int(parts[1])
+                except ValueError:
+                    continue
+                apps.append({"pid": pid, "name": parts[0]})
+            return apps
+        except Exception:
+            return []
 
     def _screen_capture(self):
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        # 微秒 + PID：同秒连截两张不会互相覆盖（Windows 的 time.strftime 不支持 %f）
+        from datetime import datetime
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         d = os.environ.get("FLEET_SHOT_DIR")
         base = d if d else tempfile.gettempdir()
-        path = os.path.join(base, f"fleet_screen_{stamp}.png")
+        path = os.path.join(base, f"fleet_screen_{stamp}_{os.getpid()}.png")
+        try:
+            os.makedirs(base, exist_ok=True)
+        except OSError as e:
+            return None, f"截图目录不可用（{base}）：{e}"
         try:
             from mss import mss
             with mss() as sct:

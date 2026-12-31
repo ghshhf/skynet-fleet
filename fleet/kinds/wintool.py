@@ -39,17 +39,31 @@ _NO_WINDOW = 0x08000000        # CREATE_NO_WINDOW
 
 
 def _run(argv, timeout=30):
-    """跑一条命令，不弹窗。返回 (rc, out, err)。"""
+    """跑一条命令，不弹窗。返回 (rc, out, err)。
+
+    PowerShell 在 _ps 里已把输出切成 UTF-8；reg/sc/tasklist 等原生命令仍按
+    本机代码页（中文 Windows 是 GBK）输出，必须按 mbcs 解码，否则中文启动项、
+    中文服务名与报错全变乱码。
+    """
     try:
         p = subprocess.run(argv, capture_output=True, timeout=timeout,
                            creationflags=_NO_WINDOW if os.name == "nt" else 0)
+        enc = ("utf-8" if (argv and str(argv[0]).lower() == "powershell")
+               else ("mbcs" if os.name == "nt" else "utf-8"))
         return (p.returncode,
-                p.stdout.decode("utf-8", "replace").strip(),
-                p.stderr.decode("utf-8", "replace").strip())
+                p.stdout.decode(enc, "replace").strip(),
+                p.stderr.decode(enc, "replace").strip())
     except subprocess.TimeoutExpired:
         return -1, "", "命令超时（%ss）" % timeout
     except Exception as e:
         return -1, "", "%s: %s" % (type(e).__name__, e)
+
+
+def _as_bool(v):
+    """GUI/JSON 直传可能给字符串 "false"；bool("false") 是 True，得显式判定。"""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "y", "on")
+    return bool(v)
 
 
 def _ps(script, timeout=40):
@@ -105,6 +119,9 @@ RUN_KEYS = (
 #: 禁用启动项不改原值，改成这个前缀——要恢复就反向操作，随时可逆
 DISABLED_PREFIX = "SkynetDisabled_"
 
+#: reg query 的值行：启动项名常带空格（如 "Docker Desktop"），\S+ 会整条漏掉
+_RUN_LINE_RE = re.compile(r"^\s{4}(.+?)\s+(REG_\w+)\s+(.*)$")
+
 
 def list_startup():
     items = []
@@ -120,9 +137,9 @@ def list_startup():
         cur = None
         for line in out.splitlines():
             line = line.rstrip()
-            m = re.match(r"^\s{4}(\S+)\s+REG_\w+\s+(.*)$", line)
+            m = _RUN_LINE_RE.match(line)
             if m:
-                name, val = m.group(1), m.group(2).strip()
+                name, val = m.group(1), m.group(3).strip()
                 disabled = name.startswith(DISABLED_PREFIX)
                 items.append({
                     "name": name[len(DISABLED_PREFIX):] if disabled else name,
@@ -156,7 +173,7 @@ def set_startup(name, enable=True):
         if rc != 0:
             continue
         for line in out.splitlines():
-            m = re.match(r"^\s{4}(\S+)\s+(REG_\w+)\s+(.*)$", line)
+            m = _RUN_LINE_RE.match(line)
             if not m:
                 continue
             cur_name = m.group(1)
@@ -166,13 +183,16 @@ def set_startup(name, enable=True):
             want = target if enable else DISABLED_PREFIX + target
             if cur_name == want:
                 return True, "已经是目标状态（%s）" % ("启用" if enable else "禁用"), full
-            rc1, _, e1 = _run(["reg", "delete", full, "/v", cur_name, "/f"])
-            if rc1 != 0:
-                return False, "删除旧值失败：%s" % (e1 or "需要管理员权限"), full
-            rc2, _, e2 = _run(["reg", "add", full, "/v", want, "/t", m.group(2),
+            # 先写新值再删旧值：删在前、写失败会把原启动项永久弄丢
+            rc1, _, e1 = _run(["reg", "add", full, "/v", want, "/t", m.group(2),
                                "/d", m.group(3), "/f"])
+            if rc1 != 0:
+                return False, "写新值失败：%s" % (e1 or "需要管理员权限"), full
+            rc2, _, e2 = _run(["reg", "delete", full, "/v", cur_name, "/f"])
             if rc2 != 0:
-                return False, "写新值失败：%s" % (e2 or "需要管理员权限"), full
+                # 删旧值失败则回滚新值，保证要么改名成功、要么原样不动
+                _run(["reg", "delete", full, "/v", want, "/f"])
+                return False, "删除旧值失败：%s" % (e2 or "需要管理员权限"), full
             return True, "已%s" % ("启用" if enable else "禁用"), full
     return False, "没找到这个启动项：%s" % target, ""
 
@@ -516,8 +536,10 @@ class WinTool(BaseDevice):
                 "action": "space", "drives": rows})
         if action == "bigfiles":
             root = args.get("path") or (os.environ.get("SystemDrive", "C:") + "\\")
-            files, meta = big_files(root, limit=int(args.get("limit") or 40),
-                                    min_mb=int(args.get("min_mb") or 100))
+            limit = int(args.get("limit")) if args.get("limit") is not None else 40
+            min_mb = int(args.get("min_mb")) if args.get("min_mb") is not None else 100
+            files, meta = big_files(root, limit=max(1, limit),
+                                    min_mb=max(0, min_mb))
             return R.success("wt.disk", self.name, via=self.via, data=dict(
                 action="bigfiles", files=files, **meta))
         if action == "clean_scan":
@@ -532,14 +554,14 @@ class WinTool(BaseDevice):
             if not names:
                 return R.error("wt.disk", "clean_run 需要 names（先 clean_scan 看有哪些）",
                                device=self.name, via=self.via)
-            dry = args.get("dry_run", True)
-            report, err = clean_run(names, dry_run=bool(dry))
+            dry = _as_bool(args.get("dry_run", True))
+            report, err = clean_run(names, dry_run=dry)
             if report is None:
                 return R.error("wt.disk", err, device=self.name, via=self.via)
             return R.success("wt.disk", self.name, via=self.via,
-                             side_effect=not bool(dry), destructive=not bool(dry),
-                             data={"action": "clean_run", "dry_run": bool(dry),
-                                   "report": report,
+                             side_effect=not dry,
+                             data={"action": "clean_run", "dry_run": dry,
+                                   "destructive": not dry, "report": report,
                                    "note": ("这是预演，什么都没删" if dry
                                             else "已删除；跳过的是正在被占用的文件，属于正常")})
         return R.error("wt.disk",
